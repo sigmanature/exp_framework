@@ -50,8 +50,23 @@ expf enqueue --config <path> --serial <s> [--out-base <dir>] [--exp-name <n>]
 |---|---|
 | `expf ui [...]` | 本地 Qt 看板（需 `pip install "exp-framework[gui]"`），参数原样透传（如 `--screenshot x.png`） |
 
-## 停止正在运行的实验
+## 停止 / 清空
 
-目前没有专用子命令：向 runner 进程发 `SIGTERM`/`SIGINT`
-（pid 见 `expf list --json` 的 `pid` 字段）。runner 会完成设备清理并落
-`stopped`（`reason_code=signal`）。GUI 的停止按钮做同样的事。
+两个命令共用 `queue_control.stop_item`（GUI 停止按钮也是）：
+`queued` 项直接撤销为 `stopped`（`user_stop`），其余项相对顺序不变；
+`running` 项向 runner 发 `SIGTERM`，由 runner 完成设备清理后自己落
+`stopped`（`signal`）；终态项不动。发信号前校验 pid 的 cmdline 确实是
+runner，防 pid 复用误杀。
+
+### `expf cancel <exp_id> [<exp_id> ...]`
+
+停止指定项（不论 queued 还是 running）。每个 exp_id 输出一行动作：
+`cancelled` / `signaled:<pid>` / `skip:<原因>` / `error:<原因>`；
+有 error 返回 1。
+
+### `expf clear (--serial <s> | --platform <p> | --all) [--wait [--timeout 300]] [--json]`
+
+全部停掉：范围内所有 queued 撤销、所有 running 停止。必须显式给范围
+（不给返回 2）。先撤 queued 再停 running，防止 runner 收尾后调度器拉起下一个。
+`--wait` 阻塞到被停止的设备无 `running`（每设备 `--timeout` 秒），
+超时返回 1。

@@ -515,31 +515,23 @@ class MainWindow(QMainWindow):
     # ---------------- 队列动作 ----------------
 
     def _stop_run(self, platform: str, device: str, exp_id: str) -> None:
-        """queued → exp_lock_cancel（撤队）；running → SIGINT（runner 自己收尾）。"""
-        from exp_framework.utils.exp_lock import exp_lock_cancel, exp_lock_get
+        """queued → 撤队；running → SIGTERM（runner 自己收尾）。
+        与 `expf cancel` 共用 queue_control.stop_item。"""
+        from exp_framework.queue_control import stop_item
+        from exp_framework.utils.exp_lock import exp_lock_get
         e = exp_lock_get(platform, device) or {}
         run = next((r for r in e.get("runs", [])
                     if r.get("exp_id") == exp_id), None)
         if run is None:
             QMessageBox.warning(self, "停止", "未找到该运行项（可能已归档）")
             return
-        if run.get("state") == "queued":
-            r = exp_lock_cancel(platform, device, exp_id)
-            if r.startswith("ok"):
-                self.statusBar().showMessage(f"已撤队: {exp_id}", 4000)
-            else:
-                QMessageBox.critical(self, "撤队失败", r)
-            return
-        pid = run.get("pid")
-        if run.get("state") != "running" or not pid:
-            QMessageBox.information(self, "停止",
-                                    f"该项已是终态（{run.get('state')}），无需停止")
-            return
-        try:
-            os.kill(int(pid), signal.SIGINT)  # runner 信号处理器执行清理
-            self.statusBar().showMessage(f"已向 pid={pid} 发送 SIGINT", 4000)
-        except (OSError, ValueError) as e:
-            QMessageBox.critical(self, "停止失败", f"pid={pid}: {e}")
+        action = stop_item({**run, "platform": platform, "device": device})
+        if action.startswith("error"):
+            QMessageBox.critical(self, "停止失败", action)
+        elif action.startswith("skip"):
+            QMessageBox.information(self, "停止", action)
+        else:
+            self.statusBar().showMessage(f"{exp_id}: {action}", 4000)
 
     def _open_path(self, path: str) -> None:
         if path and Path(path).exists():

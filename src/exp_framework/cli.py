@@ -9,6 +9,7 @@
   * 默认输出人类可读表格；--json 输出结构化 JSON（单行，形状稳定，供
     agent/脚本消费，纯读无副作用）。
   * list 默认只显示活跃项（queued/running）；--all 显示含终态的全部。
+- 控制：expf cancel <exp_id>... / expf clear (--serial|--platform|--all)
 - 调度：expf sched / expf ensure-sched
 - GUI：expf ui [--screenshot p.png ...]（懒加载 PySide6，需 extras [gui]）
 - expf --version
@@ -199,6 +200,46 @@ def cmd_wait_free(args) -> int:
     return 0 if ok else 1
 
 
+def cmd_cancel(args) -> int:
+    """停止指定项：queued → 撤销；running → SIGTERM 让 runner 收尾。"""
+    from exp_framework.queue_control import cancel
+    rc = 0
+    for exp_id in args.exp_ids:
+        action = cancel(exp_id)
+        print(f"{exp_id}: {action}")
+        if action.startswith("error"):
+            rc = 1
+    return rc
+
+
+def cmd_clear(args) -> int:
+    """全杀光：范围内 queued 全撤销 + running 全停止。"""
+    if not args.serial and not args.platform and not args.all:
+        print("clear 需要范围：--serial <s> / --platform <p> / --all（所有队列）",
+              file=sys.stderr)
+        return 2
+    from exp_framework.queue_control import clear
+    rows = clear(platform=args.platform, device=args.serial)
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+    elif not rows:
+        print("(无 queued/running 项)")
+    for r in ([] if args.json else rows):
+        print(f"{r['platform']}:{r['device']}  {r['exp_id']}  "
+              f"{r['state']} -> {r['action']}")
+    rc = 1 if any(r["action"].startswith("error") for r in rows) else 0
+    if args.wait:
+        devices = {(r["platform"], r["device"]) for r in rows
+                   if r["action"].startswith("signaled")}
+        for plat, dev in sorted(devices):
+            free = exp_lock_poll_until_free(plat, dev, poll_s=2.0,
+                                            max_wait_s=args.timeout)
+            print(f"{plat}:{dev} free={free}")
+            if not free:
+                rc = 1
+    return rc
+
+
 def cmd_sched(args) -> int:
     from exp_framework.scheduler import main as sched_main
     return sched_main(["--poll-s", str(args.poll_s)])
@@ -273,6 +314,21 @@ def build_parser() -> argparse.ArgumentParser:
     wf.add_argument("--poll-s", type=float, default=5.0)
     wf.add_argument("--timeout", type=float, default=3600.0)
     wf.set_defaults(func=cmd_wait_free)
+
+    ca = sub.add_parser("cancel", help="停止指定实验（queued 撤销 / running 发 SIGTERM）")
+    ca.add_argument("exp_ids", nargs="+", metavar="EXP_ID")
+    ca.set_defaults(func=cmd_cancel)
+
+    cl = sub.add_parser("clear", help="清空队列：queued 全撤销 + running 全停止")
+    cl.add_argument("--serial", default=None, help="仅该设备")
+    cl.add_argument("--platform", default=None, help="仅该 platform")
+    cl.add_argument("--all", action="store_true", help="所有队列（未给范围时必需）")
+    cl.add_argument("--wait", action="store_true",
+                    help="等被停止的 runner 收尾完（设备无 running）再返回")
+    cl.add_argument("--timeout", type=float, default=300.0,
+                    help="--wait 的每设备超时秒数")
+    cl.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    cl.set_defaults(func=cmd_clear)
 
     sc = sub.add_parser("sched", help="前台跑调度器（常驻）")
     sc.add_argument("--poll-s", type=float, default=5.0)

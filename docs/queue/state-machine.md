@@ -40,10 +40,10 @@ stopped              done | stopped | failed | cleanup_failed
 |---|---|---|---|
 | ∅ → queued | CLI/GUI 入队 | `exp_lock_enqueue` | — |
 | queued → running | runner 启动认领（仅队首、印记匹配） | `exp_lock_claim_head_stamped` | — |
-| queued → stopped | 用户撤队 | `exp_lock_cancel` | `user_stop` |
+| queued → stopped | 用户撤队（`expf cancel/clear`、GUI） | `exp_lock_cancel` | `user_stop` |
 | queued → failed | 调度器 spawn 连续失败 `RETRY_MAX` 次 | `exp_lock_release` | `sched_failed` |
 | running → done | runner 收尾：无异常、未停止、清理干净 | `RunSession.release` | `ok` |
-| running → stopped | runner 收尾：用户/信号停止、无异常、清理干净 | `RunSession.release` | `user_stop` / `signal` |
+| running → stopped | runner 收尾：收到停止信号（`expf cancel/clear`、GUI、手动 kill）、无异常、清理干净 | `RunSession.release` | `user_stop` / `signal` |
 | running → failed | runner 收尾：异常，或非主动停止（看门狗） | `RunSession.release` | `crash` / `progress_timeout` / … |
 | running → failed | runner 收尾：设备离线 | `RunSession.release` | `device_lost` |
 | running → failed | 调度器自愈：runner pid 死且心跳陈旧 | `exp_lock_release` | `device_lost` |
