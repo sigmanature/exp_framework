@@ -216,6 +216,23 @@ class TestRunnerFlow(unittest.TestCase):
         self.assertEqual(final["status"], "failed")
         self.assertIn("boom", final["stop_reason"]["detail"])
 
+    def test_stop_releases_stopped(self):
+        """主动停止（无异常）→ 锁终态 stopped，与 manifest.status 一致。"""
+        ev = threading.Event()
+        orig_run = self.backend.run
+
+        def run_and_stop():
+            ev.set()
+            return orig_run()
+        self.backend.run = run_and_stop
+        with contextlib.ExitStack() as stack:
+            for p in self._patches():
+                stack.enter_context(p)
+            run_with_config("SERIAL", Path(self.tmpdir), _input_cfg(),
+                            _args(), ev)
+        self.assertEqual(self.releases[-1][0], "stopped")
+        self.assertEqual(self._final_manifest()["status"], "stopped")
+
     def test_busy_does_not_claim(self):
         with contextlib.ExitStack() as stack:
             for p in self._patches():

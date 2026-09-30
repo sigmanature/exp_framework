@@ -457,7 +457,7 @@ def exp_lock_cancel(platform: str, device: str, exp_id: str) -> str:
         return "rejected:running-cancel-via-stop"
     if item.get("state") != "queued":
         return "rejected:state"
-    item["state"] = "failed"
+    item["state"] = "stopped"
     item["finished_at"] = _now()
     item["outcome"] = {"reason_code": "user_stop",
                        "reason_detail": "cancelled"}

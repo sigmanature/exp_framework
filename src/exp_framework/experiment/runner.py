@@ -657,7 +657,10 @@ def _finish_with_lock(serial: str, out_dir: Path, sess: Any,
             exp_lock_mark_cleanup_failed(session.platform, serial,
                                          session.exp_id, reason)
         else:
-            state = "failed" if (run_exc is not None or stopped) else "done"
+            # 终态与 manifest.status 同一口径：异常 → failed；主动停止
+            # （用户/信号，无异常）→ stopped；否则 done。具体原因在 outcome。
+            state = ("failed" if run_exc is not None
+                     else "stopped" if stopped else "done")
             print(f"[{serial}] exp_lock: release({state})", file=sys.stderr)
             session.release(state)
     except Exception as e:

@@ -160,7 +160,8 @@ class ExpLockV2TestCase(unittest.TestCase):
                          "exp-b")
         item = [x for x in lockmod.exp_lock_get(
             DOMAIN, DEVICE)["runs"] if x["exp_id"] == "exp-a"][0]
-        self.assertEqual(item["state"], "failed")
+        self.assertEqual(item["state"], "stopped")
+        self.assertEqual(item["outcome"]["reason_code"], "user_stop")
 
     def test_archive_keeps_latest(self):
         # 6 个终态项 + keep=3 → 前 3 个进 history
