@@ -7,7 +7,9 @@
       "enabled": true,
       "target": "kswapd0",        # -> -p <pid>（进程名；纯数字则当 tid）
       "event": "cpu-clock:k",     # -> -e
-      "callgraph": "dwarf",       # -> --call-graph（dwarf|fp|"" 关闭）
+      "callgraph": "fp",          # -> --call-graph（fp|dwarf|"" 关闭）
+                                  #    内核事件(:k)用 fp：dwarf 只展开用户栈，
+                                  #    且其后处理在有样本时会失败（mv: bad <out>）
       "duration_s": 0,            # >0 -> --duration N；0 -> 跟随本轮（stop 时 SIGINT）
       "out": "simpleperf.data",   # -> -o，并被 pull 到 round_N/<out>
       "extra_args": ""            # 原样透传给 simpleperf record
@@ -160,8 +162,15 @@ def stop(serial: str, cfg: Dict[str, Any], out_dir: Path,
     local = Path(out_dir) / _out_name(cfg)
     cp = subprocess.run(["adb", "-s", serial, "pull", remote, str(local)],
                         capture_output=True, text=True, timeout=120)
+    # 设备端日志随数据一起取回：失败时这是唯一能说明 simpleperf 自身原因的证据
+    log = _root(serial, f"cat {LOGF} 2>/dev/null")
+    (Path(out_dir) / "simpleperf.log").write_text(log, encoding="utf-8")
     if cp.returncode != 0 or not local.exists():
-        print(f"[simpleperf] pull failed: {cp.stderr.strip()}", flush=True)
+        errs = [ln for ln in log.splitlines()
+                if " E " in ln or "Failed" in ln or "bad" in ln]
+        print(f"[simpleperf] pull failed: {cp.stderr.strip()}; "
+              f"device log: {' | '.join(errs) or log.strip()[-300:]}",
+              flush=True)
         return None
     return local
 
