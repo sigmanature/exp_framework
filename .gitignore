@@ -3,3 +3,4 @@ __pycache__/
 *.bak*
 .tags
 .pytest_cache/
+*.egg-info/

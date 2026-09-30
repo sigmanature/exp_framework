@@ -136,6 +136,7 @@ static void usage(void) {
         "  --threshold <N>       Target sum(order>=2); 0=skip check (default: 0)\n"
         "  --zone <name>         Buddyinfo zone (default: Normal)\n"
         "  --min-order <N>       Min order to sum (default: 2)\n"
+        "  --oom-adj <N>         Set oom_score_adj to N (default: leave untouched)\n"
         "  --quiet               Suppress progress output\n"
         "\n"
         "Example:\n"
@@ -152,6 +153,8 @@ int main(int argc, char **argv) {
     int min_order = 2;
     const char *zone = "Normal";
     int quiet = 0;
+    int oom_adj = 0;
+    int oom_adj_set = 0;
 
     /* Parse args */
     for (int i = 1; i < argc; i++) {
@@ -167,6 +170,9 @@ int main(int argc, char **argv) {
             zone = argv[++i];
         } else if (strcmp(argv[i], "--min-order") == 0 && i + 1 < argc) {
             min_order = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--oom-adj") == 0 && i + 1 < argc) {
+            oom_adj = atoi(argv[++i]);
+            oom_adj_set = 1;
         } else if (strcmp(argv[i], "--quiet") == 0) {
             quiet = 1;
         } else {
@@ -180,6 +186,10 @@ int main(int argc, char **argv) {
         usage();
     }
     if (stride < 2) stride = 2;
+
+    /* Leave oom_score_adj untouched unless --oom-adj was given. */
+    if (oom_adj_set)
+        set_oom_adj(oom_adj);
 
     size_t chunk_size = chunk_kb * 1024;
     size_t total_size = alloc_mb * 1024UL * 1024UL;
@@ -233,8 +243,7 @@ int main(int argc, char **argv) {
                 ((num_chunks - released) * chunk_size) / (1024 * 1024));
     }
 
-    /* Step 4: Set OOM score to -1000 (immune) */
-    set_oom_adj(-1000);
+    /* Step 4: oom_score_adj untouched unless --oom-adj was given */
 
     /* Step 5: Check buddyinfo */
     long sum = read_buddyinfo_sum(zone, min_order);

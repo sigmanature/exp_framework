@@ -156,16 +156,52 @@ def _validate_mode(mode: str) -> str:
     return mode
 
 
+# ---- platform 解析（case x platform 两轴）----
+
+# 老 schema（无 platform 块）按 case 名的行为保真映射：memstress 原有
+# 冷却+锁频（prepare_cooldown_and_lock）与收尾解频+start lmkd；其它
+# case（madvise_pagout/frag_ab/未知）原本不冷却、收尾无解频/lmkd。
+_LEGACY_PLATFORM_CFG_BY_CASE = {
+    "memstress": {"cooldown": True, "lock_freq": True},
+}
+
+
+def platform_from_config(config: Dict[str, Any]) -> Tuple[str, dict]:
+    """从 config 解析 (platform_name, platform_cfg)。
+
+    新 schema：直接取 config["config"]["platform"] 的 name/config。
+    老 schema（无 platform 块）：shim 合成——platform 身份取
+    exp_ctx.platform（默认 "pixel"），platform_cfg 按 case 行为保真映射
+    （memstress -> cooldown+lock_freq；其它 -> 两者 false）。
+    """
+    cfg = config.get("config", {})
+    platform = cfg.get("platform")
+    if platform is not None:
+        name = platform.get("name") or "pixel"
+        platform_cfg = platform.get("config", {}) or {}
+        return name, platform_cfg
+    ctx = cfg.get("exp_ctx", {}) or {}
+    name = ctx.get("platform") or "pixel"
+    backend_name = (cfg.get("backend", {}) or {}).get("name") or "memstress"
+    platform_cfg = dict(
+        _LEGACY_PLATFORM_CFG_BY_CASE.get(backend_name,
+                                         {"cooldown": False,
+                                          "lock_freq": False}))
+    return name, platform_cfg
+
+
 def backend_from_config(config: Dict[str, Any]) -> Tuple[str, dict, dict]:
     """从 config 解析 (backend_name, backend_config, global_config)。
 
-    global_config = config["config"] 去掉 "backend" 后的全局/采样参数。
+    global_config = config["config"] 去掉 "backend"/"platform" 后的
+    全局/采样参数（platform 块由 platform 轴消费，不属全局参数）。
     """
     cfg = config.get("config", {})
     backend = cfg.get("backend", {})
     name = backend.get("name", "memstress")
     backend_cfg = backend.get("config", {}) or {}
-    global_cfg = {k: v for k, v in cfg.items() if k != "backend"}
+    global_cfg = {k: v for k, v in cfg.items()
+                  if k not in ("backend", "platform")}
     return name, backend_cfg, global_cfg
 
 

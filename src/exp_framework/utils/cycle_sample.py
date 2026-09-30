@@ -50,11 +50,27 @@ def norm_probe(p: Dict[str, Any], default_interval: int = DEFAULT_INTERVAL_S
                ) -> Dict[str, Any]:
     """缺省补齐；非法字段抛 ValueError。"""
     kind = str(p.get("kind", ""))
-    if kind not in ("file", "files", "dir"):
-        raise ValueError(f"bad probe kind {kind!r} (file/files/dir)")
+    if kind not in ("file", "files", "dir", "stream", "cmd"):
+        raise ValueError(f"bad probe kind {kind!r} (file/files/dir/stream/cmd)")
     name = str(p.get("name", ""))
     if not name:
         raise ValueError("probe missing name")
+    if kind in ("stream", "cmd"):
+        pr = dict(p)
+        pr.update({"name": name, "kind": kind, "interval_s": 0})
+        if kind == "stream":
+            if not str(p.get("path", "")):
+                raise ValueError(f"probe {name}: stream kind needs path")
+            pr["out"] = str(p.get("out", f"{name}.txt"))
+            return pr
+        if not str(p.get("cmd", "")):
+            raise ValueError(f"probe {name}: cmd kind needs cmd")
+        stage = str(p.get("stage", "stop"))
+        if stage not in ("start", "stop"):
+            raise ValueError(f"probe {name}: cmd stage must be start/stop")
+        pr["stage"] = stage
+        pr["out"] = str(p.get("out", ""))
+        return pr
     out = str(p.get("out", f"{name}_samples.csv"))
     if "interval_s" in p:
         interval_s = max(1, int(p["interval_s"] or default_interval))
@@ -141,6 +157,8 @@ def build_probe_script(probes: List[Dict[str, Any]]) -> str:
     """生成设备端统一采样循环脚本（mksh）；每秒 tick，per-probe 到点采样。"""
     blocks: List[str] = []
     for p in probes:
+        if p["kind"] in ("stream", "cmd"):
+            continue
         read_block = _probe_read_block(p)
         blocks.append(
             f'  if [ $(($ticks % {p["interval_s"]})) -eq 0 ]; then\n'
@@ -188,6 +206,35 @@ def _start_device_sampler(serial: str, script_text: str) -> None:
     _adb(serial, f"(setsid sh {PROBE_SCRIPT} </dev/null >/dev/null 2>&1 &)")
 
 
+def _start_stream_probe(serial: str, p: Dict[str, Any]) -> None:
+    """整轮后台 cat（阻塞流）；pid 文件记录 exec 后的 cat 进程，stop 时 kill。"""
+    name = p["name"]
+    _adb(serial, f"mkdir -p {PROBE_DIR}/raw")
+    _adb(serial, f"rm -f {PROBE_DIR}/raw/{name}.txt {PROBE_DIR}/raw/{name}.pid")
+    _adb(serial,
+         f"setsid sh -c 'echo $$ > {PROBE_DIR}/raw/{name}.pid; "
+         f"exec cat {p['path']} > {PROBE_DIR}/raw/{name}.txt 2>/dev/null' "
+         f"</dev/null >/dev/null 2>&1 &")
+
+
+def _stop_stream_probe(serial: str, p: Dict[str, Any], out_dir: Path) -> int:
+    name = p["name"]
+    pid = _adb(serial, f"cat {PROBE_DIR}/raw/{name}.pid 2>/dev/null").strip()
+    if pid.isdigit():
+        _adb(serial, f"kill {pid} 2>/dev/null; true")
+    text = _adb(serial, f"cat {PROBE_DIR}/raw/{name}.txt 2>/dev/null",
+                timeout_s=120)
+    (out_dir / p["out"]).write_text(text, encoding="utf-8")
+    return len(text.splitlines())
+
+
+def _run_cmd_probe(serial: str, p: Dict[str, Any], out_dir: Path) -> int:
+    text = _adb(serial, str(p["cmd"]), timeout_s=120)
+    if p.get("out"):
+        (out_dir / p["out"]).write_text(text, encoding="utf-8")
+    return len(text.splitlines())
+
+
 def start_cycle_probes(serial: str, out_dir: Path, cycle_cfg: Dict[str, Any],
                        stop_event) -> List[threading.Thread]:
     """部署并启动设备端统一采样；返回心跳线程列表（随 stop_event 停止）。
@@ -197,6 +244,12 @@ def start_cycle_probes(serial: str, out_dir: Path, cycle_cfg: Dict[str, Any],
     probes = visible_probes(cycle_cfg)
     if not probes:
         return []
+    for p in probes:
+        if p["kind"] == "cmd" and p.get("stage") == "start":
+            _run_cmd_probe(serial, p, out_dir)
+    for p in probes:
+        if p["kind"] == "stream":
+            _start_stream_probe(serial, p)
     script = build_probe_script(probes)
     _start_device_sampler(serial, script)
     script_local = out_dir / "cycle_probe_sampler.sh"
@@ -243,6 +296,14 @@ def stop_cycle_probes(serial: str, out_dir: Path,
     _adb(serial, f"touch {STOP_FILE}")
     _wait_stopped(serial)
     for p in probes:
+        if p["kind"] == "cmd" and p.get("stage") == "stop":
+            result[p["name"]] = _run_cmd_probe(serial, p, out_dir)
+    for p in probes:
+        if p["kind"] == "stream":
+            result[p["name"]] = _stop_stream_probe(serial, p, out_dir)
+    for p in probes:
+        if p["kind"] in ("stream", "cmd"):
+            continue
         raw_text = _adb(serial, f"cat {PROBE_DIR}/raw/{p['name']}.log 2>/dev/null",
                         timeout_s=30)
         n = _parse_raw_to_csv(raw_text, p, out_dir / p["out"])

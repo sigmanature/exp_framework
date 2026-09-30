@@ -30,6 +30,22 @@ class FakeSession:
         self.crash_event = threading.Event()
 
 
+class FakePlatform:
+    def __init__(self):
+        self.prepare_calls = 0
+        self.teardown_calls = 0
+
+    def prepare_device(self):
+        self.prepare_calls += 1
+        return {}
+
+    def teardown(self):
+        self.teardown_calls += 1
+
+    def device_residuals(self, serial):
+        return []
+
+
 class FakeBackend:
     def __init__(self):
         self.name = "fake"
@@ -67,7 +83,8 @@ def _args() -> argparse.Namespace:
     return argparse.Namespace(
         rounds=None, precondition_mode=None, counters="", interval_s=60,
         no_crash_detect=True, clear_logcat=False, post_prepare_cmd=None,
-        post_workload_cmd=None, exp_name=None)
+        post_workload_cmd=None, exp_name=None, claim_key="pixel:SERIAL",
+        from_config=None)
 
 
 def _input_cfg(rounds=None, precond_mode=None):
@@ -83,6 +100,7 @@ def _input_cfg(rounds=None, precond_mode=None):
 class TestRunnerFlow(unittest.TestCase):
     def setUp(self):
         self.backend = FakeBackend()
+        self.platform = FakePlatform()
         self.releases = []          # (state, reason) exp_lock_release 记录
         self.tmpdir = tempfile.mkdtemp(prefix="expf_flow_")
 
@@ -91,15 +109,24 @@ class TestRunnerFlow(unittest.TestCase):
 
     def _patches(self):
         return [
-            mock.patch("exp_framework.experiment.runner.exp_lock_claim",
-                       return_value="running"),
-            mock.patch("exp_framework.utils.exp_lock.exp_lock_heartbeat",
+            mock.patch("exp_framework.experiment.session.exp_lock_claim_head_stamped",
+                       side_effect=lambda d, s, stamp: (
+                           "running",
+                           {"exp_id": "exp-test", "out_base": str(
+                               self.tmpdir),
+                            "run_dir": f"{self.tmpdir}/exp-test",
+                            "config_path": "/specs/exp-test.json"})),
+            mock.patch("exp_framework.experiment.runner._load_input_config",
+                       return_value=_input_cfg()),
+            mock.patch("exp_framework.experiment.session.exp_lock_heartbeat",
+                       return_value="ok"),
+            mock.patch("exp_framework.experiment.session.exp_lock_progress",
                        return_value="ok"),
             mock.patch("exp_framework.experiment.runner.reboot_device_and_wait",
                        return_value={"booted": True}),
-            mock.patch("exp_framework.experiment.runner.exp_lock_release",
-                       side_effect=lambda d, s, e, st, r="":
-                       self.releases.append((st, r)) or f"ok:{st}"),
+            mock.patch("exp_framework.experiment.session.exp_lock_release",
+                       side_effect=lambda d, s, e, st, outcome=None:
+                       self.releases.append((st, outcome)) or f"ok:{st}"),
             mock.patch("exp_framework.utils.adb_utils.ensure_privilege"),
             mock.patch("exp_framework.experiment.runner._device_online",
                        return_value=True),
@@ -107,6 +134,8 @@ class TestRunnerFlow(unittest.TestCase):
                        return_value=[]),
             mock.patch("exp_framework.experiment.runner.create_experiment",
                        side_effect=lambda *a, **k: self.backend),
+            mock.patch("exp_framework.experiment.runner.create_platform",
+                       side_effect=lambda *a, **k: self.platform),
             mock.patch("exp_framework.experiment.runner.sample_start",
                        return_value=FakeSession()),
             mock.patch("exp_framework.experiment.runner.sample_end"),
@@ -129,14 +158,19 @@ class TestRunnerFlow(unittest.TestCase):
         manifest = self._run(_input_cfg())
         self.assertEqual(self.backend.run_calls, 1)
         self.assertEqual(self.backend.precondition_calls, 0)
+        self.assertEqual(self.platform.prepare_calls, 1)   # 每轮先平台拉起
+        self.assertEqual(self.platform.teardown_calls, 1)  # 收尾平台收拾
         self.assertEqual(manifest["status"], "finished")
         self.assertEqual(manifest["rounds_done"], 1)
-        self.assertEqual(self.releases, [("done", "exit_code=0")])
+        self.assertEqual(len(self.releases), 1)
+        self.assertEqual(self.releases[0][0], "done")
+        self.assertEqual(self.releases[0][1]["reason_code"], "ok")
         self.assertEqual(self._final_manifest()["status"], "finished")
 
     def test_three_rounds_loops(self):
         manifest = self._run(_input_cfg(rounds=3))
         self.assertEqual(self.backend.run_calls, 3)
+        self.assertEqual(self.platform.prepare_calls, 3)   # 每轮平台拉起一次
         self.assertEqual(len(manifest["rounds"]), 3)
         self.assertEqual(manifest["samples"], 3)
         self.assertEqual(manifest["status"], "finished")
@@ -180,17 +214,17 @@ class TestRunnerFlow(unittest.TestCase):
         self.assertEqual(self.releases[-1][0], "failed")
         final = self._final_manifest()
         self.assertEqual(final["status"], "failed")
-        self.assertIn("boom", final["stop_reason"]["run_exc"] or "")
+        self.assertIn("boom", final["stop_reason"]["detail"])
 
     def test_busy_does_not_claim(self):
         with contextlib.ExitStack() as stack:
             for p in self._patches():
                 stack.enter_context(p)
             stack.enter_context(mock.patch(
-                "exp_framework.experiment.runner.exp_lock_claim",
-                return_value="rejected:busy"))
+                "exp_framework.experiment.session.exp_lock_claim_head_stamped",
+                return_value=("rejected:no-queued", None)))
             with self.assertRaises(RuntimeError):
-                run_with_config("SERIAL", Path(self.tmpdir), _input_cfg(),
+                run_with_config("SERIAL", Path(self.tmpdir), None,
                                 _args(), threading.Event())
         # 未被拒绝的 claim 上锁不放 -> 不调用 release/cleanup
         self.assertEqual(self.releases, [])

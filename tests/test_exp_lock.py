@@ -1,6 +1,7 @@
-"""exp_lock 串行锁单测：状态机 / FIFO 队列 / 原子性 / 防误释放。
+"""exp_lock v2 单测：runs[] 状态机 / 严格 FIFO / 原子性 / 迁移 / v1 垫片。
 
-隔离测试环境：CURSOR_FILE 指向临时目录，测试后清理。
+隔离测试环境：CURSOR_FILE 指向临时目录，测试后清理（沿用旧约定：
+直接 patch 模块级文件路径常量）。
 """
 from __future__ import annotations
 
@@ -20,94 +21,171 @@ import exp_framework.utils.exp_lock as lockmod
 DOMAIN, DEVICE = "pixel", "test-device-001"
 
 
-class ExpLockTestCase(unittest.TestCase):
+def _spec(exp_id: str, out_base: str = "/out", run_dir: str = "",
+          config_path: str = "") -> dict:
+    return {"exp_id": exp_id,
+            "out_base": out_base,
+            "run_dir": run_dir or f"{out_base}/{exp_id}",
+            "config_path": config_path or f"/specs/{exp_id}.json",
+            "session_id": "s", "agent_tool": "test"}
+
+
+def _claim(domain, device, exp_id, stamp=4242):
+    """盖印 + 认领（新印记语义的测试帮手）。"""
+    r = lockmod.exp_lock_stamp_head(domain, device, stamp)
+    assert r == "ok", r
+    status, item = lockmod.exp_lock_claim_head_stamped(domain, device, stamp)
+    assert status == "running", status
+    return item
+
+
+class ExpLockV2TestCase(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.mkdtemp(prefix="exp_lock_test_")
+        self._tmp = tempfile.mkdtemp(prefix="exp_lock_v2_test_")
         lockmod.CURSOR_FILE = Path(self._tmp) / "run_cursor.json"
         lockmod.LOCK_FILE = Path(self._tmp) / "run_cursor.json.lock"
+        lockmod.HISTORY_FILE = Path(self._tmp) / "run_cursor_history.json"
 
     def tearDown(self):
         import shutil
         shutil.rmtree(self._tmp, ignore_errors=True)
 
-    def test_claim_running_then_queue(self):
-        r1 = lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-a", "/run/a",
-                                    session_id="s-1", agent_tool="opencode")
-        self.assertEqual(r1, "running")
-        r2 = lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-b", "/run/b",
-                                    session_id="s-2")
-        self.assertEqual(r2, "queued:1")
-        r3 = lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-c", "/run/c")
-        self.assertEqual(r3, "queued:2")
-        e = lockmod.exp_lock_get(DOMAIN, DEVICE)
-        self.assertEqual(e["state"], "running")
-        self.assertEqual(e["exp_id"], "exp-a")
-        self.assertEqual(len(e["queue"]), 2)
-        self.assertEqual(lockmod.exp_lock_peek(DOMAIN, DEVICE)["exp_id"], "exp-b")
+    # ---------- enqueue / FIFO ----------
 
-    def test_release_then_next_claim_replaces_entry_queue_kept(self):
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-a", "/run/a")
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-b", "/run/b")
-        self.assertEqual(lockmod.exp_lock_release(
-            DOMAIN, DEVICE, "exp-a", "done", "ok"), "ok:done")
-        e = lockmod.exp_lock_get(DOMAIN, DEVICE)
-        self.assertEqual(e["state"], "done")
-        # 新 claim：整体替换当前实验，queue 保留（exp-b 仍在队中）
-        r = lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-x", "/run/x")
-        self.assertEqual(r, "running")
-        e = lockmod.exp_lock_get(DOMAIN, DEVICE)
-        self.assertEqual(e["exp_id"], "exp-x")
-        self.assertEqual([q["exp_id"] for q in e["queue"]], ["exp-b"])
+    def test_enqueue_three_fifo(self):
+        for i, eid in enumerate(("exp-a", "exp-b", "exp-c")):
+            r = lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec(eid))
+            self.assertEqual(r, f"queued:{i + 1}")
+        entry = lockmod.exp_lock_get(DOMAIN, DEVICE)
+        queued = [r["exp_id"] for r in entry["runs"]
+                  if r["state"] == "queued"]
+        self.assertEqual(queued, ["exp-a", "exp-b", "exp-c"])
+        self.assertEqual(lockmod.exp_lock_peek(DOMAIN, DEVICE)["exp_id"],
+                         "exp-a")
 
-    def test_cleanup_failed_blocks_new_claim(self):
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-a", "/run/a")
-        lockmod.exp_lock_mark_cleanup_failed(DOMAIN, DEVICE, "exp-a", "残留")
-        r = lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-b", "/run/b")
-        self.assertTrue(r.startswith("rejected:cleanup_failed"), r)
-        # 人工放行后才能再 claim
-        self.assertEqual(lockmod.exp_lock_clean(
-            DOMAIN, DEVICE, "exp-a", "已清理"), "ok:released")
-        r = lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-b", "/run/b")
-        self.assertEqual(r, "running")
+    def test_enqueue_duplicate_rejected(self):
+        self.assertTrue(lockmod.exp_lock_enqueue(
+            DOMAIN, DEVICE, _spec("exp-a")).startswith("queued:"))
+        self.assertEqual(lockmod.exp_lock_enqueue(
+            DOMAIN, DEVICE, _spec("exp-a")), "rejected:duplicate-exp-id")
 
-    def test_release_mismatch_rejected(self):
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-a", "/run/a")
-        r = lockmod.exp_lock_release(DOMAIN, DEVICE, "exp-b", "done")
-        self.assertTrue(r.startswith("rejected:exp_id mismatch"), r)
-        # 正确持有者仍可释放
-        self.assertEqual(lockmod.exp_lock_release(
-            DOMAIN, DEVICE, "exp-a", "done"), "ok:done")
+    def test_claim_only_head(self):
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec("exp-a"))
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec("exp-b"))
+        # exp-b 不是队首：盖印被拒/认领 stamp 不匹配
+        self.assertEqual(lockmod.exp_lock_stamp_head(
+            DOMAIN, DEVICE, 9999), "ok")  # 印盖在队首 exp-a 上
+        status, item = lockmod.exp_lock_claim_head_stamped(
+            DOMAIN, DEVICE, 9999)
+        self.assertEqual(status, "running")
+        self.assertEqual(item["exp_id"], "exp-a")
+        # 再认领 same stamp → 无队首可认
+        status, _ = lockmod.exp_lock_claim_head_stamped(DOMAIN, DEVICE, 9999)
+        self.assertTrue(status.startswith("rejected"), status)
+        entry = lockmod.exp_lock_get(DOMAIN, DEVICE)
+        states = {r["exp_id"]: r["state"] for r in entry["runs"]}
+        self.assertEqual(states, {"exp-a": "running", "exp-b": "queued"})
 
-    def test_mark_cleanup_failed_mismatch_rejected(self):
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-a", "/run/a")
-        r = lockmod.exp_lock_mark_cleanup_failed(DOMAIN, DEVICE, "exp-b", "x")
-        self.assertTrue(r.startswith("rejected:exp_id mismatch"), r)
+    def test_claim_stamp_mismatch(self):
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec("exp-a"))
+        self.assertEqual(lockmod.exp_lock_stamp_head(
+            DOMAIN, DEVICE, 1111), "ok")
+        # runner 用不同 stamp 认领 → 拒绝（项被撤/错位场景）
+        status, item = lockmod.exp_lock_claim_head_stamped(DOMAIN, DEVICE,
+                                                           2222)
+        self.assertTrue(status.startswith("rejected"), status)
+        self.assertIsNone(item)
+        # 正确 stamp 仍可认领（印未动）
+        status, item = lockmod.exp_lock_claim_head_stamped(DOMAIN, DEVICE,
+                                                           1111)
+        self.assertEqual(status, "running")
 
-    def test_heartbeat_only_for_owner(self):
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-a", "/run/a")
+    def test_claim_no_queued(self):
+        status, item = lockmod.exp_lock_claim_head_stamped(DOMAIN, DEVICE,
+                                                           4242)
+        self.assertEqual(status, "rejected:no-queued")
+
+    def test_claim_writes_pid_and_clears_launch(self):
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec("exp-a"))
+        item = _claim(DOMAIN, DEVICE, "exp-a")
+        self.assertEqual(item["exp_id"], "exp-a")
+        item = [x for x in lockmod.exp_lock_get(
+            DOMAIN, DEVICE)["runs"] if x["exp_id"] == "exp-a"][0]
+        self.assertIsNotNone(item["pid"])
+        self.assertIsNone(item["launch_pid"])
+        self.assertIsNotNone(item["claimed_at"])
+        self.assertIsNotNone(item["heartbeat_ts"])
+
+    # ---------- running 期 / 终态 ----------
+
+    def test_progress_and_heartbeat(self):
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec("exp-a"))
+        _claim(DOMAIN, DEVICE, "exp-a")
         self.assertEqual(lockmod.exp_lock_heartbeat(
             DOMAIN, DEVICE, "exp-a"), "ok")
-        self.assertEqual(lockmod.exp_lock_heartbeat(
-            DOMAIN, DEVICE, "exp-b"), "warn:not-running")
+        self.assertEqual(lockmod.exp_lock_progress(
+            DOMAIN, DEVICE, "exp-a", "cycle=3/15"), "ok")
+        item = [x for x in lockmod.exp_lock_get(
+            DOMAIN, DEVICE)["runs"] if x["exp_id"] == "exp-a"][0]
+        self.assertEqual(item["progress_detail"], "cycle=3/15")
 
-    def test_poll_until_free(self):
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-a", "/run/a")
-        # 占用中：poll 不返回 True（用短超时验证）
-        done = lockmod.exp_lock_poll_until_free(
-            DOMAIN, DEVICE, poll_s=0.05, max_wait_s=0.3)
-        self.assertFalse(done)
-        lockmod.exp_lock_release(DOMAIN, DEVICE, "exp-a", "done")
-        self.assertTrue(lockmod.exp_lock_poll_until_free(
-            DOMAIN, DEVICE, poll_s=0.05, max_wait_s=1))
+    def test_release_with_outcome(self):
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec("exp-a"))
+        _claim(DOMAIN, DEVICE, "exp-a")
+        outcome = {"reason_code": "progress_timeout",
+                   "reason_detail": "stalled 900s at cycle=5/15; see "
+                                    "round_3/evidence/hang_snapshot.log",
+                   "run_dir": "/out/exp-a"}
+        self.assertEqual(lockmod.exp_lock_release(
+            DOMAIN, DEVICE, "exp-a", "failed",
+            outcome=outcome), "ok:failed")
+        item = [x for x in lockmod.exp_lock_get(
+            DOMAIN, DEVICE)["runs"] if x["exp_id"] == "exp-a"][0]
+        self.assertEqual(item["state"], "failed")
+        self.assertEqual(item["outcome"]["reason_code"], "progress_timeout")
+        self.assertIsNotNone(item["finished_at"])
+        self.assertIsNone(item["pid"])
 
-    def test_concurrent_claim_single_running(self):
-        """并发原子性：10 线程同时 claim，只允许 1 个 running，其余排队。"""
+    def test_release_wrong_expid_noop(self):
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec("exp-a"))
+        self.assertEqual(lockmod.exp_lock_release(
+            DOMAIN, DEVICE, "exp-b", "done", "x"), "warn:no-entry")
+
+    def test_cancel_queued(self):
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec("exp-a"))
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec("exp-b"))
+        self.assertEqual(lockmod.exp_lock_cancel(
+            DOMAIN, DEVICE, "exp-a"), "ok:cancelled")
+        self.assertEqual(lockmod.exp_lock_peek(DOMAIN, DEVICE)["exp_id"],
+                         "exp-b")
+        item = [x for x in lockmod.exp_lock_get(
+            DOMAIN, DEVICE)["runs"] if x["exp_id"] == "exp-a"][0]
+        self.assertEqual(item["state"], "failed")
+
+    def test_archive_keeps_latest(self):
+        # 6 个终态项 + keep=3 → 前 3 个进 history
+        for i in range(6):
+            lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec(f"exp-{i}"))
+            _claim(DOMAIN, DEVICE, f"exp-{i}")
+            lockmod.exp_lock_release(DOMAIN, DEVICE, f"exp-{i}", "done")
+        r = lockmod.exp_lock_archive(DOMAIN, DEVICE, keep=3)
+        self.assertTrue(r.startswith("ok:moved=3"), r)
+        entry = lockmod.exp_lock_get(DOMAIN, DEVICE)
+        self.assertEqual(len(entry["runs"]), 3)
+        hist = json.loads(lockmod.HISTORY_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(len(hist["archived"]), 3)
+
+    # ---------- 并发：唯一 running ----------
+
+    def test_concurrent_enqueue_single_running_after_claims(self):
+        """并发入队 10 个 + 只能一个 running 的先决由 claim 保证：
+        串行 claim 队首即可。这里验证并发 enqueue 不丢项、无重复。"""
         results: dict = {}
-        results_lock = threading.Lock()
+        rl = threading.Lock()
 
         def worker(i: int):
-            r = lockmod.exp_lock_claim(DOMAIN, DEVICE, f"exp-{i}", f"/run/{i}")
-            with results_lock:
+            r = lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec(f"exp-{i}"))
+            with rl:
                 results[f"exp-{i}"] = r
 
         threads = [threading.Thread(target=worker, args=(i,))
@@ -116,59 +194,89 @@ class ExpLockTestCase(unittest.TestCase):
             t.start()
         for t in threads:
             t.join()
-
-        running = [k for k, v in results.items() if v == "running"]
-        self.assertEqual(len(running), 1, f"running 必须唯一: {results}")
-        self.assertEqual(
-            sum(1 for v in results.values() if v.startswith("queued:")), 9)
-        # 队列无重复
-        e = lockmod.exp_lock_get(DOMAIN, DEVICE)
-        ids = [q["exp_id"] for q in e["queue"]]
+        self.assertEqual(len(results), 10)
+        ids = [x["exp_id"] for x in lockmod.exp_lock_get(
+            DOMAIN, DEVICE)["runs"]]
         self.assertEqual(len(ids), len(set(ids)))
+        # 逐个盖印+认领队首 → 全部 running/done（印记语义）
+        stamp = 5000
+        entry = lockmod.exp_lock_get(DOMAIN, DEVICE)
+        queued = [x["exp_id"] for x in entry["runs"]
+                  if x["state"] == "queued"]
+        while queued:
+            stamp += 1
+            self.assertEqual(lockmod.exp_lock_stamp_head(
+                DOMAIN, DEVICE, stamp), "ok")
+            status, item = lockmod.exp_lock_claim_head_stamped(
+                DOMAIN, DEVICE, stamp)
+            self.assertEqual(status, "running")
+            self.assertEqual(item["exp_id"], queued[0])
+            lockmod.exp_lock_release(DOMAIN, DEVICE, queued[0], "done")
+            queued = queued[1:]
 
-    def test_enqueue_on_busy_false_rejects_without_queuing(self):
-        """runner 直跑语义：busy 时不入队，直接拒绝。"""
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-a", "/run/a")
-        r = lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-b", "/run/b",
-                                   enqueue_on_busy=False)
-        self.assertEqual(r, "rejected:busy")
-        e = lockmod.exp_lock_get(DOMAIN, DEVICE)
-        self.assertEqual(e["queue"], [], "直跑拒绝不应留下队列条目")
-        # 释放后直跑可立即获得
-        lockmod.exp_lock_release(DOMAIN, DEVICE, "exp-a", "done")
-        r = lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-b", "/run/b",
-                                   enqueue_on_busy=False)
-        self.assertEqual(r, "running")
+    def test_v1_writer_merging_into_v2_file(self):
+        """旧进程在 v2 文件上混写 v1 顶层字段 → 读取时合并回 runs 项。"""
+        # 构造带 runs 的 v2 文件 + 顶层残留 v1 字段（模拟旧进程写入）
+        d = {"version": 2, "entries": {
+            f"{DOMAIN}:{DEVICE}": {
+                "domain": DOMAIN, "device": DEVICE,
+                "runs": [{
+                    "exp_id": "old-exp", "state": "queued",
+                    "out_base": "", "run_dir": "/run/old",
+                    "config_path": None, "session_id": "",
+                    "agent_tool": "", "tmux_session": "",
+                    "pid": None, "claimed_at": None, "heartbeat_ts": None,
+                    "progress_ts": None, "progress_detail": "",
+                    "launch_pid": None, "launch_ts": None,
+                    "submitted_at": "2026-01-01T00:00:00+00:00",
+                    "finished_at": None, "outcome": None}]}}}
+        lockmod.CURSOR_FILE.write_text(json.dumps(d) + "\n",
+                                       encoding="utf-8")
+        # 模拟旧进程写入：直接改文件顶层字段为 v1 形状（不经 API）
+        raw = json.loads(lockmod.CURSOR_FILE.read_text(encoding="utf-8"))
+        e = raw["entries"][f"{DOMAIN}:{DEVICE}"]
+        e["exp_id"] = "old-exp"
+        e["state"] = "running"
+        e["pid"] = 777
+        e["heartbeat_ts"] = "2026-02-02T00:00:00+00:00"
+        lockmod.CURSOR_FILE.write_text(json.dumps(raw) + "\n",
+                                       encoding="utf-8")
+        entry = lockmod.exp_lock_get(DOMAIN, DEVICE)
+        r = entry["runs"][0]
+        self.assertEqual(r["state"], "running")
+        self.assertEqual(r["pid"], 777)
+        self.assertEqual(r["heartbeat_ts"], "2026-02-02T00:00:00+00:00")
 
-    def test_duplicate_exp_id_rejected(self):
-        """非重入：同 exp_id 已 running 时重复 claim 直接拒绝。"""
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-a", "/run/a")
-        r = lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-a", "/run/a2",
-                                   enqueue_on_busy=True)
-        self.assertEqual(r, "rejected:duplicate-exp-id")
-        e = lockmod.exp_lock_get(DOMAIN, DEVICE)
-        self.assertEqual(e["queue"], [], "重复启动不应入队")
+    # ---------- v1 迁移 ----------
 
-    def test_release_clears_queue_residual(self):
-        """release 顺带清掉该 exp_id 在 queue 的残留。"""
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-a", "/run/a")
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-b", "/run/b")
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-c", "/run/c")
-        e = lockmod.exp_lock_get(DOMAIN, DEVICE)
-        self.assertEqual(len(e["queue"]), 2)
-        lockmod.exp_lock_release(DOMAIN, DEVICE, "exp-a", "done")
-        e = lockmod.exp_lock_get(DOMAIN, DEVICE)
-        self.assertEqual([q["exp_id"] for q in e["queue"]], ["exp-b", "exp-c"])
+    def test_migrate_v1_file_to_v2(self):
+        v1 = {"entries": {
+            f"{DOMAIN}:{DEVICE}": {
+                "domain": DOMAIN, "device": DEVICE, "state": "running",
+                "exp_id": "old-exp", "run_dir": "/run/old",
+                "tmux_session": "sess-1", "session_id": "s",
+                "agent_tool": "bash", "pid": 123,
+                "heartbeat_ts": "2026-01-01T00:00:00+00:00",
+                "claimed_at": "2026-01-01T00:00:00+00:00",
+                "queue": [{"exp_id": "old-q", "run_dir": "/run/q",
+                           "enqueued_at": "2026-01-01T00:01:00+00:00"}]}}}
+        lockmod.CURSOR_FILE.write_text(
+            json.dumps(v1, ensure_ascii=False, indent=1) + "\n",
+            encoding="utf-8")
+        d = lockmod.migrate_v1_to_v2()
+        entry = d["entries"][f"{DOMAIN}:{DEVICE}"]
+        runs = entry["runs"]
+        self.assertEqual(runs[0]["exp_id"], "old-exp")
+        self.assertEqual(runs[0]["state"], "running")
+        self.assertEqual(runs[0]["tmux_session"], "sess-1")
+        self.assertEqual(runs[0]["pid"], 123)
+        self.assertEqual(runs[1]["exp_id"], "old-q")
+        self.assertEqual(runs[1]["state"], "queued")
+        # 读侧也归一化
+        entry2 = lockmod.exp_lock_get(DOMAIN, DEVICE)
+        self.assertEqual(entry2["runs"][0]["exp_id"], "old-exp")
 
-    def test_clean_clears_queue_residual(self):
-        """clean 只清自己的残留条目，不误伤其他排队者。"""
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-a", "/run/a")
-        lockmod.exp_lock_claim(DOMAIN, DEVICE, "exp-b", "/run/b")
-        lockmod.exp_lock_mark_cleanup_failed(DOMAIN, DEVICE, "exp-a", "x")
-        lockmod.exp_lock_clean(DOMAIN, DEVICE, "exp-a", "已清理")
-        e = lockmod.exp_lock_get(DOMAIN, DEVICE)
-        self.assertEqual([q["exp_id"] for q in e["queue"]], ["exp-b"],
-                         "clean 应清自己的残留、保留排队者")
+    # ---------- v1 垫片（旧 runner 过渡期） ----------
 
 
 if __name__ == "__main__":

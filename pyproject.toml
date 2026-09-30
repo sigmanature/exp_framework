@@ -7,7 +7,16 @@ name = "exp-framework"
 version = "0.1.0"
 description = "Android THP/mTHP long-running experiment framework (sampling, memstress workload, device prep)"
 requires-python = ">=3.10"
+# Core runner: zero third-party deps (host prerequisite: adb in PATH).
 dependencies = []
+
+[project.optional-dependencies]
+gui = ["PySide6>=6.6"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+# 单一入口，子命令见 `expf --help`（队列: enqueue/status/...；GUI: expf ui）。
+expf = "exp_framework.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -45,7 +45,7 @@ MKBOOTIMG_BASE_ARGS = [
 
 
 def _host_tool(name: str) -> str:
-    """mkbootimg/unpack_bootimg 定位：ANDROID_HOST_BIN 目录 → PATH。"""
+    """mkbootimg/unpack_bootimg 定位：ANDROID_HOST_BIN 目录 → PATH → prebuilts 兜底。"""
     env_dir = os.environ.get("ANDROID_HOST_BIN")
     if env_dir:
         cand = Path(env_dir) / name
@@ -54,6 +54,14 @@ def _host_tool(name: str) -> str:
     found = shutil.which(name)
     if found:
         return found
+    # 兜底：$PIXEL/prebuilts/kernel-build-tools/*/bin/<name>
+    # （scheduler 若非从带 ANDROID_HOST_BIN 的 shell 启动，靠这条也能找到）
+    pixel = os.environ.get("PIXEL")
+    if pixel:
+        for d in sorted((Path(pixel) / "prebuilts" / "kernel-build-tools").glob("*/bin")):
+            cand = d / name
+            if cand.exists():
+                return str(cand)
     raise RuntimeError(
         f"找不到 {name}：设置 ANDROID_HOST_BIN 目录或加入 PATH")
 

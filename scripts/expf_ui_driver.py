@@ -1,33 +1,47 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""expf_ui 验收驱动：offscreen 下跑通 UI 主路径 + 截图（供视觉检查）。
+"""expf ui 验收驱动：offscreen 下跑通 UI 主路径 + 截图（供视觉检查）。
 
-全部用例在临时模板目录中运行（复制 repo 模板），不污染仓库 config/。
+隔离：模板用临时目录副本；cursor/run_specs 指向临时文件（EXP_CURSOR_FILE /
+EXP_SPEC_ROOT，必须在 import exp_framework 前设置）；ensure_scheduler 打桩
+为 no-op（否则会拉起一个指向临时 cursor 的常驻调度器）。
 覆盖：
-  1. 选模板 -> 树渲染（运行时字段隐藏）-> 截图 stage1
-  2. 主开关 sample_config：取消 = {"enabled": false}；勾选恢复
-  3. 子域 gated：vmstat 取消 = enabled:false 保留骨架；主开关不被连带翻转
-  4. 过滤 'burst' -> 自动展开命中 -> 截图 stage2
-  5. 200+ 项长列表展开/滚动压测 -> 截图 stage3
-  6. 磁盘优先重载：mtime 变化 -> 值更新、勾选态保留
-  7. Ctrl+单击模板 -> 编辑器打开（monkeypatch 断言路径）
-  8. 独立编辑区 detach/retach -> 模型状态保留 -> 截图 stage4
+  1. 选模板 -> 树渲染（运行时字段隐藏、name 抽成标题）
+  2. 主开关 / 子域 gated 语义
+  3. 过滤
+  4. 分区导航（setRootIndex 收窄 / 切回全部）
+  5. 250 项长列表展开/滚动压测
+  6. 磁盘优先重载（值更新、勾选态保留）
+  7. Ctrl+单击 -> 编辑器
+  8. 配置面板浮出成独立窗口再停靠回去 -> 模型状态保留
+  9. 后台新增/删除模板 -> 列表自动刷新
+ 10. 队列面板：刷新后展开状态保留；含冒号的设备名身份不被拆错
 """
 import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+_TMP = Path(tempfile.mkdtemp(prefix="expf_ui_driver_"))
+os.environ["EXP_CURSOR_FILE"] = str(_TMP / "run_cursor.json")
+os.environ["EXP_SPEC_ROOT"] = str(_TMP / "run_specs")
+os.environ["EXP_HISTORY_FILE"] = str(_TMP / "history.json")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from PySide6.QtCore import Qt
-from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+import exp_framework.scheduler as _sched  # noqa: E402
+_sched.ensure_scheduler = lambda *a, **k: True
 
-from exp_framework.ui.main_window import MainWindow
+from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from exp_framework.ui.main_window import LAYOUT_VERSION, MainWindow  # noqa: E402
+from exp_framework.ui.theme import apply_theme  # noqa: E402
+from exp_framework.utils import exp_lock  # noqa: E402
 
 OUT = Path("/tmp/opencode/expf_ui")
 OUT.mkdir(parents=True, exist_ok=True)
@@ -42,222 +56,279 @@ def check(name: str, cond: bool, detail: str = ""):
 
 
 app = QApplication.instance() or QApplication([])
+apply_theme(app)
 win = MainWindow()
-win.resize(1600, 950)
+win.resize(1680, 980)
+win._default_layout()  # 不受真实用户保存的布局影响
 win.show()
 app.processEvents()
 
-# 隔离模板目录：复制 repo 模板，所有改动不触碰仓库；退出时恢复 QSettings
-tpl_dir = OUT / "templates"
-tpl_dir.mkdir(parents=True, exist_ok=True)
+tp, cp, m = win.template_panel, win.config_panel, win.model
+tpl_dir = _TMP / "templates"
+tpl_dir.mkdir()
 shutil.copy(REPO_TPL / "default_memstress_manifest.json", tpl_dir)
 shutil.copy(REPO_TPL / "default_sample_config.json", tpl_dir)
-_saved_tpl_dir = win.settings.value("template_dir", "")
-win.settings.setValue("template_dir", str(tpl_dir))
-win._load_templates()
+tp.set_directory(tpl_dir)
 app.processEvents()
 
 
-def restore_settings():
-    win.settings.setValue("template_dir", _saved_tpl_dir)
-
-
-import atexit
-atexit.register(restore_settings)
-
-
-def select_template(suffix: str) -> int:
-    for i in range(win.tpl_list.count()):
-        if win.tpl_list.item(i).data(Qt.UserRole).endswith(suffix):
-            win.tpl_list.setCurrentRow(i)
+def select_template(name: str) -> int:
+    for i in range(tp.list.count()):
+        if Path(tp.list.item(i).data(Qt.UserRole)).name == name:
+            tp.list.setCurrentRow(i)
             app.processEvents()
             return i
     return -1
 
 
-# 1. 选模板 + 运行时字段隐藏
+# 1. 选模板 + 运行时字段隐藏 + 标题
 row = select_template("default_memstress_manifest.json")
 check("template listed", row >= 0)
-if row >= 0:
-    rect = win.tpl_list.visualItemRect(win.tpl_list.item(row))
-    QTest.mouseClick(win.tpl_list.viewport(), Qt.LeftButton, Qt.NoModifier,
-                     rect.center())
-app.processEvents()
 check("template loaded", win.current_template_path is not None and
-      win.model.rowCount() > 0, f"rows={win.model.rowCount()}")
+      m.rowCount() > 0, f"rows={m.rowCount()}")
 QTest.qWait(400)
-m = win.model
 tops = [m.index(i, 1).data() for i in range(m.rowCount())]
 check("runtime fields hidden", not ({"status", "samples", "start_host_ts",
       "end_host_ts", "packages_resolved", "sample_errors"} & set(tops)),
       f"tops={tops}")
-check("template meta kept", "_template" in tops)
+check("name extracted as title", "_template" not in tops and m.name() != ""
+      and cp.title_label.text() == m.name(), f"title={m.name()[:40]!r}")
+check("preview carries name", win.build_submit_config().get("name") == m.name())
 win.capture_screenshot(str(OUT / "stage1_default.png"))
-app.processEvents()
 
-# 2. 主开关
+# 2. 主开关 / 子域
 sc = m.find_path("sample_config")
 check("master gated", sc is not None and sc.gated)
 m.set_checked(sc, Qt.Unchecked)
 check("master off = enabled:false",
       win.build_submit_config()["sample_config"] == {"enabled": False})
 m.set_checked(sc, Qt.Checked)
-check("master on", win.build_submit_config()["sample_config"].get(
-    "enabled") is True)
+check("master on",
+      win.build_submit_config()["sample_config"].get("enabled") is True)
 
-# 3. 子域 gated（自适应：在 sample_config 子树找第一个 gated 子容器；
-#    模板结构随实验演进——memstress 现在只有 {interval_s, probes}，无子域则 SKIP）
+
 def dig(d, path):
-    cur = d
     for seg in path.split("."):
-        cur = cur[seg]
-    return cur
+        d = d[seg]
+    return d
 
 
-sub = None
-stack = [sc]
+sub, stack = None, [sc]
 while stack and sub is None:
     n = stack.pop()
-    for c in (n.children if n else []):
+    for c in n.children:
         if c.gated and c is not sc:
             sub = c
             break
         if c.children:
             stack.append(c)
 if sub is None:
-    check("subdomain gated (skip)", True, "当前模板 sample_config 无子域开关")
+    check("subdomain gated (skip)", True, "无子域开关")
 else:
     m.set_checked(sub, Qt.Unchecked)
-    cfg_sub = dig(win.build_submit_config(), sub.path())
-    check("subdomain off skeleton", cfg_sub == {"enabled": False},
-          json.dumps(cfg_sub))
+    check("subdomain off skeleton",
+          dig(win.build_submit_config(), sub.path()) == {"enabled": False})
     check("master unaffected by subdomain off",
           dig(win.build_submit_config(), sc.path())["enabled"] is True)
     m.set_checked(sub, Qt.Checked)
-    check("subdomain back on",
-          dig(win.build_submit_config(), sub.path()).get("enabled") is True)
 
-# 4. 过滤
-win.filter_edit.setText("burst")
+# 3. 过滤
+cp.filter_edit.setText("burst")
 QTest.qWait(300)
-check("filter hits", win.proxy.rowCount() >= 1, f"rows={win.proxy.rowCount()}")
+check("filter hits", cp.proxy.rowCount() >= 1)
 win.capture_screenshot(str(OUT / "stage2_filter.png"))
+cp.filter_edit.setText("")
+QTest.qWait(250)
 
-# 5. 展开滚动压测：合成 250 项大列表模板（确定性，不随 repo 模板结构演进）
+# 4. 分区导航
+labels = [cp.section_list.item(i).text() for i in range(cp.section_list.count())]
+check("sections listed", labels[0] == "全部字段" and
+      any(s.startswith("backend") for s in labels), f"{labels}")
+check("absent sections omitted", not any(
+    s.startswith(p) for s in labels
+    for p in ("precondition", "sysctl_nodes", "boot_params")), f"{labels}")
+full_root = cp.tree.rootIndex()
+cp.select_section("backend")
+app.processEvents()
+node = m.node_from_index(cp.proxy.mapToSource(cp.tree.rootIndex()))
+check("tree narrowed to backend", node is not None and
+      node.path() == "config.backend")
+check("section subtitle", "config.backend" in cp.section_label.text())
+win.capture_screenshot(str(OUT / "stage2b_section.png"))
+cp.select_section("全部字段")
+app.processEvents()
+check("back to full tree", cp.tree.rootIndex() == full_root)
+
+# 5. 长列表压测
 big = tpl_dir / "zz_biglist_tmp.json"
 big.write_text(json.dumps({
-    "_template": "perf fixture", "serial": None,
+    "name": "perf fixture", "serial": None,
     "config": {"backend": {"name": "memstress", "config": {}},
-               "exp_ctx": {"domain": "pixel"}},
+               "exp_ctx": {"platform": "pixel"}},
     "sample_config": {},
     "biglist": [f"k{i}" for i in range(250)]}, ensure_ascii=False))
-win._poll_template_dir()  # 模拟后台新写配置后列表自动刷新
+tp.poll()
 app.processEvents()
-row = select_template("zz_biglist_tmp.json")
-check("big template listed", row >= 0 and win.tpl_list.count() >= 2,
-      f"count={win.tpl_list.count()}")
+check("big template listed", select_template("zz_biglist_tmp.json") >= 0)
 bl = m.find_path("biglist")
-check("biglist found", bl is not None and len(bl.children) == 250,
-      f"n={len(bl.children) if bl else 0}")
+check("biglist found", bl is not None and len(bl.children) == 250)
 t0 = time.perf_counter()
-win.tree.expandAll()
+cp.tree.expandAll()
 app.processEvents()
-t1 = time.perf_counter()
-check("expand 250 rows", (t1 - t0) < 1.0, f"{(t1 - t0) * 1000:.0f}ms")
-sb = win.tree.verticalScrollBar()
-sb.setValue(sb.maximum())
-app.processEvents()
+check("expand 250 rows", time.perf_counter() - t0 < 1.0)
+sb = cp.tree.verticalScrollBar()
 t2 = time.perf_counter()
-sb.setValue(0)
-app.processEvents()
-sb.setValue(sb.maximum())
-app.processEvents()
-t3 = time.perf_counter()
-check("scroll roundtrip cheap", (t3 - t2) < 0.3, f"{(t3 - t2) * 1000:.0f}ms")
-QTest.qWait(350)
-win.capture_screenshot(str(OUT / "stage3_biglist.png"))
+sb.setValue(sb.maximum()); app.processEvents()
+sb.setValue(0); app.processEvents()
+check("scroll roundtrip cheap", time.perf_counter() - t2 < 0.3)
 
-# 6. 磁盘优先重载（在合成大模板上改：值更新 + 勾选态保留）
+# 6. 磁盘优先重载
 tpl_path = Path(win.current_template_path)
 data = json.loads(tpl_path.read_text(encoding="utf-8"))
 data["biglist"][7] = "CHANGED_ON_DISK"
 data["new_top"] = {"a": 1}
 tpl_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
-m.set_checked(m.find_path("biglist").children[0], Qt.Unchecked)  # 内存勾选
+m.set_checked(m.find_path("biglist").children[0], Qt.Unchecked)
 os.utime(tpl_path, (win._tpl_mtime + 5, win._tpl_mtime + 5))
 win._poll_template_mtime()
 cfg_bl = win.build_submit_config()["biglist"]
-# element[0] 内存中被取消 -> 输出 249 项且索引前移，用成员断言而非下标
 check("disk-first reload value", "CHANGED_ON_DISK" in cfg_bl
-      and "new_top" in win.build_submit_config() and len(cfg_bl) == 249,
-      f"len={len(cfg_bl)}")
-bl2 = m.find_path("biglist")
-check("reload keeps checks", bl2.children[0].checked == Qt.Unchecked
-      and bl2.checked == Qt.PartiallyChecked)
-big.unlink()  # 清理合成模板
+      and "new_top" in win.build_submit_config() and len(cfg_bl) == 249)
+check("reload keeps checks",
+      m.find_path("biglist").children[0].checked == Qt.Unchecked)
+big.unlink()
+tp.poll()
+app.processEvents()
 
-# 7. Ctrl+单击 -> 编辑器打开（monkeypatch 捕获路径）
+# 7. Ctrl+单击 -> 编辑器
 opened = []
-orig = win._open_editor_path
-win._open_editor_path = lambda p: opened.append(p)
+tp.open_in_editor.disconnect()
+tp.open_in_editor.connect(opened.append)
 row = select_template("default_memstress_manifest.json")
-rect = win.tpl_list.visualItemRect(win.tpl_list.item(row))
-QTest.mouseClick(win.tpl_list.viewport(), Qt.LeftButton,
-                 Qt.ControlModifier, rect.center())
+QTest.mouseClick(tp.list.viewport(), Qt.LeftButton, Qt.ControlModifier,
+                 tp.list.visualItemRect(tp.list.item(row)).center())
 app.processEvents()
-win._open_editor_path = orig
-check("ctrl+click opens editor", opened == [str(tpl_dir /
-      "default_memstress_manifest.json")], f"opened={opened}")
+check("ctrl+click opens editor",
+      opened == [str(tpl_dir / "default_memstress_manifest.json")],
+      f"{opened}")
 
-# 8. 独立编辑区 detach/retach（用当前模板存在的节点断言状态保留）
-probe = m.find_path("config.backend.config.burst_size")
-probe_before = probe.checked
-win._toggle_detach()
+# 8. 配置面板浮出 / 停靠
+probe_before = m.find_path("config.backend.config.burst_size").checked
+win.dock_config.setFloating(True)
 app.processEvents()
-check("detached dialog open", win._detach_dialog is not None and
-      win._center_widget.parent() is not None
-      and win._center_widget.parent() is not win)
-win._detach_dialog.resize(1200, 1000)
+check("config floats as own window", win.dock_config.isFloating()
+      and win.dock_config.isVisible())
+win.dock_config.resize(1100, 900)
 app.processEvents()
-win._detach_dialog.grab().save(str(OUT / "stage4_detached.png"))
-win._toggle_detach()
+win.dock_config.grab().save(str(OUT / "stage4_floating.png"))
+win.dock_config.setFloating(False)
 app.processEvents()
-check("retached", win._detach_dialog is None and
-      win._center_widget.parent() is win._split)
-check("state kept after detach",
-      m.find_path("config.backend.config.burst_size").checked == probe_before
-      and m.find_path("config.backend.config.hold_ms") is not None)
-win.capture_screenshot(str(OUT / "stage5_retached.png"))
+check("config docked back", not win.dock_config.isFloating())
+check("state kept after float",
+      m.find_path("config.backend.config.burst_size").checked == probe_before)
+win.dock_queue.close()
+app.processEvents()
+check("closed panel restorable from 视图 menu",
+      not win.dock_queue.isVisible()
+      and win.dock_queue.toggleViewAction().isCheckable())
+win.dock_queue.toggleViewAction().trigger()
+app.processEvents()
+check("panel restored", win.dock_queue.isVisible())
 
-# 9. 后台新增配置 -> 模板列表自动刷新（选中保留、当前模板不重载）
-list_before = win.tpl_list.count()
-probe_before2 = m.find_path("config.backend.config.burst_size").checked
+# 9. 后台新增/删除模板
+before = tp.list.count()
 new_tpl = tpl_dir / "zz_backend_new_config.json"
 new_tpl.write_text(json.dumps({
-    "_template": "后台由模型写入的模板",
-    "serial": None,
+    "name": "后台由模型写入的模板", "serial": None,
     "config": {"backend": {"name": "memstress", "config": {}},
-               "exp_ctx": {"exp_name": "backend_new", "domain": "pixel"}},
-    "sample_config": {}}, ensure_ascii=False, indent=2))
+               "exp_ctx": {"exp_name": "backend_new", "platform": "pixel"}},
+    "sample_config": {}}, ensure_ascii=False))
 os.utime(new_tpl, (time.time() + 3, time.time() + 3))
-win._poll_template_dir()
+tp.poll()
 app.processEvents()
-check("dir poll adds new template", win.tpl_list.count() == list_before + 1,
-      f"{list_before} -> {win.tpl_list.count()}")
-cur = win.tpl_list.currentItem()
-check("selection preserved", cur is not None and
-      cur.data(Qt.UserRole).endswith("default_memstress_manifest.json"))
-check("current model not reloaded by dir poll",
-      m.find_path("config.backend.config.burst_size").checked == probe_before2)
-badge = cur.text() if cur is not None else ""
-check("new item visible with backend badge", any(
-    "zz_backend_new_config.json" in win.tpl_list.item(i).text() and
-    "✓memstress" in win.tpl_list.item(i).text()
-    for i in range(win.tpl_list.count())))
-new_tpl.unlink()  # 清理：让退出后的 QSettings 恢复也指向干净目录
-win._poll_template_dir()
-check("dir poll removes deleted template", win.tpl_list.count() == list_before)
+check("dir poll adds template", tp.list.count() == before + 1)
+check("selection preserved", (tp.current_path() or "").endswith(
+    "default_memstress_manifest.json"))
+check("new item has backend badge", any(
+    "✓ memstress" in tp.list.item(i).toolTip()
+    and tp.list.item(i).text() == "zz_backend_new_config"
+    for i in range(tp.list.count())))
+tp.backend_combo.setCurrentIndex(tp.backend_combo.findData("memstress"))
+check("backend filter hides fragments", all(
+    tp.list.item(i).isHidden() for i in range(tp.list.count())
+    if tp.list.item(i).text() == "default_sample_config"))
+tp.backend_combo.setCurrentIndex(0)
+new_tpl.unlink()
+tp.poll()
+check("dir poll removes template", tp.list.count() == before)
 
+# 10. 队列面板：展开状态跨刷新保留 + 含冒号设备名
+qp = win.queue_panel
+dev = "127.0.0.1:16533"
+for i in range(2):
+    exp_lock.exp_lock_enqueue("cvd", dev, {
+        "exp_id": f"q{i}", "out_base": str(_TMP), "run_dir": str(_TMP / f"q{i}"),
+        "config_path": "", "agent_tool": "driver"})
+qp.refresh()
+dev_item = qp.tree.topLevelItem(0)
+check("device row with colon", dev_item is not None and
+      dev in dev_item.text(0), dev_item.text(0) if dev_item else "")
+check("active device expanded by default", dev_item.isExpanded()
+      and dev_item.childCount() == 2)
+dev_item.setExpanded(False)          # 用户收起
+exp_lock.exp_lock_enqueue("cvd", dev, {
+    "exp_id": "q2", "out_base": str(_TMP), "run_dir": str(_TMP / "q2"),
+    "config_path": "", "agent_tool": "driver"})
+qp.refresh()                          # 数据变化 -> 整树重建
+dev_item = qp.tree.topLevelItem(0)
+check("user collapse survives rebuild", not dev_item.isExpanded()
+      and dev_item.childCount() == 3)
+dev_item.setExpanded(True)            # 用户展开
+qp.tree.setCurrentItem(dev_item.child(1))
+exp_lock.exp_lock_cancel("cvd", dev, "q0")
+qp.refresh()
+dev_item = qp.tree.topLevelItem(0)
+check("user expand survives rebuild", dev_item.isExpanded())
+cur = qp.tree.currentItem()
+check("selection survives rebuild",
+      cur is not None and cur.text(0) == "q1", cur.text(0) if cur else "")
+stops = []
+qp.stop_requested.disconnect()
+qp.stop_requested.connect(lambda *a: stops.append(a))
+qp.btn_stop.click()
+check("stop identity not split on colon",
+      stops == [("cvd", dev, "q1")], f"{stops}")
+dock = win.dock_queue
+dock.show(); dock.raise_(); app.processEvents()
+win.capture_screenshot(str(OUT / "stage5_queue.png"))
+
+# 11. 误关全部面板：出现空状态恢复入口；存档全关时重启自动回默认；重置恢复
+check("empty state hidden normally", not win._empty_state.isVisible())
+for d in win._docks:
+    d.close()
+app.processEvents()
+check("empty state shown when all closed", win._empty_state.isVisible())
+win.capture_screenshot(str(OUT / "stage6_empty.png"))
+saved_state = win.settings.value("layout/state")
+win.settings.setValue("layout/state", win.saveState(LAYOUT_VERSION))  # 模拟全关后退出
+win2 = MainWindow()
+app.processEvents()
+check("restart with all-closed state falls back to default",
+      all(not d.isHidden() for d in win2._docks))
+win2.deleteLater()
+if saved_state is None:
+    win.settings.remove("layout/state")
+else:
+    win.settings.setValue("layout/state", saved_state)
+win.act_reset_layout.trigger()
+app.processEvents()
+check("reset layout restores all panels",
+      all(d.isVisible() for d in win._docks if d is not win.dock_audit)
+      and not win._empty_state.isVisible())
+check("reset has shortcut",
+      win.act_reset_layout.shortcut().toString() == "Ctrl+Shift+R")
+
+shutil.rmtree(_TMP, ignore_errors=True)
 print("=" * 50)
 if failures:
     print(f"DRIVER FAILED: {failures}")

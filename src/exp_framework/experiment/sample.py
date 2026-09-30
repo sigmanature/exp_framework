@@ -30,6 +30,7 @@ from exp_framework.utils.lockstat_utils import (capture_lock_stat, lock_stat_del
 from exp_framework.utils.sampling_utils import (run_derive_metrics,)
 from exp_framework.utils.trace_utils import (validate_events, deploy_trace_probe,
                                start_trace_probe, stop_trace_probe)
+from exp_framework.utils import simpleperf_utils
 from exp_framework.utils.vmstat_utils import (derive_vmstat_csv, read_vmstat)
 
 _TASKTIME_DEV = "/data/local/tmp/tasktime"
@@ -47,8 +48,20 @@ def sample_cleanup_remote(serial: str) -> None:
     from exp_framework.utils import adb_utils
     for cmd in (
         f"touch {trace_utils.PROBE_DIR}/stop 2>/dev/null; "
-        "echo 0 > /sys/kernel/tracing/tracing_on 2>/dev/null; true",
+        "echo 0 > /sys/kernel/tracing/tracing_on 2>/dev/null; "
+        "echo 0 > /sys/kernel/tracing/options/stacktrace 2>/dev/null; "
+        "for f in /sys/kernel/tracing/instances/*/options/stacktrace; do "
+        "[ -e \"$f\" ] && echo 0 > \"$f\" 2>/dev/null; done; true",
         "pkill -x tasktime 2>/dev/null; true",
+        "P=$(cat /data/local/tmp/simpleperf.pid 2>/dev/null); "
+        "[ -n \"$P\" ] && kill -INT $P 2>/dev/null; "
+        "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do "
+        "[ -z \"$P\" ] && break; kill -0 $P 2>/dev/null || break; sleep 1; done; "
+        "rm -f /data/local/tmp/simpleperf.pid /data/local/tmp/simpleperf.log "
+        "/data/local/tmp/simpleperf_probe.sh; true",
+        "for f in /data/local/tmp/cycle_probe/raw/*.pid; do "
+        "[ -f \"$f\" ] && kill $(cat \"$f\") 2>/dev/null; done; "
+        "rm -f /data/local/tmp/cycle_probe/raw/*.pid; true",
     ):
         try:
             adb_utils.adb_shell_root(serial, cmd, timeout_s=5, check=False)
@@ -79,6 +92,28 @@ def sample_device_residuals(serial: str) -> List[str]:
             problems.append(f"tasktime 残留 ({cnt})")
     except Exception as exc:
         problems.append(f"tasktime residual check failed: {exc}")
+    try:
+        pid = adb_utils.adb_shell_root(
+            serial, "cat /data/local/tmp/simpleperf.pid 2>/dev/null",
+            timeout_s=5, check=False).strip()
+        if pid.isdigit() and adb_utils.adb_shell_root(
+                serial, f"kill -0 {pid} 2>/dev/null && echo alive",
+                timeout_s=5, check=False).strip():
+            problems.append(f"simpleperf 残留 (pid {pid})")
+    except Exception as exc:
+        problems.append(f"simpleperf residual check failed: {exc}")
+    try:
+        out = adb_utils.adb_shell_root(
+            serial,
+            "for f in /sys/kernel/tracing/options/stacktrace "
+            "/sys/kernel/tracing/instances/*/options/stacktrace; do "
+            "[ -e \"$f\" ] && [ \"$(cat \"$f\" 2>/dev/null)\" != \"0\" ] "
+            "&& echo \"$f\"; done",
+            timeout_s=5, check=False)
+        if (out or "").strip():
+            problems.append(f"stacktrace 残留: {(out or '').strip()[:80]}")
+    except Exception as exc:
+        problems.append(f"stacktrace residual check failed: {exc}")
     return problems
 
 
@@ -438,6 +473,18 @@ def sample_start(serial: str, out_dir: Path, sample_cfg: Dict[str, Any],
               f"{', '.join((c.get('name') or 'main') for c in trace_captures)}",
               file=sys.stderr)
 
+    # ---- simpleperf：与 trace 并列，按 sample_config.simpleperf 采集 ----
+    sp_cfg = dict(sample_cfg.get("simpleperf", {}) or {})
+    if simpleperf_utils.is_enabled(sp_cfg):
+        try:
+            simpleperf_utils.start(serial, sp_cfg)
+            print(f"[{serial}] simpleperf started: target={sp_cfg.get('target')} "
+                  f"-e {sp_cfg.get('event')} out={sp_cfg.get('out', 'simpleperf.data')}",
+                  file=sys.stderr)
+        except Exception as error:  # noqa: BLE001
+            print(f"[{serial}] simpleperf start failed: {error}",
+                  file=sys.stderr)
+
     if trace_captures:
         for cap in trace_captures:
             missing = validate_events(
@@ -557,6 +604,16 @@ def sample_end(serial: str, out_dir: Path, sample_cfg: Dict[str, Any],
                   file=sys.stderr)
         except Exception as error:
             print(f"[{serial}] trace probe stop failed: {error}", file=sys.stderr)
+
+    # simpleperf stop + pull
+    if simpleperf_utils.is_enabled(sample_cfg.get("simpleperf", {})):
+        try:
+            sp_cfg = dict(sample_cfg.get("simpleperf", {}) or {})
+            local = simpleperf_utils.stop(serial, sp_cfg, out_dir)
+            print(f"[{serial}] simpleperf stopped; data at {local}",
+                  file=sys.stderr)
+        except Exception as error:  # noqa: BLE001
+            print(f"[{serial}] simpleperf stop failed: {error}", file=sys.stderr)
 
     # tasktime finish + delta
     if sess.tasktime_targets:

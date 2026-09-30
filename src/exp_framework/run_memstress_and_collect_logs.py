@@ -212,8 +212,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     def _handler(sig, frame):
         print("\n[stopping]")
-        experiment_runner.record_stop_reason(
-            "signal", f"{experiment_runner._signal_name(sig)} (sig={sig})")
+        for s in list(experiment_runner._ACTIVE_SESSIONS):
+            try:
+                s.set_outcome(
+                    "signal",
+                    f"{experiment_runner._signal_name(sig)} (sig={sig})")
+            except Exception:
+                pass
         stop_event.set()
         threading.Thread(target=experiment_runner.device_cleanup,
                          args=(args.serial,), daemon=True).start()

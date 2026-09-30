@@ -145,8 +145,11 @@ def _generate_device_cycle_script(
     hold_ms: int,
     launch_gap_ms: int,
     cycle_sleep_ms: int,
-    seed: int,
+    seed: Optional[int],
     mode: str,
+    home_after_launch: bool = True,
+    home_before_launch: bool = False,
+    pre_launch_settle_ms: int = 300,
     float_extras: Dict[str, float],
 ) -> str:
     """生成设备端 memstress cycle 脚本（Android sh）。"""
@@ -154,16 +157,42 @@ def _generate_device_cycle_script(
     for k, v in float_extras.items():
         extras_args += " --ef " + shlex.quote(k) + " " + shlex.quote(f"{v:.8g}")
 
-    # 与历史 host 端算法完全一致：持久 random.Random(seed)，每 cycle 洗牌
-    # 副本后取 order[:burst_size]；由 host 生成具体顺序写入脚本。
-    rng = random.Random(seed)
+    # home_after_launch=False -> launch 后不切走（配合大 hold_ms 等价 memory_test
+    # 的“启动后停留 N 秒”：让本次启动的内存申请走完一轮回收，测稳态而非瞬时冲刷）。
+    home_cmd = ("input keyevent KEYCODE_HOME >/dev/null 2>&1"
+                if home_after_launch else "true  # home_after_launch=false")
+
+    # home_before_launch=True -> 每次 launch 前把前台归零（HOME）+ 关系统弹窗。
+    # 动机：不按 HOME 时，上一个 app 的欢迎/插件页或系统授权弹窗会占着前台，
+    # 导致本次 am start -W 等不到目标 Activity resumed -> 10s 超时（实测
+    # mobileqq 被微信 com.tencent.mm/.plugin.account.ui.WelcomeActivity 挡住）。
+    # 因为 HOME 在 launch *之前*，launch 之后的 hold_ms 驻留语义不受影响。
+    pre_launch_cmd = (
+        "input keyevent KEYCODE_HOME >/dev/null 2>&1\n"
+        "    am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS "
+        ">/dev/null 2>&1\n"
+        "    sleep_ms $PRE_LAUNCH_MS"
+    ) if home_before_launch else "true  # home_before_launch=false"
+
+    # seed 为 None -> 顺序启动：每 cycle 取连续 burst_size 个，跨到末尾环绕。
+    # 否则保持历史行为：persistent random.Random(seed) 每 cycle 洗牌取前 burst_size。
     cycle_cases: List[str] = []
-    for cycle in range(1, max_cycles + 1):
-        order = list(components)
-        rng.shuffle(order)
-        selected = order[:max(1, burst_size)]
-        argv = " ".join(shlex.quote(comp) for comp in selected)
-        cycle_cases.append(f"  {cycle}) set -- {argv} ;;")
+    if seed is None:
+        n = len(components)
+        step = max(1, burst_size)
+        for cycle in range(1, max_cycles + 1):
+            start = ((cycle - 1) * step) % n
+            selected = [components[(start + k) % n] for k in range(step)]
+            argv = " ".join(shlex.quote(comp) for comp in selected)
+            cycle_cases.append(f"  {cycle}) set -- {argv} ;;")
+    else:
+        rng = random.Random(seed)
+        for cycle in range(1, max_cycles + 1):
+            order = list(components)
+            rng.shuffle(order)
+            selected = order[:max(1, burst_size)]
+            argv = " ".join(shlex.quote(comp) for comp in selected)
+            cycle_cases.append(f"  {cycle}) set -- {argv} ;;")
     cycle_case_body = "\n".join(cycle_cases)
 
     script = f"""#!/system/bin/sh
@@ -172,19 +201,24 @@ echo -1000 > /proc/self/oom_score_adj
 
 SELF=/data/local/tmp/runner_self.log
 echo "start pid=$$ adj=$(cat /proc/self/oom_score_adj 2>/dev/null) ppid=$PPID up=$(awk '{{print $1}}' /proc/uptime)" >> "$SELF"
+echo $$ > /data/local/tmp/memstress_pid
 trap 'echo "trap EXIT up=$(cat /proc/uptime)" >> "$SELF"' EXIT
 trap 'echo "trap TERM/INT up=$(cat /proc/uptime)" >> "$SELF"; echo "terminated_by_signal up=$(cat /proc/uptime)" > "$DONE"; exit 143' TERM INT
 
 LOG=/data/local/tmp/memstress_cycles.tsv
 EVENTS=/data/local/tmp/memstress_events.tsv
+LTYPES=/data/local/tmp/memstress_launch_types.tsv
+LMETRICS=/data/local/tmp/memstress_launch_metrics.tsv
+WEND=/data/local/tmp/memstress_workload_end
 DONE=/data/local/tmp/memstress_done
 STOP=/data/local/tmp/memstress_stop
-rm -f "$LOG" "$EVENTS" "$DONE" "$STOP"
+rm -f "$LOG" "$EVENTS" "$LTYPES" "$LMETRICS" "$WEND" "$DONE" "$STOP" /data/local/tmp/hang_snapshot.log
 
 MAX_CYCLES={max_cycles}
 BURST_SIZE={burst_size}
 HOLD_MS={hold_ms}
 LAUNCH_GAP_MS={launch_gap_ms}
+PRE_LAUNCH_MS={pre_launch_settle_ms}
 CYCLE_SLEEP_MS={cycle_sleep_ms}
 SEED={seed}
 MODE={shlex.quote(mode)}
@@ -194,33 +228,45 @@ sanitize_one_line() {{
 }}
 
 sleep_ms() {{
-  ms=$1
-  [ "$ms" -le 0 ] && return 0
+  # local 是关键：POSIX sh 无函数作用域，而 sleep_ms_check() 会调用本函数。
+  # 两边任一变量同名（如 `ms`/`_ms`）都会被内层赋值清掉，5s 直接退化成
+  # 一次 200ms（实测踩过两次，第二次是"都改名成 _ms"仍同名）。
+  local _wait_ms=$1
+  [ "$_wait_ms" -le 0 ] && return 0
   if command -v usleep >/dev/null 2>&1; then
-    usleep $((ms * 1000))
+    usleep $((_wait_ms * 1000))
     return $?
   fi
   if command -v toybox >/dev/null 2>&1; then
-    toybox usleep $((ms * 1000))
+    toybox usleep $((_wait_ms * 1000))
     return $?
   fi
-  echo "missing_usleep ms=$ms" >> "$EVENTS"
+  echo "missing_usleep ms=$_wait_ms" >> "$EVENTS"
   return 97
+}}
+
+# 读进程累计 minflt/majflt/utime/stime（utime/stime 单位=clock tick, 100Hz）
+# 输出: "minflt majflt utime stime"（pid 不存在则全 0）
+procstat() {{
+  [ -z "$1" ] && {{ echo "0 0 0 0"; return 0; }}
+  _s=$(cat /proc/$1/stat 2>/dev/null) || {{ echo "0 0 0 0"; return 0; }}
+  _r=${{_s#*) }}
+  set -- $_r
+  echo "${{8:-0}} ${{10:-0}} ${{12:-0}} ${{13:-0}}"
 }}
 
 # sleep in 200ms slices, aborting as soon as STOP appears
 sleep_ms_check() {{
-  ms=$1
-  [ "$ms" -le 0 ] && return 0
-  step=200
-  while [ "$ms" -gt 0 ]; do
+  local _left_ms=$1 _slice_ms=200
+  [ "$_left_ms" -le 0 ] && return 0
+  while [ "$_left_ms" -gt 0 ]; do
     [ -e "$STOP" ] && {{ echo "stopped cycle=$cycle" > "$DONE"; exit 143; }}
-    if [ "$ms" -ge "$step" ]; then
-      sleep_ms "$step" || return $?
-      ms=$((ms - step))
+    if [ "$_left_ms" -ge "$_slice_ms" ]; then
+      sleep_ms "$_slice_ms" || return $?
+      _left_ms=$((_left_ms - _slice_ms))
     else
-      sleep_ms "$ms" || return $?
-      ms=0
+      sleep_ms "$_left_ms" || return $?
+      _left_ms=0
     fi
   done
 }}
@@ -253,16 +299,30 @@ for cycle in $(seq 1 $MAX_CYCLES); do
     [ -e "$STOP" ] && {{ echo "stopped cycle=$cycle" > "$DONE"; exit 143; }}
     pos=$((pos + 1))
     ts_start=$(awk '{{print $1}}' /proc/uptime)
-    output=$(timeout 10 am start -W -n "$comp"{extras_args} 2>&1)
+    AM_OUT=/data/local/tmp/am_last.out
+    rm -f "$AM_OUT"
+    # cold/hot 判定：以 PID 是否存在为准（不改设备状态），与同事口径一致。
+    # 收益（大页）应主要体现在 cold 启动上，必须把两类分开看。
+    _pkg=${{comp%/*}}
+    if [ -n "$(pidof "$_pkg" 2>/dev/null)" ]; then _ltype=hot; else _ltype=cold; fi
+    _pid0=$(pidof "$_pkg" 2>/dev/null | head -1)
+    {pre_launch_cmd}
+    timeout 10 am start -W -n "$comp"{extras_args} > "$AM_OUT" 2>&1
     rc=$?
+    output=$(cat "$AM_OUT" 2>/dev/null)
     if [ $rc -eq 124 ]; then
       # am start hung: take a targeted state snapshot (who blocks the launch),
       # nudge the UI once (mimics a finger touch), then move on immediately.
       ts_timeout=$(awk '{{print $1}}' /proc/uptime)
       comp_pkg=${{comp%/*}}
       echo "=== cycle=$cycle comp=$comp hang @${{ts_timeout}}s ===" >> /data/local/tmp/hang_snapshot.log
-      {{ echo ---pidof---; pidof "$comp_pkg" 2>/dev/null; echo ---proc-stat---; ps -A -o PID,STAT,NAME 2>/dev/null | awk -v p="$comp_pkg" '$3 ~ p {{print}}'; echo ---resumed---; dumpsys activity activities 2>/dev/null | awk '/mResumedActivity|mFocusedApp/ {{print}}'; echo ---dropbox-anr---; ls -t /data/system/dropbox 2>/dev/null | head -5; echo ---dmesg---; dmesg 2>/dev/null | tail -10; }} >> /data/local/tmp/hang_snapshot.log 2>&1
-      input tap 540 1200 >/dev/null 2>&1
+      DUMPSYS_OUT=/data/local/tmp/dump_act.txt
+      DMESG_OUT=/data/local/tmp/dmesg.txt
+      timeout 5 dumpsys activity activities > "$DUMPSYS_OUT" 2>/dev/null
+      timeout 5 dmesg > "$DMESG_OUT" 2>/dev/null
+      {{ echo ---pidof---; pidof "$comp_pkg" 2>/dev/null; echo ---proc-stat---; ps -A -o PID,STAT,NAME 2>/dev/null | awk -v p="$comp_pkg" '$3 ~ p {{print}}'; echo ---resumed---; awk '/mResumedActivity|mFocusedApp/ {{print}}' "$DUMPSYS_OUT"; echo ---dropbox-anr---; ls -t /data/system/dropbox 2>/dev/null | head -5; echo ---dmesg---; tail -10 "$DMESG_OUT"; }} >> /data/local/tmp/hang_snapshot.log 2>&1
+      input keyevent KEYCODE_HOME >/dev/null 2>&1
+      am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1
       sleep 1
       ts_end=$(awk '{{print $1}}' /proc/uptime)
       elapsed=$(awk -v a="$ts_start" -v b="$ts_end" 'BEGIN {{printf "%.2f", b - a}}')
@@ -271,6 +331,9 @@ for cycle in $(seq 1 $MAX_CYCLES); do
     fi
     ts_end=$(awk '{{print $1}}' /proc/uptime)
     elapsed=$(awk -v a="$ts_start" -v b="$ts_end" 'BEGIN {{printf "%.2f", b - a}}')
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$comp" "$_ltype" "$ts_start" "$elapsed" >> "$LTYPES"
+    _pid1=$(pidof "$_pkg" 2>/dev/null | head -1)
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$_pkg" "$_ltype" post_launch "${{_pid1:-0}}" "$(procstat "${{_pid1:-}}")" "$elapsed" >> "$LMETRICS"
     bad=0
     is_timeout=0
     case "$output" in
@@ -284,7 +347,8 @@ for cycle in $(seq 1 $MAX_CYCLES); do
         echo "missing_sleep_helper hold_ms=$HOLD_MS" > "$DONE"
         exit 97
       fi
-      input keyevent KEYCODE_HOME >/dev/null 2>&1
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$_pkg" "$_ltype" post_dwell "${{_pid1:-0}}" "$(procstat "${{_pid1:-}}")" "$elapsed" >> "$LMETRICS"
+      {home_cmd}
     elif [ $is_timeout -eq 1 ]; then
       msg=$(sanitize_one_line "$output")
       printf '%s\ttimeout\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$comp" "$rc" "$elapsed" "$ts_start" "$msg" >> "$EVENTS"
@@ -319,6 +383,7 @@ for cycle in $(seq 1 $MAX_CYCLES); do
   fi
 done
 
+awk '{{print $1}}' /proc/uptime > "$WEND"
 echo "total_cycles=$MAX_CYCLES total_ok=$total_ok total_err=$total_err" > "$DONE"
 """
     return script
@@ -333,13 +398,84 @@ class Memstress(Experiment):
     def _cfg(self, key: str, default=None):
         return self.backend_config.get(key, default)
 
-    # ---- prepare：设备准备 + 包/活动解析 ----
+    # ---- 进展探针（RunMonitor 用） ----
+
+    def _device_progress_raw(self) -> tuple:
+        """读设备端进展产物：events 行数 + 已完成 cycle 数。"""
+        from exp_framework.utils import adb_utils
+        out = adb_utils.adb_shell_root(
+            self.serial,
+            "wc -l < /data/local/tmp/memstress_events.tsv 2>/dev/null; "
+            "wc -l < /data/local/tmp/memstress_cycles.tsv 2>/dev/null",
+            timeout_s=10, check=False).strip()
+        lines = out.replace("\r\n", "\n").split("\n")
+        ev = int(lines[0]) if len(lines) > 0 and lines[0].isdigit() else 0
+        cy = int(lines[1]) if len(lines) > 1 and lines[1].isdigit() else 0
+        return ev, cy
+
+    def progress(self):
+        """(单调计数, 摘要锚点)：events 行数推进 = 有工作进展。"""
+        try:
+            ev, cy = self._device_progress_raw()
+        except Exception:
+            return None
+        return ev, f"cycle={cy}/{self._cfg('max_cycles', 10)}"
+
+    def evidence(self, reason_code: str) -> List[str]:
+        """progress_timeout 时最相关证据：hang_snapshot + events + runner_self。"""
+        return ["hang_snapshot.log", "device_events.tsv", "runner_self.log"]
+
+    # ---- proact_keeper：每 100ms 写 compaction_proactiveness 触发 proactive ----
+
+    _PROACT_SH = "/data/local/tmp/proact_keep.sh"
+    _PROACT_STOP = "/data/local/tmp/proact_keep_stop"
+
+    def _start_proact_keeper(self) -> None:
+        script = f"""#!/system/bin/sh
+STOP={self._PROACT_STOP}
+PID=/data/local/tmp/proact_keep_pid
+rm -f "$STOP" "$PID"
+echo $$ > "$PID"
+while [ ! -e "$STOP" ]; do
+  echo {self.proact_keeper} > /proc/sys/vm/compaction_proactiveness
+  sleep 0.1
+done
+rm -f "$PID"
+"""
+        local = Path("/tmp/opencode/proact_keep.sh")
+        local.write_text(script, encoding="utf-8")
+        from exp_framework.utils import adb_utils
+        subprocess.run(["adb", "-s", self.serial, "push", str(local),
+                        self._PROACT_SH], capture_output=True, timeout=30)
+        adb_utils.adb_shell_root(self.serial, f"chmod 755 {self._PROACT_SH}",
+                                 timeout_s=15, check=False)
+        adb_utils.adb_shell_root(
+            self.serial,
+            f"(setsid sh {self._PROACT_SH} </dev/null >/dev/null 2>&1 &)",
+            timeout_s=15, check=False)
+
+    def _stop_proact_keeper(self) -> None:
+        from exp_framework.utils import adb_utils
+        adb_utils.adb_shell_root(self.serial, f"touch {self._PROACT_STOP}",
+                                 timeout_s=15, check=False)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            alive = adb_utils.adb_shell_root(
+                self.serial,
+                f"pid=$(cat /data/local/tmp/proact_keep_pid 2>/dev/null); "
+                f"[ -n \"$pid\" ] && kill -0 $pid 2>/dev/null && echo ALIVE",
+                timeout_s=15, check=False).strip()
+            if "ALIVE" not in alive:
+                break
+            sleep_interruptible(self.stop_event, 1)
+        adb_utils.adb_shell_root(
+            self.serial, f"rm -f {self._PROACT_STOP} "
+                         f"/data/local/tmp/proact_keep_pid",
+            timeout_s=15, check=False)
+
+    # ---- prepare：包/活动解析（平台命令式设备拉起由 platform 轴负责）----
 
     def prepare(self) -> Dict[str, Any]:
-        from exp_framework.utils.device_prep import prepare_cooldown_and_lock
-        prepare_cooldown_and_lock(
-            self.serial, out_dir=self.out_dir, retries=3, retry_sleep_s=2,
-            stop_event=self.stop_event)
         packages = list(self._cfg("packages", []) or [])
         if not packages:
             raise RuntimeError("backend memstress: no packages in config")
@@ -386,8 +522,8 @@ class Memstress(Experiment):
         killall_only=True：只 killall + 断网（无抖音打碎——对照组：killall 后
         buddy 空闲是"最稳初始状态"）。
         lmkd_off：仅在显式配置 true 时关 lmkd（防它杀应用导致碎片反弹）；
-        缺省/不写 = lmkd 保持开启（实验默认形态）。关过则 cleanup() 恢复
-        start lmkd。
+        缺省/不写 = lmkd 保持开启（实验默认形态）。关过则由 platform 收尾
+        （pixel teardown）恢复 start lmkd。
         返回 {"fragment": {...}} 供 manifest 记录当轮打碎结果。
         """
         pm = self._cfg("prefrag", {}) or {}
@@ -429,12 +565,18 @@ class Memstress(Experiment):
         resolved = getattr(self, "_resolved", {})
         components = list(resolved.values())
         max_cycles = int(self._cfg("max_cycles", 50))
-        seed = int(self._cfg("seed", 20260617))
+        # seed 缺省/为 null 时 -> 顺序启动（见 _generate_device_cycle_script）
+        _raw_seed = self._cfg("seed", None)
+        seed = None if _raw_seed in (None, "", "none") else int(_raw_seed)
         hold_ms = int(self._cfg("hold_ms", 15))
         launch_gap_ms = int(self._cfg("launch_gap_ms", 15))
         cycle_sleep_ms = int(self._cfg("cycle_sleep_ms", 1000))
         burst_size = max(1, int(self._cfg("burst_size", 4)))
         mode = str(self._cfg("mode", "launch_only"))
+        home_after_launch = bool(self._cfg("home_after_launch", True))
+        home_before_launch = bool(self._cfg("home_before_launch", False))
+        pre_launch_settle_ms = int(self._cfg("pre_launch_settle_ms", 300))
+        self.proact_keeper = int(self._cfg("proact_keeper", 0) or 0)
 
         synthetic_float_extras: Dict[str, float] = {}
         for key, cfg_key in (
@@ -455,10 +597,16 @@ class Memstress(Experiment):
             max_cycles=max_cycles, burst_size=burst_size,
             hold_ms=hold_ms, launch_gap_ms=launch_gap_ms,
             cycle_sleep_ms=cycle_sleep_ms, seed=seed, mode=mode,
+            home_after_launch=home_after_launch,
+            home_before_launch=home_before_launch,
+            pre_launch_settle_ms=pre_launch_settle_ms,
             float_extras=synthetic_float_extras,
         )
         local_script = self.work_dir / "device_cycle_runner.sh"
         local_script.write_text(device_script, encoding="utf-8")
+
+        if self.proact_keeper > 0:
+            self._start_proact_keeper()
 
         if not self.stop_event.is_set():
             started = False
@@ -581,10 +729,16 @@ class Memstress(Experiment):
             print(f"[{self.serial}] stop requested before runner start; "
                   f"skipping workload", file=sys.stderr)
 
+        if self.proact_keeper > 0:
+            self._stop_proact_keeper()
+
         # pull 设备端产物
         for remote, local in (
             ("/data/local/tmp/memstress_cycles.tsv", "device_cycles.tsv"),
             ("/data/local/tmp/memstress_events.tsv", "device_events.tsv"),
+            ("/data/local/tmp/memstress_launch_types.tsv", "launch_types.tsv"),
+            ("/data/local/tmp/memstress_launch_metrics.tsv", "launch_metrics.tsv"),
+            ("/data/local/tmp/memstress_workload_end", "workload_end.txt"),
             ("/data/local/tmp/memstress_done", "device_done.txt"),
             ("/data/local/tmp/hang_snapshot.log", "hang_snapshot.log"),
             ("/data/local/tmp/runner_self.log", "runner_self.log"),
@@ -680,6 +834,23 @@ class Memstress(Experiment):
                     break
         cycle_log_f.close()
 
+        # 设备端只记了 cycle 起点，最后一个 cycle 的时长会丢；F1 修法：把
+        # workload 结束 uptime 追加为最后一个时间点（旧产物无此文件则保持原行为）。
+        wend_path = self.work_dir / "workload_end.txt"
+        wend_appended = False
+        if wend_path.exists():
+            try:
+                wend = float(wend_path.read_text(encoding="utf-8").strip())
+                if not cycle_start_ts or wend > cycle_start_ts[-1]:
+                    cycle_start_ts.append(wend)
+                    wend_appended = True
+            except ValueError:
+                pass
+
+        # The appended workload-end marker is an extra time point, not a cycle:
+        # the real cycle count is the number of intervals between time points.
+        num_cycles = len(cycle_start_ts) - (1 if wend_appended else 0)
+
         done_path = self.work_dir / "device_done.txt"
         if done_path.exists():
             done_text = done_path.read_text(
@@ -713,7 +884,7 @@ class Memstress(Experiment):
                     "launch_max_s": round(launch[-1], 3),
                 }
             timing = {
-                "total_cycles": len(cycle_start_ts),
+                "total_cycles": num_cycles,
                 "total_elapsed_s": round(total_s, 3),
                 "total_elapsed_ms": round(total_s * 1000, 1),
                 "timeout_count": len(timeout_events),
@@ -755,9 +926,9 @@ class Memstress(Experiment):
             (self.work_dir / "launch_failures.txt").write_text(
                 "\n".join(launch_failures) + "\n", encoding="utf-8")
             return {"launch_failures": launch_failures[:20],
-                    "timing": timing, "total_cycles": len(cycle_start_ts)}
+                    "timing": timing, "total_cycles": num_cycles}
         return {"launch_failures": [], "timing": timing,
-                "total_cycles": len(cycle_start_ts)}
+                "total_cycles": num_cycles}
 
     def stop_device(self) -> None:
         """立即请求设备端 cycle runner 退出（幂等；信号/异常清理时调用）。"""
@@ -767,6 +938,36 @@ class Memstress(Experiment):
                                      timeout_s=15, check=False)
         except Exception:
             pass
+        if getattr(self, "proact_keeper", 0) > 0:
+            try:
+                self._stop_proact_keeper()
+            except Exception:
+                pass
+
+    def force_kill_device(self, grace_s: float = 5.0) -> None:
+        """软停后强杀设备端 cycle runner（管道阻塞等 stop 文件不可达时用）。
+
+        正常路径: touch STOP → grace → 读 memstress_pid 精确 kill；
+        无 pid 文件回退 pkill（旧启动遗留）。
+        """
+        from exp_framework.utils import adb_utils
+        adb_utils.adb_shell_root(self.serial, "touch /data/local/tmp/memstress_stop",
+                                 timeout_s=15, check=False)
+        time.sleep(grace_s)
+        cmd = (
+            'pid=$(cat /data/local/tmp/memstress_pid 2>/dev/null); '
+            'if [ -n "$pid" ]; then '
+            '  kill -9 "$pid" 2>/dev/null; '
+            '  echo "killed pid=$pid"; '
+            'else '
+            '  ps -A -o PID,ARGS | '
+            '  awk \'/device_cycle_runner[.]sh/ {print $1}\' | '
+            '  xargs -r kill -9 2>/dev/null; '
+            '  echo "no pid file, ps-awk fallback"; '
+            'fi')
+        out = adb_utils.adb_shell_root(self.serial, cmd,
+                                       timeout_s=15, check=False)
+        print(f"[{self.serial}] force_kill_device: {out}", file=sys.stderr)
 
     def device_residuals(self, serial: str) -> List[str]:
         """memstress 后端的设备端残留：device runner 进程仍在跑则报警。
@@ -787,18 +988,3 @@ class Memstress(Experiment):
 
     def cleanup(self) -> None:
         self.stop_device()
-        # 解除 global_freq_lock（prepare 阶段锁的 80%），恢复设备自由调频
-        try:
-            from exp_framework.utils.device_prep import LOCK_FREQ_UNLOCK_CMD
-            from exp_framework.utils import adb_utils
-            adb_utils.adb_shell_root(self.serial, LOCK_FREQ_UNLOCK_CMD,
-                                     timeout_s=10, check=False)
-        except Exception:
-            pass
-        # 恢复 lmkd（prepare 打碎阶段 stop 过；幂等——已在跑时 start 无副作用）
-        try:
-            from exp_framework.utils import adb_utils
-            adb_utils.adb_shell_root(self.serial, "start lmkd",
-                                     timeout_s=10, check=False)
-        except Exception:
-            pass

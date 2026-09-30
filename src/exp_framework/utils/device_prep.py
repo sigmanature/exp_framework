@@ -97,6 +97,10 @@ def ensure_zram(serial: str) -> None:
     """
     swaps = adb_utils.adb_shell_root(
         serial, "grep zram0 /proc/swaps", timeout_s=15, check=False)
+    disksize = adb_utils.adb_shell_root(
+        serial, "cat /sys/block/zram0/disksize", timeout_s=15, check=False).strip()
+    print(f"[ensure_zram] before: disksize={disksize} "
+          f"swapon={'yes' if 'zram0' in swaps else 'no'}", flush=True)
     if "zram0" in swaps:
         return
     for c in ("mkswap /dev/block/zram0",
@@ -104,6 +108,10 @@ def ensure_zram(serial: str) -> None:
         adb_utils.adb_shell_root(serial, c, timeout_s=30, check=False)
     got = adb_utils.adb_shell_root(
         serial, "grep zram0 /proc/swaps", timeout_s=15, check=False)
+    disksize = adb_utils.adb_shell_root(
+        serial, "cat /sys/block/zram0/disksize", timeout_s=15, check=False).strip()
+    print(f"[ensure_zram] after: disksize={disksize} "
+          f"swapon={'yes' if 'zram0' in got else 'no'}", flush=True)
     if "zram0" not in got:
         raise RuntimeError("zram swap 启用失败")
 
@@ -477,22 +485,6 @@ def prepare_cooldown_and_lock(
 
     # 解锁/唤醒/保持亮屏已抽为 unlock_and_stay_awake（precondition 重启后
     # 复用同一实现）；这里只保留非解锁的"环境准备"命令。
-    cmds = [
-        # Airplane mode: Pixel tends to self-enable BT/WiFi after reboot;
-        # keeps radio/wifi/bt scanning off during the experiment.
-        "settings put global airplane_mode_on 1 || true",
-        "am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true || true",
-        "svc wifi disable || true",
-        "svc bluetooth disable || true",
-        # Magisk posts a notification on every su grant; silent it (policy
-        # stays allow, logging stays on -- only the toast/notification goes).
-        "magisk --sqlite \"UPDATE policies SET notification=0\" 2>/dev/null || true",
-        # Android re-loads background apps after reboot (BOOT_COMPLETED
-        # receivers, recents restore, preloads); kill them so the workload
-        # starts from a clean memory/CPU baseline.
-        "am kill-all || true",
-    ]
-
     with log_path.open("a", encoding="utf-8") as f:
         # Boot cleanup: force-stop all apps + drop caches (best effort)
         cleanup_status = cleanup_after_boot(serial, stop_event=stop_event)
@@ -504,6 +496,21 @@ def prepare_cooldown_and_lock(
             return
 
         for prep_cmd, label in (
+            # Component-level network off.  The airplane-mode flag alone does
+            # not cut data on Pixel6 (measured; see prefrag.set_network), so
+            # svc wifi/data disable is required.  This used to live in an
+            # unused list (dead code), which silently left runs online.
+            ("settings put global airplane_mode_on 1 || true; "
+             "am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true || true; "
+             "svc wifi disable || true; "
+             "svc data disable || true; "
+             "svc bluetooth disable || true",
+             "network_off"),
+            # Read-back: all of these must report off, else the run is invalid.
+            ("echo airplane=$(settings get global airplane_mode_on); "
+             "cmd connectivity airplane-mode; "
+             "dumpsys wifi 2>/dev/null | grep -m1 -i 'Wi-Fi is'",
+             "network_off_verify"),
             ("setenforce 0 2>/dev/null || true", "setenforce 0"),
             # Disable thermal passive downclocking (kernel cpufreq cooling
             # trips at 80C passive trip on the CPU zones; raise the trip so

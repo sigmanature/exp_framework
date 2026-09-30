@@ -105,5 +105,30 @@ class Experiment(ABC):
         （如 touch 设备端 STOP 文件）。
         """
 
+    def force_kill_device(self, grace_s: float = 5.0) -> None:
+        """可选：run() 无进展时的强杀通道（RunMonitor 升级路径调用）。
+
+        RunMonitor 判定进展停滞后会先调 stop_device()（软停等待），
+        超时仍无进展再调本方法：应保证把设备端 runner 进程终止
+        （如读 pid 文件 kill -9）。无实现则该后端不参与强杀升级。
+        """
+
+    def progress(self):
+        """可选：工作进展探针，供 RunMonitor 判停滞。
+
+        返回 (counter:int, detail:str)——counter 单调递增代表"活干得动"，
+        detail 是给摘要/看板的短锚点（如 "cycle=5/15"）。未实现 = 无进展
+        看门狗（仍会做存活心跳）。
+        """
+        return None
+
+    def evidence(self, reason_code: str) -> List[str]:
+        """可选：某失败原因下最相关的证据文件（相对 evidence 目录的文件名）。
+
+        框架负责解析 evidence 目录（rounds=1 → run_dir/evidence；否则最近
+        round_N/evidence），把返回值 resolve 成 key_artifacts。未实现 = 空。
+        """
+        return []
+
     def cleanup(self) -> None:
         """可选钩子：后端特有清理（框架已统一处理设备 STOP 文件/trace/tasktime）。"""

@@ -1,0 +1,203 @@
+"""simpleperf 采集（设备端 /system/bin/simpleperf），按 tasktime 的约定。
+
+配置写在 `sample_config.simpleperf`，字段与 simpleperf 命令行一一对应，
+读起来就像在写命令：
+
+    "simpleperf": {
+      "enabled": true,
+      "target": "kswapd0",        # -> -p <pid>（进程名；纯数字则当 tid）
+      "event": "cpu-clock:k",     # -> -e
+      "callgraph": "dwarf",       # -> --call-graph（dwarf|fp|"" 关闭）
+      "duration_s": 0,            # >0 -> --duration N；0 -> 跟随本轮（stop 时 SIGINT）
+      "out": "simpleperf.data",   # -> -o，并被 pull 到 round_N/<out>
+      "extra_args": ""            # 原样透传给 simpleperf record
+    }
+
+- start()：解析 pid → 后台 `simpleperf record`（pidfile 记录）。
+- stop()：duration_s==0 时 `kill -INT`（simpleperf 收到 SIGINT 会正常收尾写完 data），
+  等 data 落盘后 pull 到 out_dir/<out>。
+- cleanup_remote()/residuals()：与 sample_start 启动的设施一一对应。
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from exp_framework.utils import adb_utils
+
+DEV_DIR = "/data/local/tmp"
+SCRIPT = f"{DEV_DIR}/simpleperf_probe.sh"
+PIDF = f"{DEV_DIR}/simpleperf.pid"
+LOGF = f"{DEV_DIR}/simpleperf.log"
+_SCRIPT_STAGE = "/tmp/opencode/simpleperf_probe_gen.sh"
+
+
+_PRIV_DONE: set = set()
+
+
+def _root(serial: str, cmd: str, timeout_s: int = 30, retries: int = 2) -> str:
+    """adb_shell_root 是探测后 rebind 的模块属性；未探测会抛错，所以先确保。
+
+    每个 serial 只探测一次（ensure_privilege 每次都会重新 `shell id` 甚至
+    尝试 `adb root`，放在轮询热路径里既慢又可能重启 adbd）。
+    """
+    if serial not in _PRIV_DONE:
+        adb_utils.ensure_privilege(serial)
+        _PRIV_DONE.add(serial)
+    last = ""
+    for attempt in range(max(1, retries)):
+        try:
+            out = adb_utils.adb_shell_root(serial, cmd, timeout_s=timeout_s,
+                                           check=False)
+        except Exception as error:  # noqa: BLE001
+            last = str(error)
+            time.sleep(1 + attempt)
+            continue
+        last = out
+        if out.strip():
+            return out
+        time.sleep(1 + attempt)
+    return last
+
+
+def is_enabled(cfg: Optional[Dict[str, Any]]) -> bool:
+    return bool((cfg or {}).get("enabled"))
+
+
+def _out_name(cfg: Dict[str, Any]) -> str:
+    return str(cfg.get("out") or "simpleperf.data")
+
+
+def dev_out(cfg: Dict[str, Any]) -> str:
+    return f"{DEV_DIR}/{_out_name(cfg)}"
+
+
+def _build_script(cfg: Dict[str, Any]) -> str:
+    target = str(cfg.get("target") or "kswapd0")
+    event = str(cfg.get("event") or "cpu-clock:k")
+    callgraph = str(cfg.get("callgraph") or "")
+    duration = int(cfg.get("duration_s") or 0)
+    extra = str(cfg.get("extra_args") or "")
+
+    args = [f'-e {event}']
+    if callgraph:
+        args.append(f"--call-graph {callgraph}")
+    if duration > 0:
+        args.append(f"--duration {duration}")
+    if extra:
+        args.append(extra)
+    argv = " ".join(args)
+
+    if target.isdigit():
+        pid_line = f'PID={target}'
+    else:
+        # NOTE: pidof can't see kernel threads on Android; pgrep -x can.
+        pid_line = (f'PID=$(/system/bin/pgrep -x {target} 2>/dev/null | head -1)\n'
+                    f'if [ -z "$PID" ]; then echo "target {target} not running" '
+                    f'>> {LOGF}; exit 1; fi')
+
+    return f"""#!/system/bin/sh
+# auto-generated simpleperf capture probe
+echo $$ > {PIDF}
+DEV_OUT={dev_out(cfg)}
+{pid_line}
+# su 的 cwd 是只读 '/'，simpleperf 需要一个可写目录
+cd {DEV_DIR} || exit 1
+echo "simpleperf record -p $PID {argv} -o $DEV_OUT" >> {LOGF}
+exec /system/bin/simpleperf record -p "$PID" -o "$DEV_OUT" {argv}
+"""
+
+
+def start(serial: str, cfg: Dict[str, Any]) -> None:
+    """部署脚本并后台启动 simpleperf record（不阻塞）。"""
+    if not is_enabled(cfg):
+        return
+    _root(serial, f"mkdir -p {DEV_DIR}; rm -f {PIDF} {LOGF} {dev_out(cfg)}; true")
+    Path(_SCRIPT_STAGE).write_text(_build_script(cfg), encoding="utf-8")
+    cp = subprocess.run(["adb", "-s", serial, "push", _SCRIPT_STAGE, SCRIPT],
+                        capture_output=True, text=True, timeout=60)
+    if cp.returncode != 0:
+        raise RuntimeError(f"simpleperf probe push failed: {cp.stderr.strip()}")
+    _root(serial, f"chmod 755 {SCRIPT}")
+    # 子 shell 形式启动，脱离 su 的生命周期（pidfile 由脚本自己写 $$）
+    _root(serial, f"( /system/bin/sh {SCRIPT} > {LOGF} 2>&1 & )")
+    time.sleep(1)
+    log = _root(serial, f"cat {LOGF} 2>/dev/null")
+    if "not running" in log:
+        raise RuntimeError(f"simpleperf target missing: {log.strip()}")
+
+
+def _pid(serial: str) -> str:
+    return _root(serial, f"cat {PIDF} 2>/dev/null").strip()
+
+
+def stop(serial: str, cfg: Dict[str, Any], out_dir: Path,
+         wait_timeout_s: int = 30) -> Optional[Path]:
+    """停采集、等 data 落盘、pull 到 out_dir/<out>。返回本地路径（失败 None）。"""
+    if not is_enabled(cfg):
+        return None
+    duration = int(cfg.get("duration_s") or 0)
+    pid = _pid(serial)
+    if pid.isdigit():
+        # duration_s==0 时进程仍在跑，SIGINT 让它收尾写文件；>0 时通常已自行退出
+        _root(serial, f"kill -INT {pid} 2>/dev/null; true")
+    remote = dev_out(cfg)
+    deadline = time.monotonic() + wait_timeout_s
+    last_size = -1
+    while time.monotonic() < deadline:
+        size = _root(serial, f"stat -c %s {remote} 2>/dev/null || echo -1").strip()
+        try:
+            size_i = int(size)
+        except ValueError:
+            size_i = -1
+        if size_i > 0 and size_i == last_size:
+            break
+        last_size = size_i
+        time.sleep(1)
+    local = Path(out_dir) / _out_name(cfg)
+    cp = subprocess.run(["adb", "-s", serial, "pull", remote, str(local)],
+                        capture_output=True, text=True, timeout=120)
+    if cp.returncode != 0 or not local.exists():
+        print(f"[simpleperf] pull failed: {cp.stderr.strip()}", flush=True)
+        return None
+    return local
+
+
+def cleanup_remote(serial: str, cfg: Optional[Dict[str, Any]] = None,
+                   wait_timeout_s: int = 15) -> None:
+    """残留清理：**先停（SIGINT）并等它退出，再删文件**。
+
+    顺序很重要：如果直接 rm 输出文件，正在 post-processing 的 simpleperf
+    会 `mv <out> TemporaryFile-...` 失败（`mv: bad <out>: No such file`）
+    并丢掉本次数据。
+    """
+    pid = _pid(serial)
+    if pid.isdigit():
+        _root(serial, f"kill -INT {pid} 2>/dev/null; true")
+        deadline = time.monotonic() + wait_timeout_s
+        while time.monotonic() < deadline:
+            if not _root(serial,
+                         f"kill -0 {pid} 2>/dev/null && echo alive").strip():
+                break
+            time.sleep(1)
+    _root(serial, f"rm -f {PIDF} {LOGF} {SCRIPT}; true")
+    # 只删本次配置声明的输出文件（避免误删别人的 simpleperf.data）
+    if cfg and cfg.get("out"):
+        _root(serial, f"rm -f {dev_out(cfg)}; true")
+    # 清掉被中断的录制留下的临时文件（aborted run 的产物）
+    _root(serial, f"rm -f {DEV_DIR}/TemporaryFile-*; true")
+
+
+def residuals(serial: str, cfg: Optional[Dict[str, Any]] = None) -> List[str]:
+    """残留检查：pidfile 存在且进程仍活 → 报告。"""
+    problems: List[str] = []
+    try:
+        pid = _pid(serial)
+        if pid.isdigit() and _root(serial, f"kill -0 {pid} 2>/dev/null && echo alive"):
+            problems.append(f"simpleperf 残留 (pid {pid})")
+    except Exception as error:  # noqa: BLE001
+        problems.append(f"simpleperf residual check failed: {error}")
+    return problems

@@ -5,8 +5,9 @@ Design (aligned with the frag20ms probe pattern):
     (main buffer or an instance), each blocking-reads its trace_pipe into a
     device-side file. No adb dependency while capturing: adb disconnects do
     not interrupt sampling.
-  - events/instance/buffer configuration is done by the host before start
-    (single-shot adb calls).
+  - events/instance/buffer/stacktrace/filter configuration is done by the host
+    before start (single-shot adb calls; stacktrace and filters are verified
+    and reset on stop).
   - stop uses a STOP marker file: every reader loop exits when it appears;
     host then pulls each <name>.trace into <out>/trace_<name>.txt.
 
@@ -16,6 +17,7 @@ Design (aligned with the frag20ms probe pattern):
 from __future__ import annotations
 
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -31,6 +33,7 @@ HEARTBEAT_INTERVAL_S = 30
 HEARTBEAT_TTL_S = 60
 TRACE_ROOT = "/sys/kernel/tracing"
 MAIN_NAME = "main"
+STACKTRACE_MIN_BUFFER_KB = 8192
 
 _heartbeat_thread = None
 _heartbeat_stop = threading.Event()
@@ -99,6 +102,31 @@ def enable_events(serial: str, events: Sequence[str],
     _adb_root(serial, f'echo "{joined}" > {base}/set_event')
 
 
+def set_event_filter(serial: str, event: str, instance: Optional[str],
+                     filter_str: str) -> None:
+    """Set (and verify) one per-event ftrace filter; '0' clears it.
+
+    Readback normalization: a cleared filter reads `none`. Filters persist on
+    the event across runs, so callers write every used event explicitly
+    (default `0`) to stay deterministic.
+    """
+    base = base_path(instance)
+    path = f"{base}/events/{event.replace(':', '/')}/filter"
+    want = " ".join(str(filter_str).split()) or "none"
+    if want == "0":
+        want = "none"
+    out = _adb_root(
+        serial,
+        f"printf '%s' {filter_str!r} > {path} 2>/dev/null; "
+        f"v=$(cat {path} 2>/dev/null); "
+        f"[ \"$v\" = \"{want}\" ] && echo FILTER_OK || echo FILTER_FAIL:$v",
+        timeout_s=15)
+    if "FILTER_OK" not in (out or ""):
+        raise RuntimeError(
+            f"trace event filter failed: {path} expected {want!r} "
+            f"(device said: {(out or '').strip()[:120]!r})")
+
+
 def set_event_pid(serial: str, pids: Sequence[int],
                   instance: Optional[str]) -> None:
     """Restrict events of a buffer to the given PIDs (sched analysis)."""
@@ -110,6 +138,28 @@ def set_event_pid(serial: str, pids: Sequence[int],
 def set_buffer_kb(serial: str, instance: Optional[str], kb: int) -> None:
     base = base_path(instance)
     _adb_root(serial, f"echo {max(1, kb)} > {base}/buffer_size_kb")
+
+
+def set_stacktrace(serial: str, instance: Optional[str], on: bool) -> None:
+    """Set (and verify) the per-buffer ftrace stacktrace option.
+
+    The option persists for the whole boot, so every start must write the
+    requested value explicitly (0 included) to stay deterministic and to
+    self-heal leftovers from a crashed previous run.
+    """
+    base = base_path(instance)
+    val = "1" if on else "0"
+    out = _adb_root(
+        serial,
+        f"echo {val} > {base}/options/stacktrace 2>/dev/null; "
+        f"v=$(cat {base}/options/stacktrace 2>/dev/null); "
+        f"[ \"$v\" = \"{val}\" ] && echo STACKTRACE_OK "
+        f"|| echo STACKTRACE_FAIL:$v",
+        timeout_s=15)
+    if "STACKTRACE_OK" not in (out or ""):
+        raise RuntimeError(
+            f"trace stacktrace set failed: {base}/options/stacktrace -> {val} "
+            f"(device said: {(out or '').strip()[:120]!r})")
 
 
 def tracing_on(serial: str, instance: Optional[str], on: bool) -> None:
@@ -194,13 +244,33 @@ def start_trace_probe(serial: str, captures: Sequence[Dict],
         name = cap.get("name") or MAIN_NAME
         events = list(cap.get("events", []))
         kb = int(cap.get("buffer_kb", 1024))
+        stacktrace = bool(cap.get("stacktrace", False))
         if name != MAIN_NAME:
             create_instance(serial, name)
         reset_buffer(serial, name)
         set_trace_clock_mono(serial, name)
         # drop stale device-side output from previous runs (probe appends)
         _adb_root(serial, f"rm -f {PROBE_DIR}/{name}.trace")
+        if stacktrace and kb < STACKTRACE_MIN_BUFFER_KB:
+            print(f"[trace] capture {name!r}: stacktrace=on with "
+                  f"buffer_kb={kb} (< {STACKTRACE_MIN_BUFFER_KB}); "
+                  f"events with stacks may overflow the buffer",
+                  file=sys.stderr, flush=True)
+        set_stacktrace(serial, name, stacktrace)
+        filters = cap.get("filters") or {}
+        if filters:
+            if not events:
+                raise RuntimeError(
+                    f"trace capture {name!r}: filters require events")
+            unknown = [e for e in filters if e not in events]
+            if unknown:
+                raise RuntimeError(
+                    f"trace capture {name!r}: filters for events not in "
+                    f"capture: {unknown}")
         if events:
+            for event in events:
+                set_event_filter(serial, event, name,
+                                 str(filters.get(event, "0")))
             enable_events(serial, events, name)
         set_buffer_kb(serial, name, kb)
         tracing_on(serial, name, True)
@@ -254,6 +324,22 @@ def stop_trace_probe(serial: str, captures: Sequence[Dict], out_dir: Path,
     for cap in captures:
         name = cap.get("name") or MAIN_NAME
         tracing_on(serial, name, False)
+    # best-effort reset of the stacktrace option / event filters we enabled
+    # (never block the artifact pull)
+    for cap in captures:
+        name = cap.get("name") or MAIN_NAME
+        if cap.get("stacktrace"):
+            try:
+                set_stacktrace(serial, name, False)
+            except Exception as exc:
+                print(f"[trace] capture {name!r}: stacktrace reset failed: {exc}",
+                      file=sys.stderr)
+        for event in (cap.get("filters") or {}):
+            try:
+                set_event_filter(serial, event, name, "0")
+            except Exception as exc:
+                print(f"[trace] capture {name!r}: filter reset failed "
+                      f"({event}): {exc}", file=sys.stderr)
     deadline = time.monotonic() + wait_timeout_s
     while time.monotonic() < deadline:
         alive = False
@@ -278,22 +364,52 @@ def stop_trace_probe(serial: str, captures: Sequence[Dict], out_dir: Path,
 # ------------------------------------------------------------------ gate 预检
 
 def verify(config: dict) -> list:
-    """trace 事件名校验（gate 预检）：复用 validate_events(strict=False)。
+    """trace 事件名 / stacktrace 支持性校验（gate 预检）：只读检查。
 
-    config 约定：config["sample_config"]["trace"]["captures"][].events，
-    config["exp_ctx"] = {"serial"}。
+    config 约定：config["sample_config"]["trace"]["captures"]（events 与
+    stacktrace），config["exp_ctx"] = {"serial"}。
     """
     from typing import Any, Dict, List
     ctx = config.get("exp_ctx", {})
     serial = ctx.get("serial")
     captures = (config.get("sample_config") or {}).get("trace", {}).get("captures", [])
+    rows: List[Dict[str, Any]] = []
     events = [e for cap in captures for e in (cap.get("events") or [])]
-    if not events:
-        return []
-    missing = validate_events(serial, events, strict=False)
-    print(f"  {'trace_events':<28s} = {len(events) - len(missing)}/{len(events)} 可用 "
-          f"[{'OK' if not missing else 'MISMATCH(缺 ' + str(missing) + ')'}]")
-    return [{"param": "trace_events",
-             "expected": f"{len(events)} 个事件可用",
-             "actual": f"缺 {len(missing)} 个",
-             "ok": not missing}]
+    if events:
+        missing = validate_events(serial, events, strict=False)
+        print(f"  {'trace_events':<28s} = {len(events) - len(missing)}/{len(events)} 可用 "
+              f"[{'OK' if not missing else 'MISMATCH(缺 ' + str(missing) + ')'}]")
+        rows.append({"param": "trace_events",
+                     "expected": f"{len(events)} 个事件可用",
+                     "actual": f"缺 {len(missing)} 个",
+                     "ok": not missing})
+    st_caps = [c for c in captures if c.get("stacktrace")]
+    if st_caps:
+        ok = 0
+        for cap in st_caps:
+            base = base_path(cap.get("name") or MAIN_NAME)
+            if _adb_ok(serial, f"test -e {base}/options/stacktrace",
+                       timeout_s=15):
+                ok += 1
+        print(f"  {'trace_stacktrace':<28s} = {ok}/{len(st_caps)} 可用 "
+              f"[{'OK' if ok == len(st_caps) else 'MISMATCH'}]")
+        rows.append({"param": "trace_stacktrace",
+                     "expected": f"{len(st_caps)} 个 buffer 支持 stacktrace",
+                     "actual": f"{ok} 个可用",
+                     "ok": ok == len(st_caps)})
+    filtered = [(cap, e) for cap in captures for e in (cap.get("filters") or {})]
+    if filtered:
+        ok = 0
+        for cap, event in filtered:
+            base = base_path(cap.get("name") or MAIN_NAME)
+            if _adb_ok(serial,
+                       f"test -e {base}/events/{event.replace(':', '/')}/filter",
+                       timeout_s=15):
+                ok += 1
+        print(f"  {'trace_filters':<28s} = {ok}/{len(filtered)} 可用 "
+              f"[{'OK' if ok == len(filtered) else 'MISMATCH'}]")
+        rows.append({"param": "trace_filters",
+                     "expected": f"{len(filtered)} 个事件 filter 可用",
+                     "actual": f"{ok} 个可用",
+                     "ok": ok == len(filtered)})
+    return rows

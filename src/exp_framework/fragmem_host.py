@@ -9,13 +9,29 @@ Provides:
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from pathlib import Path
 from typing import Optional
 
 
-FRAGMEM_BINARY = Path(__file__).resolve().parent / "fragmem" / "fragmem"
+def _find_fragmem_binary() -> Path:
+    """按 env → repo scripts → 旧位置 依次查找 fragmem 二进制。"""
+    cands = []
+    env = os.environ.get("FRAGMEM_BIN")
+    if env:
+        cands.append(Path(env))
+    root = Path(__file__).resolve().parents[2]
+    cands.append(root / "scripts" / "fragmem" / "fragmem")
+    cands.append(Path(__file__).resolve().parent / "fragmem" / "fragmem")
+    for p in cands:
+        if p.exists():
+            return p
+    return cands[-1]
+
+
+FRAGMEM_BINARY = _find_fragmem_binary()
 DEVICE_PATH = "/data/local/tmp/fragmem"
 
 # Default parameters

@@ -5,11 +5,31 @@ description: automate long-running sampling of android anon 16KB large folio fal
 
 # Android THP 16KB Anon Fallback Sampler
 
-> **最短复现入口**: 仓库根目录 [`README.md`](../README.md)
-> **默认配置模板**: [`config/default_memstress_manifest.json`](../config/default_memstress_manifest.json)
+> **最短复现入口**: 仓库根目录 [`README.md`](README.md)
+> **默认配置模板**: [`config/default_memstress_manifest.json`](config/default_memstress_manifest.json)
 
 本 skill 只保留一个核心脚本：
 - `scripts/run_memstress_and_collect_logs.py`：在已 root 的 Android 设备上运行 memstress，并周期性采样 THP 16KB/32KB/64KB stats，输出 `raw_samples.csv` / `derived.csv` / `summary.md`。
+
+## 两轴心智模型：case（跑什么）× platform（设备怎么被拉起来）
+
+配置由两根正交（互不依赖、可任意组合）的轴组成：
+
+- **case（实验类别）**：`config.backend`（保留旧字段名，语义=case），回答"跑什么压力"。取值来自 `backend/`（当前有 `memstress` app 启停负载、`madvise_pagout`、`frag_ab`、`douyin_swipe`）。case 代码与平台无关：同一个 memstress 既能在 Pixel 上跑，也能在 Cuttlefish 上跑。
+- **platform（平台）**：`config.platform`，回答"设备怎么被命令式拉起"。取值来自 `platform/`：
+  - `pixel`：每轮 prepare 前冷却（停 framework + 锁低频）再锁频 75%，收尾解频并恢复 lmkd；
+  - `cvd`：命令式拉起 CVD（launch_cvd + adb proxy + adb root + 等 boot）→ 预检 run_dir/userdata → insmod zram → 安装 60 个 synthetic APK → 采集 pre 快照。
+  - platform 只做 config 表达不了的命令式动作（launch/insmod/装包/冷却锁频），不碰 knob 校验和采样。
+
+其余状态是**声明式**的，统一写在 config 里，由 runner 执行"设置 + 回读校验"：
+
+| 声明式字段 | 回答的问题 | runner 行为 |
+|---|---|---|
+| `config.sysctl_nodes` | 内核 knob（THP/kswapd/kfragd/compaction/zram…）设成什么值 | 逐项 set 后回读比对，MISMATCH 即 fail-fast；含 zram 节点时额外确保 swap 已启用 |
+| `config.boot_params` | 内核命令行要带哪些参数 | pixel：先回读 `/sys/module/kernel/parameters/*`，不匹配则重打包 vendor_boot 刷入重启；cvd：启动时把参数拼进 `--extra_kernel_cmdline`，并 `cat /proc/cmdline` 校验 |
+| `sample_config`（文件顶层，与 `config` 同级） | 采样哪些文件、多久一次 | 按 probe 列表周期采样（CVD 模板启用 vmstat/pagetypeinfo/buddyinfo；未写的键回落框架默认，见 `config/default_sample_config.json`），产物落实验目录 |
+
+**旧配置兼容**：老模板只写 `config.backend`、没有 `config.platform` 块。runner 加载时按 shim 自动补出 platform：名字取 `config.exp_ctx.platform`（缺省 `pixel`），行为按 case 保真映射——`memstress` 仍冷却 + 锁频，其它 case 不冷却。因此 56 个旧模板零改动照跑。
 
 ## 什么时候用
 
@@ -18,7 +38,7 @@ description: automate long-running sampling of android anon 16KB large folio fal
 
 ## 快速开始
 
-见 [`README.md`](../README.md)。最短命令：
+见 [`README.md`](README.md)。最短命令：
 
 ```bash
 python3 -m pip install -r requirements.txt
@@ -27,6 +47,8 @@ python3 scripts/run_memstress_and_collect_logs.py \
   --serial <YOUR_DEVICE_SERIAL> \
   --from-manifest config/default_memstress_manifest.json
 ```
+
+在 Cuttlefish (CVD) 上跑 16KB baseline/aggressive：见 [`README.md`](README.md) 的 “Running on Cuttlefish (CVD)” 一节，直接用 `config/cvd_16k_baseline.json` / `config/cvd_16k_aggressive.json`。
 
 ## 文件说明
 
@@ -38,7 +60,7 @@ python3 scripts/run_memstress_and_collect_logs.py \
 - `scripts/compute_synthetic_workload_expectations.py`：根据 synthetic `profiles.tsv`、`run_manifest.json` 和可选 `memstress/cycle_log.jsonl`，生成每个 app 的预期 VMA/COW/dlopen/filemap/Scudo/Java 页数，以及 launch-weighted 组件比例。
 - `scripts/sample_anon_vma_sizes.py`：从 rooted Android 设备批量采集三方进程 `/proc/<pid>/smaps`，按匿名 VMA kind/process 输出 size/RSS/swap 分位，用来校准 synthetic APK 的 VMA 尺寸和触页强度。
 - `scripts/order0_fragment_sampler.py`：与负载并行的独立采样进程，按挂钟周期（`--interval-s`，默认 10s）通过 adb 采集 `/proc/vmstat` + `/proc/zoneinfo` + `/proc/pagetypeinfo` + 关键 sysctl/THP 设置，输出 `samples.jsonl`（原始记录，vmstat 全量）、`order0_vmstat_samples.csv`（仅导出白名单命中的计数器）、`fragmentation_samples.csv`（按 zone × migrate type 的 unsuitable free / fragmentation_score / PCP order-0）。输入：`--adb`、`--serial`、`--out-dir`、`--interval-s`、`--target-order`（默认 2）以及 `--expected-*`（期望的 uffd_mfill_order2 / mthp_cow_order2 / kfragd_enabled / compact_order2_alloc_wake / kswapd_order2_threshold / kswapd_order2_wakeup_threshold，写入 `sampler_manifest.json` 供事后核对实验开关是否生效）。CSV 导出白名单可外部驱动：`--vmstat-key-patterns`（可多次、可逗号分隔）或环境变量 `VMSTAT_KEY_PATTERNS`，`--vmstat-keys-mode append|replace`（默认 append）控制是否保留内置默认白名单；规则语法为 `foo*`=前缀通配、无 `*`=子串匹配。采样器启动时向 stderr 打印最终生效的白名单来源（default/env/cli）和首次采样匹配到的 key 数。附带 `--device-probe deploy|start|watch|stop|pull|verify` 子命令编排设备端 20ms 探针（frag20ms），用于 kfragd 细粒度观测。退出时生成 `vmstat_delta.json` 及 `order0_source_delta.tsv` / `pcp_order0_delta.tsv` / `stall_compaction_delta.tsv`。
-- `src/exp_framework/utils/`：主脚本依赖的公共模块（adb/su、设备准备、采样、包解析、崩溃检测等）；`src/exp_framework/backend/`（memstress/madvise_pagout 实验类 + experiment-standard 接口）、`src/exp_framework/experiment/`（前端框架 runner/sample/config）。
+- `src/exp_framework/utils/`：主脚本依赖的公共模块（adb/su、设备准备、采样、包解析、崩溃检测等）；`src/exp_framework/backend/`（memstress/madvise_pagout 实验类 + experiment-standard 接口）、`src/exp_framework/experiment/`（前端框架 runner/sample/config）、`src/exp_framework/platform/`（命令式设备拉起：pixel 冷却锁频 / cvd CVD 生命周期+zram+装包）。
 - `references/`：与 adb、memstress 策略、包选择、内核补丁相关的参考文档。
 
 ## PARAMS.md 表驱动 vmstat 导出白名单（文档约定，仅映射说明）
@@ -106,6 +128,26 @@ AOSP_ROOT=$PWD scripts/build_mthp_synth_apks.py \
 - `p00_java_s`：轻量 smoke，期望 `regions=800`、`anon_pages_written=6400`、`dlopen_ok=4`、`mthp_vma=800`。
 - `p14_cow_l`：COW smoke，期望 `regions=6000`、`anon_pages_written=24000`、`fork_round=1 children=4 cow_pages_target=65536`。
 - `p21_monster_multiproc`：重型多进程，期望主进程 `mthp_vma=6000`，三个 worker 各约 `mthp_vma=2000`，`dlopen_ok=64`。
+
+## 旧脚本 → 框架映射（归档说明）
+
+两条旧 CVD 长测 shell 的职责已全部迁入框架；旧文件保留在原处只读（不删、不改），仅作历史档案：
+
+- `/home/user/workspace/android17/.worklog/scripts/run_order0_distribution_longtest.sh`：campaign driver（顺序跑 baseline/aggressive 两相，维护状态/检查点/心跳/停止）。
+- `/home/user/workspace/android17/.worklog/scripts/thp_ab_4k16k_runner.sh`：单 cell 执行器（CVD 拉起、装包、zram、knob、采样）。
+
+| 旧 shell 段落（职责） | 新家 |
+|---|---|
+| driver 状态机（status/checkpoint/heartbeat/driver.lock、baseline→aggressive 顺序执行） | `experiment/runner.py` + `utils/exp_lock.py`：运行状态进 `run_manifest.json`，设备锁（claim/心跳/release）串行化；两相改为两个 config 各自独立跑 |
+| `launch_profile` / `stop_profile` / `proxy_connect` / `adb_root_ready` / `wait_guest_boot_completed` | `platform/cvd/lifecycle.py`（ensure_started / stop / connect_proxy / adb_root_and_wait / wait_boot_completed） |
+| `ensure_userdata_image` / `preflight_preserved_run_dir` / `write_run_dir_manifest` / `append_restart_ledger` | `platform/cvd/lifecycle.py`（preflight_run_dir 等；重启台账写 `state/restart_ledger.tsv`） |
+| `setup_zram` | `platform/cvd/guest.setup_zram`（insmod + 写算法/容量）+ 框架 `ensure_zram`（swapon）；disksize/算法值来自 `sysctl_nodes` |
+| `install_workload_apks_if_needed` / `wait_package_file_installed` / `verify_preserved_workload` | `platform/cvd/workload_install.py`（`config.platform.config` 的 auto_install/workload_* 控制） |
+| `apply_profile` / `hard_verify_runtime_knobs`（THP/kswapd/kfragd/compaction set+verify） | `config.sysctl_nodes`（框架统一 set + 回读，MISMATCH fail-fast） |
+| `B_KERNEL_CMDLINE*` / `kernel_boot_params.conf`（cmdline 注入与校验） | `config.boot_params`（platform 派生 `--extra_kernel_cmdline`，框架校验 `/proc/cmdline`） |
+| `ORDER0_SAMPLER` / vmstat、buddyinfo 间隔 / 前后快照采集 | `config.sample_config`（cycle_sample probes）；`order0_fragment_sampler.py` 仍可独立运行 |
+| `MEMSTRESS_*` / `SYNTHETIC_*_SCALE` / `WORKLOAD_*` / `MAX_CYCLES` 环境变量 | `config.backend.config`（memstress case 参数，见 cvd 模板） |
+| `CVD_*` / `RUN_B` / `HOME_B` / `USERDATA_*` / 端口等环境变量 | `config.platform.config`（见 cvd 模板） |
 
 ## Workflow Contract
 
@@ -197,6 +239,20 @@ python3 scripts/precondition.py --serial <SERIAL> --alloc-mb 5000 --threshold 20
 3. 启用 precondition 后：不再重启，重新设置 THP / sysctl 配置，再运行 `run_memstress_and_collect_logs.py --post-prepare-cmd '...'`（温控 → 锁频 → post-prepare 设 compaction → workload）。
 
 **规则**：precondition 是可选变量；启用后不再重启，碎片状态通过 fragmem hold 保持。
+
+## Trace 采样（`sample_config.trace.captures`）
+
+`captures[]` = 一条 capture 对应一条 ftrace buffer，输出 `trace_<name>.txt`：
+
+| 字段 | 含义 |
+|---|---|
+| `name` | buffer 名。`main`（或缺省）= 全局 buffer；其他名字 = 建一条 ftrace instance（独立 buffer），开栈时用这种方式隔离 |
+| `events` | 该 buffer 记录的 ftrace 事件（gate 会预检可用性） |
+| `buffer_kb` | 环形缓冲大小；开栈后单事件几十行，建议 ≥ 16384 |
+| `stacktrace` | 可选，缺省 false；true = 该 buffer 的事件附内核调用栈（启动时写入并回读校验，stop/崩溃清理时归零） |
+| `filters` | 可选，`{事件名: ftrace filter}`，如 `{"kmem:mm_page_alloc": "order >= 3"}`；高频事件（如 mm_page_alloc）必须靠它限流，启动写+回读校验、stop 归零 |
+
+分流不按事件名自动发生：要分开就在 `captures[]` 里写多条、给不同 `name`。开栈建议单独放一条 capture（如 `pagestack`），避免淹掉主 buffer 并保持 `trace_main.txt` 干净。
 
 ## CPU Accounting (独立脚本)
 

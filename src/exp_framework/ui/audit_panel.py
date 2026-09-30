@@ -1,4 +1,4 @@
-"""运行审计页：按实验目录展示 run_manifest / exit_code / stop_reason / 文件清单。
+"""运行审计面板：按实验目录展示 run_manifest / exit_code / stop_reason / 文件清单。
 
 数据全部来自产物文件（只读），不做任何推断：
 - run_manifest.json：状态/样本数/起止/stop_reason + 运行锁 + 配置摘要
@@ -47,8 +47,8 @@ def _read_json(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
-class AuditTab(QWidget):
-    """审计页。open_editor_requested -> 主窗用编辑器打开所选文件。"""
+class AuditPanel(QWidget):
+    """审计面板。open_editor_requested -> 主窗用编辑器打开所选文件。"""
 
     open_editor_requested = Signal(str)
     open_path_requested = Signal(str)
@@ -56,7 +56,7 @@ class AuditTab(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setContentsMargins(8, 8, 8, 8)
 
         top = QHBoxLayout()
         top.addWidget(QLabel("实验目录:"))
@@ -161,7 +161,9 @@ class AuditTab(QWidget):
                 ("claim", lock.get("claim", "-")),
                 ("session", lock.get("session_id", "-")),
                 ("agent_tool", lock.get("agent_tool", "-")),
-                ("domain", lock.get("domain", "-")),
+                # platform 是改名后的字段名；旧 manifest（改名前生成）
+                # 仍是 domain，兜底读一下不至于老审计记录显示 "-"
+                ("platform", lock.get("platform", lock.get("domain", "-"))),
             ])
 
         if stop_reason:
@@ -173,7 +175,8 @@ class AuditTab(QWidget):
             backend = (cfg.get("backend") or {})
             ec = cfg.get("exp_ctx") or {}
             rows = [("backend.name", backend.get("name", "-")),
-                    ("exp_ctx", f"{ec.get('exp_name', '-')} @ {ec.get('domain', '-')} "
+                    ("exp_ctx", f"{ec.get('exp_name', '-')} @ "
+                                f"{ec.get('platform', ec.get('domain', '-'))} "
                                 f"serial={ec.get('serial', '-')}"),
                     ("counters 数", len(cfg.get("counters") or [])),
                     ("interval_s", cfg.get("interval_s", "-")),

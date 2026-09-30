@@ -1,6 +1,6 @@
 """frag_ab 实验后端：持续碎片压力下 kfragd 的压分行为。
 
-- source=fragmem : fragmem(4K 棋盘, threshold=0) 起-hold-停 循环制造锯齿压力
+- source=fragmem : 每 spawn_interval_s 起一个 fragmem(4K 棋盘)，一直起、不 kill
 - source=douyin  : 抖音持续 swipe（网络开）
 
 压分指标不在这里算：kfragd 的 kround/时间戳从 trace_main.txt 取
@@ -17,8 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from exp_framework.experiment.experiment import Experiment, register
-from exp_framework.fragmem_host import (FRAGMEM_BINARY, push_fragmem,
-                                        start_fragmem, stop_fragmem)
+from exp_framework.fragmem_host import FRAGMEM_BINARY, push_fragmem
 from exp_framework.prefrag import set_network
 from exp_framework.utils import adb_utils
 from exp_framework.utils.signal_utils import sleep_interruptible
@@ -26,6 +25,9 @@ from exp_framework.utils.signal_utils import sleep_interruptible
 DOUYIN = "com.ss.android.ugc.aweme"
 DOUYIN_ACT = "com.ss.android.ugc.aweme/.splash.SplashActivity"
 SWIPE = (540, 1800, 540, 600, 300)
+
+_TRACE_MARKER = "/sys/kernel/tracing/trace_marker"
+_HOLD_LOG = "/data/local/tmp/fragmem_hold.log"
 
 
 def _fragmem_binary() -> Path:
@@ -55,12 +57,12 @@ class FragAb(Experiment):
             raise RuntimeError(f"frag_ab: bad source {self.source!r}")
         self.duration_s = float(self._cfg("duration_s", 180))
         self.alloc_mb = int(self._cfg("fragmem_alloc_mb", 4000))
-        self.hold_s = float(self._cfg("fragmem_cycle_s", 15))
+        self.spawn_interval_s = float(self._cfg("fragmem_spawn_interval_s", 5))
         self.gap_s = float(self._cfg("douyin_gap_s", 0.3))
-        self.fragmem_loop = bool(self._cfg("fragmem_loop_on_device", False))
+        _oom = self._cfg("fragmem_oom_adj", None)
+        self.oom_adj_arg = (f" --oom-adj {int(_oom)}" if _oom is not None
+                            else "")
         self.proact_keeper = int(self._cfg("proact_keeper", 0) or 0)
-        if self.source != "fragmem" and self.fragmem_loop:
-            raise RuntimeError("frag_ab: fragmem_loop_on_device 仅用于 fragmem 源")
         self.fragmem_bin = None
         if self.source == "fragmem":
             self.fragmem_bin = _fragmem_binary()
@@ -74,21 +76,15 @@ class FragAb(Experiment):
         return {"frag_ab": {"source": self.source,
                             "duration_s": self.duration_s,
                             "alloc_mb": self.alloc_mb,
-                            "fragmem_cycle_s": self.hold_s,
+                            "spawn_interval_s": self.spawn_interval_s,
                             "douyin_gap_s": self.gap_s,
-                            "fragmem_loop_on_device": self.fragmem_loop,
                             "proact_keeper": self.proact_keeper}}
 
     def precondition(self) -> Dict[str, Any]:
+        """本后端只有"不断起进程"一种压力模式，无预打碎。"""
         return {}
 
     # ---------------- 压力源 ----------------
-
-    def _fragmem_burst(self) -> None:
-        start_fragmem(self.serial, alloc_mb=self.alloc_mb, chunk_kb=4,
-                      stride=2, threshold=0, quiet=True, timeout_s=300)
-        sleep_interruptible(self.stop_event, self.hold_s)
-        stop_fragmem(self.serial)
 
     _LOOP_SH = "/data/local/tmp/fragmem_loop.sh"
     _LOOP_STOP = "/data/local/tmp/fragmem_loop_stop"
@@ -139,31 +135,37 @@ rm -f "$PID"
             timeout_s=15, check=False)
 
     def _start_fragmem_loop(self) -> None:
-        # 防御：启动前清掉历史残留（循环进程/子 fragmem/状态文件）
+        """唯一压力模式：每 spawn_interval_s 起一个 fragmem，一直起、不 kill。"""
+        print(f"[frag_ab] fragmem spawn loop start "
+              f"(interval={self.spawn_interval_s}s)", flush=True)
         adb_utils.adb_shell_root(
             self.serial,
-            f"pkill -f '[f]ragmem_loop.sh' 2>/dev/null; killall fragmem 2>/dev/null; "
+            "pid=$(cat /data/local/tmp/fragmem_loop_pid 2>/dev/null); "
+            "[ -n \"$pid\" ] && kill $pid 2>/dev/null; "
+            "killall fragmem 2>/dev/null; "
             f"rm -f {self._LOOP_STOP} {self._LOOP_CYC} "
-            f"/data/local/tmp/fragmem_loop_pid /data/local/tmp/proact_keep_pid",
+            "/data/local/tmp/fragmem_loop_pid",
             timeout_s=15, check=False)
         script = f"""#!/system/bin/sh
 BIN=/data/local/tmp/fragmem
 STOP={self._LOOP_STOP}
 CYC={self._LOOP_CYC}
 PID=/data/local/tmp/fragmem_loop_pid
-rm -f "$STOP" "$PID"
+MARK={_TRACE_MARKER}
+HLOG={_HOLD_LOG}
+rm -f "$STOP" "$PID" "$HLOG"
 echo $$ > "$PID"
 i=0
 while [ ! -e "$STOP" ]; do
   i=$((i + 1))
   echo "$i" > "$CYC"
-  "$BIN" --alloc-mb {self.alloc_mb} --chunk-kb 4 --stride 2 \\
-     --threshold 0 --quiet &
-  end=$(( $(date +%s) + {int(self.hold_s)} ))
-  while [ ! -e "$STOP" ] && [ "$(date +%s)" -lt "$end" ]; do sleep 0.2; done
-  killall fragmem 2>/dev/null
-  sleep 1
+  LOG=/data/local/tmp/fragmem_spawn_$i.log
+  echo "FRAGMEM_SPAWN $i START" > "$MARK"
+  "$BIN" --alloc-mb {self.alloc_mb} --chunk-kb 4 --stride 2{self.oom_adj_arg} --quiet > "$LOG" 2>&1 &
+  echo "$(date +%s) spawn=$i pid=$!" >> "$HLOG"
+  sleep {int(self.spawn_interval_s)}
 done
+echo "FRAGMEM_SPAWN STOP" > "$MARK"
 rm -f "$PID"
 """
         local = Path("/tmp/opencode/fragmem_loop.sh")
@@ -177,6 +179,18 @@ rm -f "$PID"
             f"(setsid sh {self._LOOP_SH} </dev/null >/dev/null 2>&1 &)",
             timeout_s=15, check=False)
 
+    def _pull_hold_log(self) -> None:
+        """把设备端 hold liveness/相位日志拉回 run 目录（审计用）。"""
+        try:
+            out = adb_utils.adb_shell_root(
+                self.serial, "cat /data/local/tmp/fragmem_hold.log",
+                timeout_s=30, check=False) or ""
+            if out:
+                (self.work_dir / "fragmem_hold.log").write_text(
+                    out, encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     def _stop_fragmem_loop(self) -> int:
         """touch STOP → 确认循环进程退出、fragmem 清空 → 才删状态文件。
 
@@ -186,7 +200,7 @@ rm -f "$PID"
         problems: List[str] = []
         adb_utils.adb_shell_root(self.serial, f"touch {self._LOOP_STOP}",
                                  timeout_s=15, check=False)
-        deadline = time.time() + int(self.hold_s) + 10
+        deadline = time.time() + 25
         loop_gone = False
         while time.time() < deadline:
             alive = adb_utils.adb_shell_root(
@@ -252,10 +266,7 @@ rm -f "$PID"
     def _stop_source(self) -> None:
         try:
             if self.source == "fragmem":
-                if getattr(self, "fragmem_loop", False):
-                    self._stop_fragmem_loop()
-                else:
-                    stop_fragmem(self.serial)
+                self._stop_fragmem_loop()
             else:
                 adb_utils.adb_shell_root(self.serial,
                                          f"am force-stop {DOUYIN}",
@@ -284,18 +295,14 @@ rm -f "$PID"
                     self._douyin_swipe()
                     cycles += 1
                 self._stop_source()
-            elif self.fragmem_loop:
+            else:
                 self._start_fragmem_loop()
                 while (not self.stop_event.is_set()
                        and time.monotonic() < deadline):
                     sleep_interruptible(self.stop_event, min(5.0,
                                              deadline - time.monotonic()))
                 cycles = self._stop_fragmem_loop()
-            else:
-                while not self.stop_event.is_set() and time.monotonic() < deadline:
-                    self._fragmem_burst()
-                    cycles += 1
-                self._stop_source()
+                self._pull_hold_log()
         finally:
             if self.proact_keeper > 0:
                 self._stop_proact_keeper()
@@ -303,8 +310,8 @@ rm -f "$PID"
 
         meta = {"source": self.source, "duration_s": self.duration_s,
                 "elapsed_s": round(elapsed, 3), "cycles": cycles,
-                "alloc_mb": self.alloc_mb, "fragmem_cycle_s": self.hold_s,
-                "fragmem_loop_on_device": self.fragmem_loop,
+                "alloc_mb": self.alloc_mb,
+                "spawn_interval_s": self.spawn_interval_s,
                 "proact_keeper": self.proact_keeper,
                 "douyin_gap_s": self.gap_s}
         (self.work_dir / "fragab_meta.json").write_text(
@@ -351,8 +358,6 @@ rm -f "$PID"
                 f"for p in $(cat /data/local/tmp/fragmem_loop_pid 2>/dev/null) "
                 f"$(cat /data/local/tmp/proact_keep_pid 2>/dev/null); do "
                 f"kill -9 $p 2>/dev/null; done; "
-                f"pkill -f '[f]ragmem_loop.sh' 2>/dev/null; "
-                f"pkill -f '[p]roact_keep.sh' 2>/dev/null; "
                 f"killall -9 fragmem 2>/dev/null; "
                 f"rm -f {self._LOOP_STOP} {self._LOOP_CYC} "
                 f"{self._PROACT_STOP} /data/local/tmp/fragmem_loop_pid "

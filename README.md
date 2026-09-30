@@ -152,6 +152,40 @@ Each run dir will contain:
 For the 4 KB baseline run, `fallback_ratio` may stay at zero or otherwise be less informative, because 16KB THP is disabled. The baseline run is still useful for comparing the workload path, `alloc_stall`, and `compact_stall` against the 16KB THP run.
 
 
+## Running on Cuttlefish (CVD): 16 KB baseline vs aggressive
+
+Cuttlefish（CVD，AOSP 的虚拟 Android 设备）复用同一套 memstress 压力（`case=memstress`），设备改由框架自动拉起（`platform=cvd`）。启动 runner 时会自动完成：launch_cvd / adb proxy / adb root / 等 boot / 预检 run_dir+userdata / insmod zram / 安装 60 个 synthetic APK，然后才开始采样。
+
+两个现成模板（cvd 的路径、端口、镜像目录已按本机填好；换机器需改 `config.platform.config`）：
+
+- `config/cvd_16k_baseline.json`：`kfragd_enabled=0`
+- `config/cvd_16k_aggressive.json`：`kfragd_enabled=1`
+
+两者唯一差异就是这个 sysctl knob 和 `exp_name`。请分别独立跑（先 baseline、再 aggressive），不要交替。
+
+先让 `exp_framework` 包可被 python 导入（任选一种，首次执行一次）：
+
+```bash
+python3 -m pip install -e .        # 方式一：安装本仓库（src 布局）
+# 或方式二：给下面的命令加 PYTHONPATH=src 前缀
+```
+
+```bash
+python3 -m exp_framework.experiment.runner \
+  --serial 127.0.0.1:16532 \
+  --from-config config/cvd_16k_baseline.json \
+  --out ./output
+# aggressive：把 --from-config 换成 config/cvd_16k_aggressive.json
+```
+
+前置条件与注意：
+
+- CVD 实例（B profile，端口 16532）可以被 launch；已经在跑则直接复用。
+- 同一个串口同时只允许一个实验：框架用设备锁（`exp_lock`）串行化，重复启动会被拒绝，不会并行互踩。
+- 默认跑完保活 CVD（`config.platform.config.stop_on_exit=false`）；要跑完自动停机就把它改成 `true`。
+- 产物与 pixel 一致（`summary.md` / `derived.csv` / `run_manifest.json`），另多出 `cvd.log`、`pre_snapshot.txt`、`state/restart_ledger.tsv`，记录设备拉起与 zram/装包证据。
+
+
 ## Local GUI dashboard (expf_ui)
 
 A local Qt dashboard for browsing config templates, selecting/editing fields
@@ -159,24 +193,31 @@ in a JSON tree, enqueueing runs into the device queue, and inspecting the
 running/finished experiments (queue cursor + per-run audit).
 
 ```bash
-pip install -r requirements-gui.txt
+pip install -e ".[gui]"    # one-time: registers the `expf` command (setuptools entry_points)
 
-bash scripts/install_expf_cli.sh   # one-time: install user-level `expf` command
-expf                               # launch the dashboard (args pass through)
-python3 scripts/expf_ui.py                    # same thing without the wrapper
-python3 scripts/expf_ui.py --screenshot ui.png --select-template default_memstress_manifest.json
-                                              # headless render to PNG (debugging)
-python3 scripts/expf_ui_driver.py             # offscreen acceptance driver (QTest)
+expf ui                            # launch the dashboard (args pass through)
+expf ui --screenshot ui.png --select-template default_memstress_manifest.json
+                                    # headless render to PNG (debugging)
+python3 scripts/expf_ui_driver.py  # offscreen acceptance driver (QTest)
 ```
 
+- Layout: five dockable panels — 模板库 / 配置 / 最终 JSON / 运行队列 / 运行审计.
+  Each can be dragged, floated into its own window, closed and restored from
+  the 视图 menu (视图 → 重置布局 restores the default); the layout persists.
+- 配置 panel follows the Perfetto record-page pattern: a section rail
+  (backend / platform / exp_ctx / precondition / sysctl_nodes / boot_params /
+  sample_config / 其它) narrows the field tree to that subtree. The template
+  `name` (formerly `_template`) is shown as the panel title, not as a field.
 - Templates come from `config/*.json`; checkboxes decide which fields survive
   into the submitted config (the bottom JSON preview shows exactly what will
-  be submitted). Serial / domain / exp_name are per-run toolbar parameters.
-- "入队运行" writes a submission snapshot under
-  `~/.worklog/expf/queue_jobs/<submission_id>/` and spawns the standard
-  runner (`python -m exp_framework.experiment.runner`) when the device is
-  free; the device lock cursor (`~/.worklog/run_cursor.json`) stays the
-  single source of truth for the queue.
+  be submitted). Serial / platform / exp_name are per-run toolbar parameters (设备 / 平台 / 实验名).
+- "入队运行" calls `exp_lock_enqueue` (writes `run_specs/<exp_id>.json` +
+  a `queued` entry in `~/.worklog/run_cursor.json`) and ensures the
+  scheduler daemon is running; the scheduler is the sole process that spawns
+  the standard runner (`python -m exp_framework.experiment.runner`) once a
+  device is free. The cursor file stays the single source of truth for the
+  queue — CLI (`expf enqueue`), agents, and the GUI all enqueue into the
+  same structure, so nothing is GUI-private.
 - Only backends registered in `experiment.REGISTRY` (currently `memstress`,
   `madvise_pagout`) can be launched.
 
@@ -188,7 +229,8 @@ python3 scripts/expf_ui_driver.py             # offscreen acceptance driver (QTe
 ├── README.md                           # this file
 ├── pyproject.toml                      # standard Python project (src layout)
 ├── config/
-│   └── default_memstress_manifest.json # default experiment configuration
+│   ├── default_memstress_manifest.json # default experiment configuration
+│   └── cvd_16k_{baseline,aggressive}.json # Cuttlefish 16K A/B templates
 ├── scripts/                            # thin-shell entry points (path-compatible)
 │   ├── run_memstress_and_collect_logs.py   # main script entry
 │   ├── expf_ui.py                          # local GUI dashboard entry
@@ -196,7 +238,8 @@ python3 scripts/expf_ui_driver.py             # offscreen acceptance driver (QTe
 └── src/exp_framework/                  # core library
     ├── run_memstress_and_collect_logs.py   # main script implementation
     ├── derive_metrics.py                   # generates derived.csv and summary.md
-    ├── backend/                            # experiment backends (memstress, madvise_pagout)
+    ├── backend/                            # case axis: memstress, madvise_pagout, frag_ab
+    ├── platform/                           # platform axis: pixel, cvd
     ├── experiment/                         # framework: runner / sample / config
     ├── ui/                                 # expf_ui: Qt dashboard (model/queue/audit)
     └── utils/                              # modules required by the main script

@@ -4,7 +4,7 @@
 - 每个叶子一行：勾选(包含/排除) + 键名 + 值；容器行：三态勾选 + 折叠
 - 最终配置 = 修剪树：只保留勾选节点（顶层 "_" 开头的元数据键提交时剔除）
 - 运行时记录字段(start_host_ts/status/packages_resolved/samples/...)：只读、默认不勾
-- 工具栏联动字段(serial, config.exp_ctx.{domain,exp_name,serial})：值列只读，随工具栏刷新
+- 工具栏联动字段(serial, config.exp_ctx.{platform,exp_name,serial})：值列只读，随工具栏刷新
 
 性能约定（展开滚动是压测大头）：
 - QAbstractItemModel + internalPointer 直接持 Node，index()/parent()/rowCount() 全 O(1)
@@ -26,11 +26,33 @@ from PySide6.QtGui import QBrush, QColor, QDoubleValidator
 from PySide6.QtGui import QRegularExpressionValidator
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QLabel,
                                QLineEdit, QPlainTextEdit,
-                               QStyledItemDelegate)
+                               QStyledItemDelegate, QVBoxLayout)
 
 # ---- 顶层运行时记录字段（结果档案，不是输入配置）：GUI 不建节点 ----
 RUNTIME_TOP_KEYS = {"start_host_ts", "end_host_ts", "status",
                     "packages_resolved", "samples", "sample_errors"}
+
+# ---- 标题字段：不建树节点，独立存到 model._name，UI 顶部单独大标题显示。
+# "name" 是权威键；"_template" 是改名前的旧键（自由文本备注），读入时兼容，
+# 写出统一用 "name"（另存为模板/提交预览都不再产出 "_template"）。----
+NAME_KEYS = ("name", "_template")
+
+# ---- Perfetto 风格分区列表：固定分区 -> 树里的路径。
+# 左侧分区列表的每一项对应树上的一个（可能不存在的）子树根；main_window
+# 用 setRootIndex 把视图临时钉到该子树，不需要另建模型/另存数据。
+# "其它" 分区（键 "_other"）没有固定路径，是 config 下不属于任何已知
+# 子键的剩余字段的合成容器，由 list_sections() 现算。----
+SECTIONS: List[Tuple[str, str]] = [
+    ("backend", "config.backend"),
+    ("platform", "config.platform"),
+    ("exp_ctx", "config.exp_ctx"),
+    ("precondition", "config.precondition"),
+    ("sysctl_nodes", "config.sysctl_nodes"),
+    ("boot_params", "config.boot_params"),
+    ("sample_config", "sample_config"),
+]
+_SECTION_CHILD_KEYS = {"backend", "platform", "exp_ctx", "precondition",
+                       "sysctl_nodes", "boot_params"}
 
 # ---- 采样主开关路径：取消勾选 = 输出 {"enabled": false}（框架级关断）----
 MASTER_GATE_PATH = "sample_config"
@@ -38,7 +60,7 @@ MASTER_GATE_PATH = "sample_config"
 # ---- 工具栏联动字段：path -> 说明 ----
 SYNC_PATHS = {
     "serial": "设备 serial（工具栏管理）",
-    "config.exp_ctx.domain": "实验域（工具栏管理）",
+    "config.exp_ctx.platform": "实验平台/队列域（工具栏管理，原 domain 已合并）",
     "config.exp_ctx.exp_name": "实验名（工具栏管理）",
     "config.exp_ctx.serial": "exp_ctx.serial（工具栏管理）",
 }
@@ -133,6 +155,7 @@ class ConfigTreeModel(QAbstractItemModel):
         super().__init__(parent)
         self._root = Node("\0root", None, "dict", None)
         self._edits: Dict[str, Any] = {}
+        self._name: str = ""  # name/_template：独立大标题，不建树节点
         self._gray = QBrush(QColor(120, 120, 120))
         self._blue = QBrush(QColor(40, 90, 160))
 
@@ -142,10 +165,15 @@ class ConfigTreeModel(QAbstractItemModel):
         """整棵模板重建（模板切换/外部编辑器保存后调用）。"""
         self.beginResetModel()
         self._root = Node("\0root", None, "dict", None)
+        self._name = ""
+        for k in NAME_KEYS:  # "name" 优先；"_template" 是改名前的旧键
+            if data.get(k):
+                self._name = str(data[k])
+                break
         children = []
         for k, v in data.items():
-            if k in RUNTIME_TOP_KEYS:
-                continue  # 运行时记录字段不进工作台（提交/另存天然不带）
+            if k in RUNTIME_TOP_KEYS or k in NAME_KEYS:
+                continue  # 运行时记录字段/标题字段不进工作台树
             child = build_node(str(k), v, self._root)
             child.row = len(children)
             children.append(child)
@@ -154,6 +182,35 @@ class ConfigTreeModel(QAbstractItemModel):
         self._mark_gated(self._root, "")
         self._edits = {}
         self.endResetModel()
+
+    def name(self) -> str:
+        """标题文案（name，改名前叫 _template）；无则空串。"""
+        return self._name
+
+    def set_name(self, text: str) -> None:
+        self._name = text.strip()
+
+    def list_sections(self) -> List[Tuple[str, str, int]]:
+        """Perfetto 风格分区枚举：[(label, path, field_count), ...]。
+
+        只列模板里实际存在的固定分区 + 合成的"其它"分区（config 下不属于
+        任何已知子键的剩余字段，没有就不出现）。field_count = 该子树叶子数，
+        供左侧列表显示"sysctl_nodes (12)"这种计数。main_window 用 path 找
+        到对应 Node 后 setRootIndex 局部显示，本方法不改变树结构。
+        """
+        out: List[Tuple[str, str, int]] = []
+        for label, path in SECTIONS:
+            node = self.find_path(path)
+            if node is not None:
+                out.append((label, path, node.leaf_count()))
+        config_node = self.find_path("config")
+        if config_node is not None:
+            other_leaf = sum(
+                c.leaf_count() for c in config_node.children
+                if c.key not in _SECTION_CHILD_KEYS)
+            if other_leaf:
+                out.append(("其它 (config.*)", "config", other_leaf))
+        return out
 
     def _mark_gated(self, node: Node, prefix: str) -> None:
         """标记开关型容器（沿传路径串，不预缓存全树 path()）。
@@ -462,8 +519,14 @@ class ConfigTreeModel(QAbstractItemModel):
     # ---------------- 修剪导出 / 状态导出回放 ----------------
 
     def prune_to_config(self, strip_underscore: bool = True) -> Dict[str, Any]:
-        """勾选语义 -> 最终配置（dict 部分勾选=保留勾选子项；空容器剔除）。"""
+        """勾选语义 -> 最终配置（dict 部分勾选=保留勾选子项；空容器剔除）。
+
+        name（原 _template）单独存于 self._name，不在树里，这里统一用
+        "name" 键回填到导出结果最前——写出的 JSON 永远是新 schema。
+        """
         out: Dict[str, Any] = {}
+        if self._name:
+            out["name"] = self._name
         for c in self._root.children:
             if strip_underscore and c.key.startswith("_"):
                 continue
@@ -537,10 +600,10 @@ class ConfigTreeModel(QAbstractItemModel):
 
     # ---------------- 工具栏联动 ----------------
 
-    def sync_runtime_params(self, serial: str, domain: str, exp_name: str) -> None:
+    def sync_runtime_params(self, serial: str, platform: str, exp_name: str) -> None:
         """工具栏值写入联动节点（只改已存在节点；缺节点由提交注入兜底）。"""
         mapping = {"serial": serial, "config.exp_ctx.serial": serial,
-                   "config.exp_ctx.domain": domain,
+                   "config.exp_ctx.platform": platform,
                    "config.exp_ctx.exp_name": exp_name}
         for path, val in mapping.items():
             if not val:
