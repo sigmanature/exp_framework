@@ -570,6 +570,23 @@ def _device_online(serial: str) -> bool:
         return False
 
 
+# 主动停止类原因：只有这些落 stopped；看门狗（progress_timeout）等也经
+# stop_event 收尾，但属于故障，落 failed。
+_STOP_REASONS = ("user_stop", "signal")
+
+
+def _terminal_state(run_exc: Optional[BaseException], stopped: bool,
+                    outcome: Optional[Dict[str, Any]]) -> str:
+    """锁终态判定（docs/queue/state-machine.md）：异常 → failed；
+    stop 且原因属主动停止 → stopped；其他 stop → failed；否则 done。"""
+    if run_exc is not None:
+        return "failed"
+    if stopped:
+        code = (outcome or {}).get("reason_code")
+        return "stopped" if code in _STOP_REASONS else "failed"
+    return "done"
+
+
 def _finish_with_lock(serial: str, out_dir: Path, sess: Any,
                       session: RunSession, monitor: Optional[RunMonitor],
                       backend: Any, platform: Any,
@@ -657,10 +674,7 @@ def _finish_with_lock(serial: str, out_dir: Path, sess: Any,
             exp_lock_mark_cleanup_failed(session.platform, serial,
                                          session.exp_id, reason)
         else:
-            # 终态与 manifest.status 同一口径：异常 → failed；主动停止
-            # （用户/信号，无异常）→ stopped；否则 done。具体原因在 outcome。
-            state = ("failed" if run_exc is not None
-                     else "stopped" if stopped else "done")
+            state = _terminal_state(run_exc, stopped, session.outcome)
             print(f"[{serial}] exp_lock: release({state})", file=sys.stderr)
             session.release(state)
     except Exception as e:
@@ -671,8 +685,8 @@ def _finish_with_lock(serial: str, out_dir: Path, sess: Any,
     # run_with_config 的旧"except分支+step6"两处重复写已删除。
     try:
         if manifest:
-            manifest["status"] = ("failed" if run_exc is not None
-                                  else "stopped" if stopped else "finished")
+            _st = _terminal_state(run_exc, stopped, session.outcome)
+            manifest["status"] = "finished" if _st == "done" else _st
             manifest["end_host_ts"] = int(time.time())
             manifest["stop_reason"] = stop_reason
             write_run_manifest(manifest, manifest_path)

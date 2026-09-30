@@ -233,6 +233,22 @@ class TestRunnerFlow(unittest.TestCase):
         self.assertEqual(self.releases[-1][0], "stopped")
         self.assertEqual(self._final_manifest()["status"], "stopped")
 
+    def test_terminal_state_mapping(self):
+        from exp_framework.experiment.runner import _terminal_state
+        self.assertEqual(_terminal_state(None, False, {"reason_code": "ok"}),
+                         "done")
+        self.assertEqual(_terminal_state(None, True,
+                                         {"reason_code": "signal"}), "stopped")
+        self.assertEqual(_terminal_state(None, True,
+                                         {"reason_code": "user_stop"}),
+                         "stopped")
+        # 看门狗停滞也经 stop_event 收尾，但属于故障
+        self.assertEqual(_terminal_state(None, True,
+                                         {"reason_code": "progress_timeout"}),
+                         "failed")
+        self.assertEqual(_terminal_state(RuntimeError("x"), True,
+                                         {"reason_code": "signal"}), "failed")
+
     def test_busy_does_not_claim(self):
         with contextlib.ExitStack() as stack:
             for p in self._patches():
