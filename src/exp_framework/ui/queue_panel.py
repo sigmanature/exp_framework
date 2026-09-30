@@ -1,4 +1,4 @@
-"""队列面板：单一看板 = exp_lock 权威游标（docs/queue_protocol.md §6）。
+"""队列面板：单一看板 = exp_lock 权威游标（docs/queue/protocol.md §5）。
 
 - 每 (platform, device) 一个顶层行（带摘要：运行中/排队数），下面 runs[]
   每项一行（状态 + outcome 原因 + 进展/心跳 + 会话 + 目录）。

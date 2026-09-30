@@ -1,0 +1,57 @@
+# expf 命令参考
+
+`expf` 是框架唯一的对外命令（`pyproject.toml` → `exp_framework.cli:main`）。
+等价调用：`python3 -m exp_framework.cli <子命令>`。
+状态语义见 [queue/state-machine.md](queue/state-machine.md)，
+`--json` 输出的字段见 [queue/protocol.md](queue/protocol.md)。
+
+约定：
+- 查询类命令不给 `--serial` 时看全局（所有队列）；默认人类可读表格，
+  `--json` 输出结构化 JSON（形状稳定，供脚本/agent 解析）。
+- `--platform` 缺省时，需要精确定位单设备的命令按 `pixel` 处理。
+
+## 入队
+
+### `expf enqueue`
+
+把一个实验加入设备队列尾部。
+
+```
+expf enqueue --config <path> --serial <s> [--out-base <dir>] [--exp-name <n>]
+             [--session <id>] [--agent-tool <name>] [--no-ensure]
+```
+
+- 生成 `exp_id = <exp_name>_<YYYYmmdd_HHMMSS>`（`exp_name` 取
+  `config.exp_ctx.exp_name`，缺省用 `--exp-name`）。
+- 写 `run_specs/<exp_id>.json`（完整配置快照）+ cursor 落 `queued` 项。
+  队列键的 platform 取 `config.exp_ctx.platform`（缺省 `pixel`）。
+- 默认随后调用 `ensure-sched`；`--no-ensure` 跳过。
+- 输出：`queued:<N> exp_id=... run_dir=...`；返回码 0 成功，1 被拒（如重复 exp_id），2 缺 exp_name。
+
+## 查询（只读，无副作用）
+
+| 命令 | 作用 |
+|---|---|
+| `expf status [--serial <s>] [--platform <p>] [--json]` | 每个设备一行状态摘要（running/queued 数/心跳） |
+| `expf list [--serial <s>] [--platform <p>] [--all] [--json]` | run 项表格；默认仅 `queued`/`running`，`--all` 含终态 |
+| `expf peek [--serial <s>] [--platform <p>] [--json]` | 队首 `queued` 项（下一个会跑的）；不给 `--serial` 列出每个队列的队首 |
+| `expf wait-free --serial <s> [--platform <p>] [--poll-s 5] [--timeout 3600]` | 阻塞直到设备无 `running`；输出 `{"free": bool}`，空闲返回 0，超时返回 1 |
+
+## 调度器
+
+| 命令 | 作用 |
+|---|---|
+| `expf sched [--poll-s 5]` | 前台运行调度器（调试用；常规用 ensure-sched） |
+| `expf ensure-sched` | 幂等确保调度器在后台运行；源码变化时重启它（见 [queue/scheduler.md](queue/scheduler.md) §4）。输出 `{"running": bool}` |
+
+## GUI
+
+| 命令 | 作用 |
+|---|---|
+| `expf ui [...]` | 本地 Qt 看板（需 `pip install "exp-framework[gui]"`），参数原样透传（如 `--screenshot x.png`） |
+
+## 停止正在运行的实验
+
+目前没有专用子命令：向 runner 进程发 `SIGTERM`/`SIGINT`
+（pid 见 `expf list --json` 的 `pid` 字段）。runner 会完成设备清理并落
+`stopped`（`reason_code=signal`）。GUI 的停止按钮做同样的事。

@@ -224,10 +224,14 @@ python3 scripts/expf_ui_driver.py  # offscreen acceptance driver (QTest)
 
 ## Project file layout
 
+Design docs, queue state machine and the `expf` command reference live in
+[docs/](docs/README.md).
+
 ```text
 .
 ├── README.md                           # this file
 ├── pyproject.toml                      # standard Python project (src layout)
+├── docs/                               # design & reference docs (index: docs/README.md)
 ├── config/
 │   ├── default_memstress_manifest.json # default experiment configuration
 │   └── cvd_16k_{baseline,aggressive}.json # Cuttlefish 16K A/B templates

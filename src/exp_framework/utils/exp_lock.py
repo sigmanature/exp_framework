@@ -23,7 +23,7 @@
     * 形状稳定：返回的 entry / run item 字段只增不删不改名；内部字段
       一律 `_` 前缀，外部不得依赖；
     * 状态值稳定：state ∈ queued|running|done|failed|stopped|cleanup_failed；
-      outcome 结构见 docs/queue_protocol.md。
+      outcome 结构见 docs/queue/protocol.md；迁移见 docs/queue/state-machine.md。
   已用 @readonly_contract 标注（代码可检测：fn.__readonly_contract__）。
 - 环境变量 EXP_CURSOR_FILE / EXP_SPEC_ROOT / EXP_HISTORY_FILE 可重定向
   文件位置（单测/迁移干跑用；默认 ~/.worklog 系）。

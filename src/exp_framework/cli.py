@@ -1,6 +1,6 @@
 """expf：统一 CLI 入口（唯一命令，子命令见 `expf --help`）。
 
-对外契约（docs/queue_protocol.md §6/§7）：
+对外契约（docs/cli.md；数据格式 docs/queue/protocol.md）：
 - 入队：expf enqueue --config <path> --serial <s> [--out-base <dir>]
 - 只读：status/list/peek/wait-free
   * 不带 --serial/--platform：默认看全局（遍历所有队列），这是专业 CLI
@@ -227,7 +227,7 @@ def build_parser() -> argparse.ArgumentParser:
     from exp_framework import __version__
     p = argparse.ArgumentParser(prog="expf",
                                 description="实验队列 CLI（见 "
-                                            "docs/queue_protocol.md）")
+                                            "docs/cli.md）")
     p.add_argument("--version", action="version",
                    version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)

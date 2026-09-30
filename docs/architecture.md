@@ -210,58 +210,18 @@ MANIFEST 默认值已指向新配置模板 `scripts/config/baseline_4k_config.js
 | backend | **experiment 后端 / Experiment** | 描述"跑什么"的类 |
 | sample_config | **sample_config** | 采样项配置（含义不变） |
 
-## 12. 队列与调度（v2，2026-09）
+## 12. 队列与调度（v2）
 
-本框架的队列/并发语义从"锁"升级为"队列 + 调度器 + 状态机"，见
-`docs/queue_protocol.md`（对外契约，含字段表与只读查询契约）。
-
-### 12.1 语义
-
-- **键 = (domain, device)**：同键严格串行（同时 ≤1 running，严格 FIFO）；
-  异键无串行依赖（可并行）。
-- 调度器（`python -m exp_framework.scheduler`，默认 5s 一拍）是**唯一
-  spawn runner 的执行者**：逐键遍历，无 running 且队首 queued → 拉起。
-- runner 启动时 `--claim-exp-id <exp_id>` 队首原子 claim（flock 内）——
-  串行的最后防线；非队首/重复被拒。
-- 崩溃自愈：running 但 pid 死 + 心跳陈旧 → device_lost 转终态；
-  launch 占位过期 → 重试 → sched_failed。
-
-### 12.2 组件
+实验不直接启动，而是入队后由调度器按设备串行执行：
 
 | 组件 | 文件 | 职责 |
 |---|---|---|
-| exp_lock（纯状态） | `utils/exp_lock.py` | cursor v2 读写、入队/claim/release/heartbeat/progress/archive |
-| RunSession | `experiment/session.py` | 一次 run 的会话；outcome（停止原因）挂 session 而非全局 |
-| RunMonitor | `experiment/monitor.py` | 存活心跳 + 进展看门狗（合并一体）；停滞升级强杀 |
-| Scheduler | `scheduler.py` | 唯一 spawn 者；5s 拍；自愈；单实例 |
-| CLI | `cli.py` | `expf enqueue/status/list/peek/wait-free/sched/ensure-sched` |
-| GUI | `ui/` | 纯消费者：入队写 cursor、看板只读 cursor |
+| exp_lock | `utils/exp_lock.py` | cursor 读写（纯状态，flock 原子） |
+| RunSession | `experiment/session.py` | 一次 run 的会话与 outcome |
+| RunMonitor | `experiment/monitor.py` | 存活心跳 + 进展看门狗 |
+| Scheduler | `scheduler.py` | 唯一 spawn runner 者，自愈 |
+| CLI / GUI | `cli.py` / `ui/` | 入队与只读看板 |
 
-### 12.3 运行方式
-
-```bash
-# 入队（自动幂等拉起调度器）
-python3 -m exp_framework.cli enqueue --config <cfg> --serial <s> \
-    --out-base <dir>
-
-# 手动起/确保调度器
-python3 -m exp_framework.scheduler          # 前台
-python3 -m exp_framework.cli ensure-sched   # 幂等拉起
-
-# 状态查询（单行 JSON，契约稳定）
-python3 -m exp_framework.cli list
-python3 -m exp_framework.cli status --serial <s>
-```
-
-### 12.4 与旧模型的差异（迁移须知）
-
-| | 旧（v1 锁） | 新（v2 队列） |
-|---|---|---|
-| 排队者 | 一个等待中的进程 | 纯数据（cursor 里的 queued 项） |
-| 谁 launch | GUI tick / 手动重跑 | 只有调度器 |
-| stop_reason | 进程级全局 dict | session.outcome（不串号） |
-| 看板 | queue_jobs/*.json + cursor 双看板 | 只读 cursor 单看板 |
-
-迁移已由 `python3 -m exp_framework.migrate_v2` 完成（queue_jobs 活动作业
-入队、cursor 落 v2、旧目录 `.migrated` 标记）。experiment_standard 的
-run_cursor 兼容已废弃（其字段 tmux_session 保留在 run item 中）。
+详见 [queue/state-machine.md](queue/state-machine.md)、
+[queue/protocol.md](queue/protocol.md)、[queue/scheduler.md](queue/scheduler.md)、
+[cli.md](cli.md)。
