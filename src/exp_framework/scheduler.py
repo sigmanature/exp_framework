@@ -7,8 +7,11 @@
   * running 但 pid 死 + heartbeat 陈旧 → 转 failed(device_lost)，继续队首；
   * mark_launching 后 runner 迟迟未 claim（launch pid 死且过 max_launch_age_s）
     → 清除 launch 占位，让下一拍重试；连续失败 retry_max 次 → sched_failed；
-  * 单实例：pidfile + flock（第二个实例直接退出）。
+  * 单实例：pidfile + flock（第二个实例直接退出）；
+  * 每拍回收已退出的 runner 子进程（防僵尸），僵尸视为已死；
+  * 自身代码变更 → 预检新代码可导入后原地 os.execv（pid 不变）。
 - 不依赖 GUI；GUI/CLI 用 ensure_scheduler() 幂等拉起。
+- 队列状态全在 cursor，调度器无状态：任何时刻重启都不影响在跑的 runner。
 """
 from __future__ import annotations
 
@@ -21,13 +24,13 @@ import tempfile
 import threading
 import time
 import fcntl
-import hashlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 SRC_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
+from exp_framework.utils.code_version import src_hash
 from exp_framework.utils.exp_lock import (CURSOR_FILE,
                                           exp_lock_list,
                                           exp_lock_stamp_head,
@@ -36,10 +39,8 @@ from exp_framework.utils.exp_lock import (CURSOR_FILE,
 PIDFILE = Path(os.environ.get("EXP_SCHED_PIDFILE",
                               str(Path.home() / ".worklog" / "expf"
                                   / "scheduler.pid")))
-# 源码指纹文件：用于「改了代码 → 自动重启调度器」。
-# editable 安装下，已在跑的常驻 scheduler 不会热加载新代码，只有重启才生效；
-# ensure_scheduler() 对比此指纹，变了就把旧 scheduler 重启掉。
-SRC_FINGERPRINT_FILE = PIDFILE.parent / "src_fingerprint"
+# 调度器日志（启动/每拍动作/re-exec），ensure 拉起时 stdout/stderr 追加到这里
+SCHED_LOG = PIDFILE.parent / "scheduler.log"
 
 DEFAULT_POLL_S = 5.0
 STALE_HEARTBEAT_S = 120.0   # 存活心跳陈旧阈值（>即视为进程可能已死）
@@ -50,33 +51,33 @@ _fail_counts: Dict[str, int] = {}   # 进程内 spawn 失败计数（重启清�
 
 
 def _pid_alive(pid: Optional[int]) -> bool:
+    """进程存在且不是僵尸（僵尸 = 已退出未回收，kill(pid,0) 仍会成功）。"""
     if not pid:
         return False
     try:
         os.kill(int(pid), 0)
-        return True
     except (OSError, ValueError, TypeError):
         return False
-
-
-def _src_fingerprint() -> str:
-    """src/exp_framework 下所有 *.py 的 (相对路径, mtime_ns, size) 指纹。
-
-    便宜、无依赖：只 stat,不读内容。用于判断"调度器启动后源码有没有变过"。
-    """
-    h = hashlib.sha1()
     try:
-        files = sorted(SRC_DIR.rglob("*.py"))
-    except OSError:
-        return ""
-    for p in files:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text()
+        # 格式 "pid (comm) S ..."，comm 可含空格/括号 → 取最后一个 ')' 之后
+        return stat[stat.rindex(")") + 2] != "Z"
+    except (OSError, ValueError, IndexError):
+        return True
+
+
+def _reap_children() -> List[int]:
+    """回收所有已退出的子进程（不依赖 Popen 对象，re-exec 后依旧有效）。"""
+    reaped = []
+    while True:
         try:
-            st = p.stat()
-        except OSError:
-            continue
-        h.update(str(p.relative_to(SRC_DIR)).encode())
-        h.update(f":{st.st_mtime_ns}:{st.st_size}".encode())
-    return h.hexdigest()
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            break
+        if pid == 0:
+            break
+        reaped.append(pid)
+    return reaped
 
 
 def _spawn_runner(device: str, key: str, run_dir: str) -> subprocess.Popen:
@@ -221,21 +222,15 @@ def _acquire_singleton() -> bool:
     return True
 
 
-def _read_fingerprint() -> str:
-    try:
-        return SRC_FINGERPRINT_FILE.read_text().strip()
-    except OSError:
-        return ""
-
-
-def _spawn_scheduler_daemon(env_base: Optional[Dict[str, str]] = None) -> bool:
-    env = dict(env_base or os.environ)
+def _spawn_scheduler_daemon() -> bool:
+    env = dict(os.environ)
     env["PYTHONPATH"] = str(SRC_DIR) + os.pathsep + env.get("PYTHONPATH", "")
     cmd = [sys.executable, "-u", "-m", "exp_framework.scheduler"]
-    subprocess.Popen(cmd, cwd=str(REPO_ROOT), env=env,
-                     stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+    SCHED_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(SCHED_LOG, "ab") as log:
+        subprocess.Popen(cmd, cwd=str(REPO_ROOT), env=env,
+                         stdin=subprocess.DEVNULL, stdout=log,
+                         stderr=subprocess.STDOUT, start_new_session=True)
     time.sleep(0.5)
     try:
         return _pid_alive(int(PIDFILE.read_text().strip()))
@@ -243,91 +238,46 @@ def _spawn_scheduler_daemon(env_base: Optional[Dict[str, str]] = None) -> bool:
         return False
 
 
-def _capture_proc_env(pid: int) -> Optional[Dict[str, str]]:
-    """读 /proc/<pid>/environ（NUL 分隔）。失败返回 None。
-
-    重启调度器时用它**继承旧调度器的环境**——否则会丢掉启动时手动 export 的
-    变量（如 ANDROID_HOST_BIN，vendor_boot 重打包依赖它）。
-    """
-    try:
-        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
-    except OSError:
-        return None
-    env: Dict[str, str] = {}
-    for kv in raw.split(b"\x00"):
-        if b"=" in kv:
-            k, _, v = kv.partition(b"=")
-            env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
-    return env or None
-
-
-def _restart_scheduler(old_pid: int) -> Optional[Dict[str, str]]:
-    """优雅终止旧调度器（TERM → 最多 10s → KILL），清 pidfile。
-
-    返回旧调度器的环境（供新实例继承），失败返回 None。
-    """
-    old_env = _capture_proc_env(old_pid)
-    try:
-        os.kill(old_pid, 15)
-    except OSError:
-        pass
-    for _ in range(50):
-        if not _pid_alive(old_pid):
-            break
-        time.sleep(0.2)
-    if _pid_alive(old_pid):
-        try:
-            os.kill(old_pid, 9)
-        except OSError:
-            pass
-        time.sleep(0.3)
-    try:
-        PIDFILE.unlink(missing_ok=True)
-    except OSError:
-        pass
-    return old_env
-
-
 def ensure_scheduler(serial: str = "", poll_s: float = DEFAULT_POLL_S,
-                     daemon: bool = True,
-                     restart_on_change: bool = True) -> bool:
-    """幂等拉起调度器。
+                     daemon: bool = True) -> bool:
+    """幂等拉起调度器：在跑 → True（no-op）；未在跑 → spawn 脱离版。
 
-    - 未在跑 → spawn 脱离版 → True。
-    - 在跑且源码指纹未变 → True（no-op）。
-    - 在跑但源码指纹变了 → 重启调度器（继承旧环境，让新代码生效）→ True。
-
-    背景：editable 安装下，常驻 scheduler 不会热加载新代码；改了代码若要在
-    scheduler 内生效，必须重启。此守卫让 enqueue/GUI 拉起的 ensure 自动完成重启。
+    代码更新不需要这里处理：调度器每拍自检代码版本并原地 re-exec。
     """
-    pidfile = PIDFILE
-    fp_now = _src_fingerprint()
-    old_pid = 0
     try:
-        if pidfile.exists():
-            old_pid = int(pidfile.read_text().strip() or "0")
+        old_pid = int(PIDFILE.read_text().strip() or "0")
     except (OSError, ValueError):
         old_pid = 0
-
-    env_base: Optional[Dict[str, str]] = None
     if _pid_alive(old_pid):
-        fp_old = _read_fingerprint()
-        if not restart_on_change or not fp_now or fp_old == fp_now:
-            return True
-        print(f"[ensure_sched] source changed ({fp_old[:8]} -> {fp_now[:8]}), "
-              f"restarting scheduler pid={old_pid}", file=sys.stderr)
-        env_base = _restart_scheduler(old_pid)
-
+        return True
     if not daemon:
-        return False  # daemon=False 不走前台模式（调度器应常驻）
-    ok = _spawn_scheduler_daemon(env_base)
-    if ok:
-        try:
-            SRC_FINGERPRINT_FILE.parent.mkdir(parents=True, exist_ok=True)
-            SRC_FINGERPRINT_FILE.write_text(fp_now + "\n")
-        except OSError:
-            pass
-    return ok
+        return False
+    return _spawn_scheduler_daemon()
+
+
+def _new_code_importable() -> bool:
+    """re-exec 前预检：新代码导入失败（改到一半/语法错）就先不切，下拍再试。"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(SRC_DIR) + os.pathsep + env.get("PYTHONPATH", "")
+    try:
+        r = subprocess.run([sys.executable, "-c",
+                            "import exp_framework.scheduler, "
+                            "exp_framework.experiment.runner"],
+                           cwd=str(REPO_ROOT), env=env, timeout=60,
+                           capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0
+
+
+def _reexec(poll_s: float) -> None:
+    """原地替换进程映像：pid 不变，子进程关系保留（仍由本 pid 回收）。
+    pidfile 的 flock fd 为 non-inheritable，exec 时关闭，新映像重新加锁
+    （_acquire_singleton 允许 pidfile 里就是自己的 pid）。"""
+    sys.stderr.flush()
+    os.execv(sys.executable, [sys.executable, "-u", "-m",
+                              "exp_framework.scheduler",
+                              "--poll-s", str(poll_s)])
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -340,15 +290,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"scheduler already running (pidfile={PIDFILE})", file=sys.stderr)
         return 1
 
-    # 记录本次调度器的源码指纹（ensure_scheduler 据此判断是否需要重启）
-    try:
-        SRC_FINGERPRINT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        SRC_FINGERPRINT_FILE.write_text(_src_fingerprint() + "\n")
-    except OSError:
-        pass
-
+    loaded_version = src_hash()
     print(f"scheduler up: poll={args.poll_s}s pid={os.getpid()} "
-          f"cursor={CURSOR_FILE}", file=sys.stderr)
+          f"code={loaded_version[:8]} cursor={CURSOR_FILE}", file=sys.stderr)
     try:
         while True:
             try:
@@ -358,9 +302,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                         print(f"[{key}] {a}", file=sys.stderr)
             except Exception as exc:
                 print(f"[sched] tick failed: {exc}", file=sys.stderr)
+            _reap_children()
             if args.once:
                 return 0
             time.sleep(args.poll_s)
+            disk_version = src_hash()
+            if disk_version != loaded_version:
+                if _new_code_importable():
+                    print(f"[sched] code changed {loaded_version[:8]} -> "
+                          f"{disk_version[:8]}, re-exec", file=sys.stderr)
+                    _reexec(args.poll_s)
+                print(f"[sched] code changed but not importable yet, "
+                      f"keep running {loaded_version[:8]}", file=sys.stderr)
     finally:
         try:
             PIDFILE.unlink(missing_ok=True)

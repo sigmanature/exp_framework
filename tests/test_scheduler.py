@@ -124,5 +124,46 @@ class SchedTestCase(unittest.TestCase):
         sched.PIDFILE.unlink(missing_ok=True)
 
 
+
+class ProcessHygieneTest(unittest.TestCase):
+    def test_zombie_is_dead_and_reaped(self):
+        import subprocess
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        # 等它退出但不 wait → 僵尸
+        for _ in range(100):
+            try:
+                if Path(f"/proc/{p.pid}/stat").read_text().split(") ")[1][0] == "Z":
+                    break
+            except OSError:
+                break
+            time.sleep(0.05)
+        self.assertFalse(sched._pid_alive(p.pid))       # 僵尸视为已死
+        self.assertIn(p.pid, sched._reap_children())    # 被回收
+        self.assertFalse(Path(f"/proc/{p.pid}").exists())
+        p.returncode = 0                                # 防 Popen.__del__ 告警
+
+    def test_live_process_alive(self):
+        self.assertTrue(sched._pid_alive(os.getpid()))
+        self.assertFalse(sched._pid_alive(None))
+
+    def test_src_hash_content_based(self):
+        from exp_framework.utils.code_version import src_hash
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "a.py"
+            f.write_text("x = 1\n")
+            h1 = src_hash(Path(d))
+            os.utime(f, (1, 1))                          # 只改 mtime 不算变更
+            self.assertEqual(src_hash(Path(d)), h1)
+            f.write_text("x = 2\n")
+            self.assertNotEqual(src_hash(Path(d)), h1)
+
+    def test_ensure_noop_when_running(self):
+        with tempfile.TemporaryDirectory() as d:
+            sched.PIDFILE = Path(d) / "sched.pid"
+            sched.PIDFILE.write_text(str(os.getpid()))
+            with mock.patch.object(sched, "_spawn_scheduler_daemon") as sp:
+                self.assertTrue(sched.ensure_scheduler())
+                sp.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -42,7 +42,7 @@ expf enqueue --config <path> --serial <s> [--out-base <dir>] [--exp-name <n>]
 | 命令 | 作用 |
 |---|---|
 | `expf sched [--poll-s 5]` | 前台运行调度器（调试用；常规用 ensure-sched） |
-| `expf ensure-sched` | 幂等确保调度器在后台运行；源码变化时重启它（见 [queue/scheduler.md](queue/scheduler.md) §4）。输出 `{"running": bool}` |
+| `expf ensure-sched` | 幂等确保调度器在后台运行（代码更新由调度器自己原地重启处理，见 [queue/scheduler.md](queue/scheduler.md) §4）。输出 `{"running": bool}` |
 
 ## GUI
 
