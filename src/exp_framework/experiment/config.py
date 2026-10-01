@@ -31,6 +31,7 @@ cycle_sample = 周期采样统一抽象：任何按固定间隔周期采集的�
 每个子域独立 enabled/interval_s/字段/输出文件，见 utils/cycle_sample.py。
 """
 import json
+import re
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -91,6 +92,29 @@ def resolve_sample_config(sample_cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---- 配置加载 / backend 解析 ----
+
+def parse_delay(value: Any) -> int:
+    """实验启动延时（秒）。配置顶层 "delay" 或 `expf enqueue --delay`。
+
+    接受：数字（秒）或字符串 "<n>[s|m|h]"（如 "90", "90s", "40m", "1.5h"）。
+    None/""/0 -> 0（不延时）。格式错误 -> ValueError（不静默忽略）。
+    """
+    if value is None or value == "" or value == 0:
+        return 0
+    if isinstance(value, bool):
+        raise ValueError(f"delay must be seconds or '<n>[s|m|h]', got {value!r}")
+    if isinstance(value, (int, float)):
+        secs = float(value)
+    else:
+        m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smh]?)\s*", str(value))
+        if not m:
+            raise ValueError(
+                f"delay must be seconds or '<n>[s|m|h]', got {value!r}")
+        secs = float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+    if secs < 0:
+        raise ValueError(f"delay must be >= 0, got {value!r}")
+    return int(round(secs))
+
 
 def load_config(path: str) -> Dict[str, Any]:
     """读取输入 config 文件（JSON）。"""

@@ -8,7 +8,8 @@
 对每个队列键：
 
 1. 有 `running`：检查自愈（见 §3），不拉新的。
-2. 无 `running` 且队首是 `queued`：spawn runner
+2. 无 `running` 且队首是 `queued`：若队首仍在延时期（`not_before` 在未来）则本拍
+   跳过该队列（不越过它）；否则 spawn runner
    （`python -m exp_framework.experiment.runner --serial <s> --claim-key <platform:device>`，
    `start_new_session=True`，stdout/stderr 追加到 `<run_dir>/runner.log`），
    然后把子进程 pid 盖到队首 `launch_pid`（`exp_lock_stamp_head`）。

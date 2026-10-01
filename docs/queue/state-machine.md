@@ -60,6 +60,13 @@ runner 收尾终态判定（`runner._terminal_state`，按优先级）：
 
 `run_manifest.json` 的 `status` 与锁终态同口径（`done` 记为 `finished`）。
 
+### 延时（not_before）
+
+延时不是单独的状态：项仍是 `queued`，只是带 `not_before`。它照常占据自己的
+队列位置——在队首时调度器**不拉起它，也不越过它**拉起后面的项（严格 FIFO 不变）。
+到点或 `expf start-now` / GUI「立即执行」清空 `not_before` 后，按正常流程被拉起。
+延时从**入队时刻**起算，不是从轮到它时起算。
+
 ## 3. 不变量
 
 - 同一队列键同时 **≤1 个 `running`**。

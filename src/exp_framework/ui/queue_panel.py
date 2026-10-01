@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QHeaderView, QLabel,
                                QPushButton, QTreeWidget, QTreeWidgetItem,
                                QTreeWidgetItemIterator, QVBoxLayout, QWidget)
 
-from exp_framework.utils.exp_lock import CURSOR_FILE, exp_lock_list
+from exp_framework.utils.exp_lock import CURSOR_FILE, exp_lock_list, is_delayed
 
 _HEARTBEAT_STALE_S = 120
 _ACTIVE = ("queued", "running")
@@ -68,6 +68,7 @@ class QueuePanel(QWidget):
     """
 
     stop_requested = Signal(str, str, str)
+    start_now_requested = Signal(str, str, str)
     open_path_requested = Signal(str)
     audit_requested = Signal(str)
 
@@ -106,13 +107,17 @@ class QueuePanel(QWidget):
         btns = QHBoxLayout()
         self.btn_stop = QPushButton("停止 / 撤队")
         self.btn_stop.setObjectName("danger")
+        self.btn_start_now = QPushButton("立即执行")
+        self.btn_start_now.setToolTip("延时中的排队项：取消剩余延时（不插队）")
         self.btn_open = QPushButton("打开实验目录")
         self.btn_audit = QPushButton("查看审计")
-        for b in (self.btn_stop, self.btn_open, self.btn_audit):
+        for b in (self.btn_stop, self.btn_start_now, self.btn_open,
+                  self.btn_audit):
             btns.addWidget(b)
         btns.addStretch(1)
         lay.addLayout(btns)
         self.btn_stop.clicked.connect(self._emit_stop)
+        self.btn_start_now.clicked.connect(self._emit_start_now)
         self.btn_open.clicked.connect(
             lambda: self._emit_path(self.open_path_requested))
         self.btn_audit.clicked.connect(
@@ -252,9 +257,15 @@ class QueuePanel(QWidget):
         stale = hb is not None and age > _HEARTBEAT_STALE_S \
             and state == "running"
         prog = r.get("progress_detail") or "-"
+        delayed = is_delayed(r, now.timestamp())
         if state == "running":
             hb_txt = f"⚠ 心跳 {age}s 未更新" if stale else f"心跳 {age}s 前"
             prog_txt = f"{prog} · {hb_txt}"
+        elif delayed:
+            nb = _parse_ts(r.get("not_before"))
+            left = int(max((nb - now).total_seconds(), 0)) if nb else 0
+            at = nb.astimezone().strftime("%H:%M") if nb else "?"
+            prog_txt = f"⏳ 延时，{at} 开始（剩 {left // 60}m{left % 60:02d}s）"
         else:
             prog_txt = prog
         it = QTreeWidgetItem([
@@ -302,6 +313,12 @@ class QueuePanel(QWidget):
         if info:
             self.stop_requested.emit(info["platform"], info["device"],
                                      info["exp_id"])
+
+    def _emit_start_now(self) -> None:
+        info = self._current_run()
+        if info:
+            self.start_now_requested.emit(info["platform"], info["device"],
+                                          info["exp_id"])
 
     def _emit_path(self, sig) -> None:
         info = self._current_run()

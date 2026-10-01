@@ -44,6 +44,7 @@ env 覆盖：`EXP_CURSOR_FILE` / `EXP_SPEC_ROOT` / `EXP_HISTORY_FILE`
 | progress_ts / progress_detail | ts / str | 进展心跳 / 进展摘要（如 "cycle=5/15"） |
 | launch_pid / launch_ts | int / ts | 调度器 spawn 占位（防重复起），claim 后清空 |
 | submitted_at / finished_at | ts | 入队 / 终态时间 |
+| not_before | ts \| null | 延时启动：此时刻前不被调度（入队时 = 入队时刻 + delay）；null = 不延时 |
 | outcome | obj | 终态病历（见下） |
 
 内部字段（外部不得依赖）一律 `_` 前缀。

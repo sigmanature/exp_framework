@@ -10,6 +10,7 @@
     agent/脚本消费，纯读无副作用）。
   * list 默认只显示活跃项（queued/running）；--all 显示含终态的全部。
 - 控制：expf cancel <exp_id>... / expf clear (--serial|--platform|--all)
+  / expf start-now <exp_id>...（延时项立即执行）
 - 调度：expf sched / expf ensure-sched
 - GUI：expf ui [--screenshot p.png ...]（懒加载 PySide6，需 extras [gui]）
 - expf --version
@@ -29,6 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(SRC_DIR))
 
 from exp_framework.utils.exp_lock import (SPEC_ROOT,
+                                          is_delayed,
                                           exp_lock_enqueue,
                                           exp_lock_iter_runs,
                                           exp_lock_peek,
@@ -72,6 +74,21 @@ def _fmt_age(ts: Optional[str]) -> str:
     return f"{age_s / 86400:.1f}d"
 
 
+def _fmt_until(ts: Optional[str]) -> str:
+    """剩余时长简写（延时项）。"""
+    try:
+        from datetime import datetime, timezone
+        t = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        left = (t - datetime.now(timezone.utc)).total_seconds()
+    except (ValueError, TypeError):
+        return "?"
+    if left < 60:
+        return f"{max(int(left), 0)}s"
+    if left < 3600:
+        return f"{int(left // 60)}m"
+    return f"{left / 3600:.1f}h"
+
+
 def _print_run_rows(rows: List[Dict[str, Any]]) -> None:
     """人类可读表格：一行一个 run 项，等宽列（不用第三方依赖）。"""
     if not rows:
@@ -81,9 +98,12 @@ def _print_run_rows(rows: List[Dict[str, Any]]) -> None:
     table = []
     for r in rows:
         outcome = r.get("outcome") or {}
+        state = r.get("state", "-")
+        if is_delayed(r):
+            state = f"queued(delay {_fmt_until(r.get('not_before'))})"
         table.append([
             r.get("platform", "-"), r.get("device", "-"),
-            r.get("exp_id", "-"), r.get("state", "-"),
+            r.get("exp_id", "-"), state,
             _fmt_age(r.get("submitted_at")),
             outcome.get("reason_code", "-"),
         ])
@@ -104,6 +124,13 @@ def cmd_enqueue(args) -> int:
         print("exp_name 缺失（config.exp_ctx.exp_name 或 --exp-name）",
               file=sys.stderr)
         return 2
+    from exp_framework.experiment.config import parse_delay
+    try:
+        delay_s = parse_delay(args.delay if args.delay is not None
+                              else cfg.get("delay"))
+    except ValueError as exc:
+        print(f"delay 无效: {exc}", file=sys.stderr)
+        return 2
     ts = time.strftime("%Y%m%d_%H%M%S")
     exp_id = f"{exp_name}_{ts}"
     out_base = args.out_base or str(Path.home() / ".worklog")
@@ -117,12 +144,21 @@ def cmd_enqueue(args) -> int:
         "session_id": args.session or "",
         "agent_tool": args.agent_tool or "expf",
     }
+    if delay_s > 0:
+        from datetime import datetime, timedelta, timezone
+        spec["not_before"] = (datetime.now(timezone.utc)
+                              + timedelta(seconds=delay_s)
+                              ).isoformat(timespec="seconds")
     # exp_ctx.platform 是权威键；exp_ctx.domain 是改名前的旧键名，
     # 仍读一下做兼容（老模板未随之更新时不至于静默回落成默认 pixel）。
     platform = ctx.get("platform") or ctx.get("domain") or "pixel"
     r = exp_lock_enqueue(platform, args.serial, spec)
+    delay_txt = ""
+    if delay_s > 0:
+        local = time.strftime("%H:%M:%S", time.localtime(time.time() + delay_s))
+        delay_txt = f" delay={delay_s}s(not_before {local})"
     print(f"{r} exp_id={exp_id} platform={platform} device={args.serial}"
-          f" run_dir={run_dir}")
+          f" run_dir={run_dir}{delay_txt}")
     if not r.startswith("queued:") and r != "running":
         return 1
     if args.no_ensure:
@@ -212,6 +248,18 @@ def cmd_cancel(args) -> int:
     return rc
 
 
+def cmd_start_now(args) -> int:
+    """延时项立即执行（清 not_before；仍按队列位置，不插队）。"""
+    from exp_framework.queue_control import start_now
+    rc = 0
+    for exp_id in args.exp_ids:
+        action = start_now(exp_id)
+        print(f"{exp_id}: {action}")
+        if action.startswith("error"):
+            rc = 1
+    return rc
+
+
 def cmd_clear(args) -> int:
     """全杀光：范围内 queued 全撤销 + running 全停止。"""
     if not args.serial and not args.platform and not args.all:
@@ -280,6 +328,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--exp-name", default=None)
     q.add_argument("--session", default="")
     q.add_argument("--agent-tool", default="")
+    q.add_argument("--delay", default=None,
+                   help="启动延时，覆盖配置顶层 delay（秒或 90s/40m/1.5h）")
     q.add_argument("--no-ensure", action="store_true",
                    help="不入队后自动确保调度器在跑")
     q.set_defaults(func=cmd_enqueue)
@@ -318,6 +368,11 @@ def build_parser() -> argparse.ArgumentParser:
     ca = sub.add_parser("cancel", help="停止指定实验（queued 撤销 / running 发 SIGTERM）")
     ca.add_argument("exp_ids", nargs="+", metavar="EXP_ID")
     ca.set_defaults(func=cmd_cancel)
+
+    sn = sub.add_parser("start-now",
+                        help="延时项立即执行（取消剩余延时，不插队）")
+    sn.add_argument("exp_ids", nargs="+", metavar="EXP_ID")
+    sn.set_defaults(func=cmd_start_now)
 
     cl = sub.add_parser("clear", help="清空队列：queued 全撤销 + running 全停止")
     cl.add_argument("--serial", default=None, help="仅该设备")

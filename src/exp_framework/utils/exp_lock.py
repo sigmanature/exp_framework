@@ -259,9 +259,28 @@ def _new_item(exp_id: str, spec: Dict[str, Any], now: str) -> Dict[str, Any]:
         "launch_pid": None,
         "launch_ts": None,
         "submitted_at": str(spec.get("submitted_at", now)),
+        "not_before": spec.get("not_before") or None,
         "finished_at": None,
         "outcome": None,
     }
+
+
+def is_delayed(item: Optional[Dict[str, Any]],
+               now: Optional[float] = None) -> bool:
+    """queued 项是否仍在延时期内（not_before 在未来）。
+
+    延时项照常占据自己的队列位置（严格 FIFO 不变）：它在队首时，调度器
+    不拉起它，也不越过它拉起后面的项。docs/queue/state-machine.md。"""
+    if not item or item.get("state") != "queued":
+        return False
+    nb = item.get("not_before")
+    if not nb:
+        return False
+    try:
+        t = datetime.fromisoformat(str(nb).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return False
+    return t > (time.time() if now is None else now)
 
 
 def _find_item(d: Dict[str, Any], key: str,
@@ -463,6 +482,23 @@ def exp_lock_cancel(platform: str, device: str, exp_id: str) -> str:
                        "reason_detail": "cancelled"}
     _write_cursor(d)
     return "ok:cancelled"
+
+
+@_with_lock
+def exp_lock_start_now(platform: str, device: str, exp_id: str) -> str:
+    """取消 queued 项的延时（not_before 清空），让它按队列位置立即可被调度。"""
+    key = f"{platform}:{device}"
+    d = _read_cursor()
+    item = _find_item(d, key, exp_id)
+    if not item:
+        return "warn:no-entry"
+    if item.get("state") != "queued":
+        return f"rejected:state({item.get('state')})"
+    if not item.get("not_before"):
+        return "ok:not-delayed"
+    item["not_before"] = None
+    _write_cursor(d)
+    return "ok:started"
 
 
 @_with_lock

@@ -32,6 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 from exp_framework.utils.code_version import src_hash
 from exp_framework.utils.exp_lock import (CURSOR_FILE,
+                                          is_delayed,
                                           exp_lock_list,
                                           exp_lock_stamp_head,
                                           exp_lock_release)
@@ -157,6 +158,8 @@ def tick() -> Dict[str, List[str]]:
                 break
         if head is None:
             continue
+        if is_delayed(head):
+            continue  # 队首延时中：不拉起它，也不越过它（严格 FIFO）
         lp = head.get("launch_pid")
         lt = head.get("launch_ts")
         if lp is not None and _pid_alive(lp):

@@ -311,6 +311,7 @@ class MainWindow(QMainWindow):
         tp.open_in_editor.connect(self._open_editor_path)
         cp.edited.connect(lambda: self.preview_timer.start())
         self.queue_panel.stop_requested.connect(self._stop_run)
+        self.queue_panel.start_now_requested.connect(self._start_now)
         self.queue_panel.open_path_requested.connect(self._open_path)
         self.queue_panel.audit_requested.connect(self._audit_load)
         self.audit_panel.open_editor_requested.connect(self._open_editor_path)
@@ -532,6 +533,18 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "停止", action)
         else:
             self.statusBar().showMessage(f"{exp_id}: {action}", 4000)
+
+    def _start_now(self, platform: str, device: str, exp_id: str) -> None:
+        """延时项立即执行；与 `expf start-now` 共用 queue_control.start_now。"""
+        from exp_framework.queue_control import start_now
+        action = start_now(exp_id)
+        if action.startswith("error"):
+            QMessageBox.critical(self, "立即执行失败", action)
+        elif action == "not-delayed":
+            QMessageBox.information(self, "立即执行", "该项不在延时中")
+        else:
+            self.statusBar().showMessage(f"{exp_id}: 已取消延时", 4000)
+            self.queue_panel.refresh()
 
     def _open_path(self, path: str) -> None:
         if path and Path(path).exists():

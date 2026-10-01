@@ -18,13 +18,17 @@
 
 ```
 expf enqueue --config <path> --serial <s> [--out-base <dir>] [--exp-name <n>]
-             [--session <id>] [--agent-tool <name>] [--no-ensure]
+             [--session <id>] [--agent-tool <name>] [--delay <t>] [--no-ensure]
 ```
 
 - 生成 `exp_id = <exp_name>_<YYYYmmdd_HHMMSS>`（`exp_name` 取
   `config.exp_ctx.exp_name`，缺省用 `--exp-name`）。
 - 写 `run_specs/<exp_id>.json`（完整配置快照）+ cursor 落 `queued` 项。
   队列键的 platform 取 `config.exp_ctx.platform`（缺省 `pixel`）。
+- **延时启动**：配置顶层 `"delay"`（秒，或 `"90s"`/`"40m"`/`"1.5h"`），或
+  `--delay` 覆盖配置。入队即记 `not_before = 入队时刻 + delay`；延时项在队首时
+  会挡住同设备后面的项。格式错误返回 2，不入队。典型用法：内核还在编译时先把
+  新配置排进去。
 - 默认随后调用 `ensure-sched`；`--no-ensure` 跳过。
 - 输出：`queued:<N> exp_id=... run_dir=...`；返回码 0 成功，1 被拒（如重复 exp_id），2 缺 exp_name。
 
@@ -33,7 +37,7 @@ expf enqueue --config <path> --serial <s> [--out-base <dir>] [--exp-name <n>]
 | 命令 | 作用 |
 |---|---|
 | `expf status [--serial <s>] [--platform <p>] [--json]` | 每个设备一行状态摘要（running/queued 数/心跳） |
-| `expf list [--serial <s>] [--platform <p>] [--all] [--json]` | run 项表格；默认仅 `queued`/`running`，`--all` 含终态 |
+| `expf list [--serial <s>] [--platform <p>] [--all] [--json]` | run 项表格；默认仅 `queued`/`running`，`--all` 含终态；延时项 STATE 显示 `queued(delay 25m)` |
 | `expf peek [--serial <s>] [--platform <p>] [--json]` | 队首 `queued` 项（下一个会跑的）；不给 `--serial` 列出每个队列的队首 |
 | `expf wait-free --serial <s> [--platform <p>] [--poll-s 5] [--timeout 3600]` | 阻塞直到设备无 `running`；输出 `{"free": bool}`，空闲返回 0，超时返回 1 |
 
@@ -63,6 +67,12 @@ runner，防 pid 复用误杀。
 停止指定项（不论 queued 还是 running）。每个 exp_id 输出一行动作：
 `cancelled` / `signaled:<pid>` / `skip:<原因>` / `error:<原因>`；
 有 error 返回 1。
+
+### `expf start-now <exp_id> [<exp_id> ...]`
+
+延时项立即执行：清空 `not_before`。不插队——它仍按自己的队列位置等前面的项。
+输出 `started` / `not-delayed` / `error:<原因>`；有 error 返回 1。GUI「立即执行」
+按钮做同样的事。
 
 ### `expf clear (--serial <s> | --platform <p> | --all) [--wait [--timeout 300]] [--json]`
 

@@ -17,7 +17,8 @@ import signal
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from exp_framework.utils.exp_lock import exp_lock_cancel, exp_lock_iter_runs
+from exp_framework.utils.exp_lock import (exp_lock_cancel, exp_lock_iter_runs,
+                                          exp_lock_start_now)
 
 RUNNER_MODULE = "exp_framework.experiment.runner"
 
@@ -64,6 +65,20 @@ def cancel(exp_id: str) -> str:
     if not rows:
         return "error:not-found"
     return stop_item(rows[0])
+
+
+def start_now(exp_id: str) -> str:
+    """取消延时项的等待：'started' / 'not-delayed' / 'error:<原因>'。"""
+    rows = find_runs(exp_id)
+    if not rows:
+        return "error:not-found"
+    r = rows[0]
+    res = exp_lock_start_now(r["platform"], r["device"], exp_id)
+    if res == "ok:started":
+        return "started"
+    if res == "ok:not-delayed":
+        return "not-delayed"
+    return f"error:{res}"
 
 
 def clear(platform: Optional[str] = None,
