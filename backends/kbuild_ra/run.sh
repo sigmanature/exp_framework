@@ -73,9 +73,11 @@ build)
         cp "$kconfig" "$O/.config"
         ( cd "$src" && make O="$O" olddefconfig >/dev/null 2>&1 )
         sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+        cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_before-$i.txt" 2>/dev/null || true
         a0=$(alloc_sum); p0=$(psi_some)
         { time make -C "$src" O="$O" -j"$jobs" $target > "$OUT/build-$i.log" 2>&1 ; } 2> "$OUT/time-$i.txt"
         rc=$?
+        cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_after-$i.txt" 2>/dev/null || true
         a1=$(alloc_sum); p1=$(psi_some)
         read -r real user sys < "$OUT/time-$i.txt"
         echo "$i,$real,$user,$sys,$((a1-a0)),$((p1-p0)),$rc" >> "$OUT/rounds.csv"
