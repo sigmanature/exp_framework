@@ -5,7 +5,7 @@
 # 产物（写进 $EXPF_OUT）：meta.txt / rounds.csv / round-<i>.log
 set -u
 
-files=""; rounds=3; mb_per_round=4096; readers=1; method=read; drop=1; ra_kb=0
+files=""; rounds=3; mb_per_round=4096; readers=1; method=read; drop=1; ra_kb=0; hog_mb=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --files)        files="$2"; shift 2;;
@@ -15,6 +15,7 @@ while [ $# -gt 0 ]; do
         --method)       method="$2"; shift 2;;
         --drop_caches)  drop="$2"; shift 2;;
         --read_ahead_kb) ra_kb="$2"; shift 2;;
+        --hog_mb)       hog_mb="$2"; shift 2;;
         *) echo "未知参数: $1" >&2; exit 2;;
     esac
 done
@@ -52,7 +53,29 @@ restore_ra() {
         [ -n "${ra_old[$d]:-}" ] && echo "${ra_old[$d]}" > "/sys/block/$d/queue/read_ahead_kb" 2>/dev/null
     done
 }
-trap 'restore_ra; exit 0' EXIT
+
+# 匿名内存压力（hog_mb>0）：整场压一块，收尾释放；用来把 free 压到低水线附近，
+# 让 readahead 的高 order 分配真的会失败/进 reclaim（否则 allocstall 恒 0，看不出开关差别）。
+hog_pid=""
+start_hog() {
+    [ "$hog_mb" -gt 0 ] || return 0
+    python3 -c '
+import sys, time
+mb = int(sys.argv[1])
+b = bytearray(mb * 1024 * 1024)
+for i in range(0, len(b), 4096):
+    b[i] = 1
+time.sleep(3600)
+' "$hog_mb" &
+    hog_pid=$!
+    sleep 1
+}
+release_hog() {
+    [ -n "$hog_pid" ] && kill "$hog_pid" 2>/dev/null
+    hog_pid=""
+}
+
+trap 'restore_ra; release_hog; exit 0' EXIT
 declare -A ra_old
 ra_devs=""
 if [ "$ra_kb" -gt 0 ]; then
@@ -70,9 +93,9 @@ fi
 {
     echo "kernel=$(uname -r)"
     echo "mem_total_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
-    echo "files=$files rounds=$rounds mb_per_round=$mb_per_round readers=$readers method=$method drop_caches=$drop read_ahead_kb=$ra_kb"
+    echo "files=$files rounds=$rounds mb_per_round=$mb_per_round readers=$readers method=$method drop_caches=$drop read_ahead_kb=$ra_kb hog_mb=$hog_mb"
     for d in $ra_devs; do echo "ra_dev[$d] old=${ra_old[$d]:-?} now=$(cat /sys/block/$d/queue/read_ahead_kb 2>/dev/null)"; done
-    for k in readahead_no_direct_reclaim filemap_nodr readahead_nodr readahead_enomem_continue; do
+    for k in filemap_nodr readahead_nodr readahead_enomem_continue; do
         [ -r "/proc/sys/vm/$k" ] && echo "knob[$k]=$(cat /proc/sys/vm/$k)"
     done
 } | tee "$OUT/meta.txt"
@@ -109,6 +132,7 @@ PY
     done
 }
 
+start_hog
 i=1
 while [ "$i" -le "$rounds" ]; do
     sync
@@ -129,4 +153,5 @@ while [ "$i" -le "$rounds" ]; do
 done
 
 restore_ra
+release_hog
 echo "DONE" | tee -a "$OUT/meta.txt"

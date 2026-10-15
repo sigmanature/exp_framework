@@ -45,7 +45,9 @@ psi_some() {
     echo "mem_total_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
     echo "src=$src kconfig=$kconfig target=$target"
     echo "read_files=$read_files read_mb=$read_mb"
-    echo "knob_readahead=$(cat /proc/sys/vm/readahead_no_direct_reclaim 2>/dev/null || echo n/a)"
+    for k in filemap_nodr readahead_nodr readahead_enomem_continue; do
+        [ -r "/proc/sys/vm/$k" ] && echo "knob[$k]=$(cat /proc/sys/vm/$k)"
+    done
 } | tee "$OUT/meta.txt"
 
 echo "round,real_s,user_s,sys_s,allocstall_sum,psi_mem_some_us,rc" > "$OUT/rounds.csv"
