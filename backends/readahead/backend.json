@@ -49,6 +49,11 @@
       "type": "string",
       "default": "",
       "description": "可选：镜像挂载点"
+    },
+    "mb_list": {
+      "type": "string",
+      "default": "",
+      "description": "逗号分隔：第i轮的读取量(MB)；优先于 mb"
     }
   }
 }

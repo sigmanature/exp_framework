@@ -9,12 +9,13 @@
 #                    / ra_stats_before-<i>.txt / ra_stats_after-<i>.txt / round-<i>.log
 set -u
 
-file=""; rounds=3; mb=0; cpu=-1; drop=1; ra_kb=0; make_mb=0; mount_img=""; mount_dir=""
+file=""; rounds=3; mb=0; mb_list=""; cpu=-1; drop=1; ra_kb=0; make_mb=0; mount_img=""; mount_dir=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --file)          file="$2"; shift 2;;
         --rounds)        rounds="$2"; shift 2;;
         --mb)            mb="$2"; shift 2;;
+        --mb_list)       mb_list="$2"; shift 2;;
         --cpu)           cpu="$2"; shift 2;;
         --drop_caches)   drop="$2"; shift 2;;
         --read_ahead_kb) ra_kb="$2"; shift 2;;
@@ -85,14 +86,14 @@ buddy_o9() { awk '{s+=$14} END{print s+0}' /proc/buddyinfo; }   # 前 4 列是 N
 {
     echo "kernel=$(uname -r)"
     echo "mem_total_kb=$(meminfo MemTotal)"
-    echo "file=$file rounds=$rounds mb=$mb cpu=$cpu drop_caches=$drop read_ahead_kb=$ra_kb make_mb=$make_mb"
+    echo "file=$file rounds=$rounds mb=$mb mb_list=$mb_list cpu=$cpu drop_caches=$drop read_ahead_kb=$ra_kb make_mb=$make_mb"
     echo "ra_dev=$ra_dev ra_old=$ra_old"
     for k in filemap_nodr readahead_nodr readahead_enomem_continue; do
         [ -r "/proc/sys/vm/$k" ] && echo "knob[$k]=$(cat /proc/sys/vm/$k)"
     done
 } | tee "$OUT/meta.txt"
 
-echo "round,real_s,allocstall_sum,allocstall_normal,allocstall_movable,refault_file,compact_stall,compact_success,pgpgin,psi_mem_some_us,memfree_kb,cached_kb,anon_kb,buddy9_free,rc" > "$OUT/rounds.csv"
+echo "round,mb,real_s,allocstall_sum,allocstall_normal,allocstall_movable,oom_kill,pgscan_direct,pgsteal_direct,refault_file,compact_stall,compact_success,pgpgin,psi_mem_some_us,memfree_kb,cached_kb,anon_kb,buddy9_free,rc" > "$OUT/rounds.csv"
 
 TIMEFORMAT='%R'
 i=1
@@ -104,27 +105,32 @@ while [ "$i" -le "$rounds" ]; do
     {
         grep -E '^(MemFree|Cached|AnonPages):' /proc/meminfo
         cat /proc/buddyinfo
-        grep -E '^(allocstall|compact_stall|compact_success|workingset_refault_file|pgpgin)' /proc/vmstat
+        grep -E '^(allocstall|oom_kill|pgscan_direct|pgsteal_direct|compact_stall|compact_success|workingset_refault_file|pgpgin)' /proc/vmstat
         echo "psi_some_total=$(psi_some)"
     } > "$OUT/startstate-$i.txt"
+    if [ -n "$mb_list" ]; then cur_mb=$(printf '%s' "$mb_list" | cut -d, -f"$i"); else cur_mb="$mb"; fi
+    [ -n "$cur_mb" ] || cur_mb=0
+
     mf=$(meminfo MemFree); ca=$(meminfo Cached); an=$(meminfo AnonPages); b9=$(buddy_o9)
     a0=$(vsum '^allocstall'); n0=$(vkey allocstall_normal); m0=$(vkey allocstall_movable)
+    ok0=$(vkey oom_kill); sd0=$(vkey pgscan_direct); st0=$(vkey pgsteal_direct)
     r0=$(vkey workingset_refault_file); c0=$(vkey compact_stall); cs0=$(vkey compact_success)
     g0=$(vkey pgpgin); p0=$(psi_some)
     cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_before-$i.txt" 2>/dev/null || true
 
     if [ "$cpu" -ge 0 ]; then PIN="taskset -c $cpu"; else PIN=""; fi
-    { time ( $PIN python3 "$OUT/reader.py" "$file" "$mb" > "$OUT/reader-$i.out" 2>&1 &
+    { time ( $PIN python3 "$OUT/reader.py" "$file" "$cur_mb" > "$OUT/reader-$i.out" 2>&1 &
              rp=$!; echo "$rp" > "$OUT/reader-$i.pid"; wait "$rp" ); } 2> "$OUT/round-$i.log"
     rc=$?
 
     cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_after-$i.txt" 2>/dev/null || true
     a1=$(vsum '^allocstall'); n1=$(vkey allocstall_normal); m1=$(vkey allocstall_movable)
+    ok1=$(vkey oom_kill); sd1=$(vkey pgscan_direct); st1=$(vkey pgsteal_direct)
     r1=$(vkey workingset_refault_file); c1=$(vkey compact_stall); cs1=$(vkey compact_success)
     g1=$(vkey pgpgin); p1=$(psi_some)
     read -r real < "$OUT/round-$i.log"
-    echo "$i,$real,$((a1-a0)),$((n1-n0)),$((m1-m0)),$((r1-r0)),$((c1-c0)),$((cs1-cs0)),$((g1-g0)),$((p1-p0)),$mf,$ca,$an,$b9,$rc" >> "$OUT/rounds.csv"
-    echo "round $i rc=$rc real=${real}s allocstall=$((a1-a0)) refault=$((r1-r0)) compact=$((c1-c0)) buddy9=$b9"
+    echo "$i,$cur_mb,$real,$((a1-a0)),$((n1-n0)),$((m1-m0)),$((ok1-ok0)),$((sd1-sd0)),$((st1-st0)),$((r1-r0)),$((c1-c0)),$((cs1-cs0)),$((g1-g0)),$((p1-p0)),$mf,$ca,$an,$b9,$rc" >> "$OUT/rounds.csv"
+    echo "round $i mb=$cur_mb rc=$rc real=${real}s allocstall=$((a1-a0)) oom=$((ok1-ok0)) pgscan_direct=$((sd1-sd0)) buddy9=$b9"
     i=$((i+1))
 done
 
