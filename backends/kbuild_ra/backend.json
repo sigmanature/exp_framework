@@ -1,0 +1,42 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "在内核实验主机上跑“编译内核 / 顺序读大文件 / smoke”三类负载，按轮记录 real/user/sys 与 vmstat(allocstall)/PSI 增量；产物写进 EXPF_OUT，由框架拉回。",
+  "runs_on": "device",
+  "entry": "run.sh",
+  "params": {
+    "mode": {
+      "type": "string",
+      "enum": ["smoke", "build", "read"],
+      "default": "smoke",
+      "description": "smoke=只验证链路；build=编译内核；read=顺序读大文件"
+    },
+    "rounds": { "type": "integer", "default": 1, "description": "轮数" },
+    "jobs": { "type": "integer", "default": 10, "description": "build 模式的 make -j" },
+    "src": {
+      "type": "string",
+      "default": "/tmp/kexp-src",
+      "description": "build 模式的干净源码树（O= 构建要求源码树无 in-tree 产物）"
+    },
+    "kconfig": {
+      "type": "string",
+      "default": "/home/test/linux-mm-new/linux-arm64/.config",
+      "description": "build 模式使用的 .config（最小 config，快）"
+    },
+    "target": {
+      "type": "string",
+      "default": "bzImage",
+      "description": "build 模式的 make 目标（如 'bzImage' 或 'bzImage modules'）"
+    },
+    "read_files": {
+      "type": "string",
+      "default": "",
+      "description": "read 模式：逗号分隔的大文件列表"
+    },
+    "read_mb": {
+      "type": "integer",
+      "default": 0,
+      "description": "read 模式：每轮从文件里读的总 MB（0=读完整个文件集）"
+    }
+  }
+}
