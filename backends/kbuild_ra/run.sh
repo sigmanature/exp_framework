@@ -1,9 +1,10 @@
 #!/bin/bash
 # kbuild_ra：内核实验主机上的负载脚本（自洽，可手动跑；expf 通过 --参数 调用）。
 #   用法: run.sh [--mode smoke|build|read] [--rounds N] [--jobs N] [--src DIR]
-#                [--kconfig FILE] [--target "bzImage modules"]
-#                [--read_files a,b] [--read_mb N]
-# 产物（写进 $EXPF_OUT，框架会整包拉回）：meta.txt / rounds.csv / time-<i>.txt / build-<i>.log
+#                [--kconfig FILE] [--out_dir_base PREFIX] [--target "bzImage"]
+#                [--mods_n N] [--swap disk|zram|both] [--zram_mb M] [--zram_algo A]
+# 产物（写进 $EXPF_OUT）：meta.txt / rounds.csv / swapstate.txt / time-<i>.txt
+#                         / build-<i>.log / ra_stats_before|after-<i>.txt
 set -u
 
 mode=smoke; rounds=1; jobs=10
@@ -11,8 +12,9 @@ src=/tmp/kexp-src
 obase=/tmp/expf-kbuild
 kconfig=/home/test/linux-mm-new/linux-arm64/.config
 target=bzImage
-read_files=""
-read_mb=0
+mods_n=0
+swap=disk; zram_mb=4096; zram_algo=zstd
+read_files=""; read_mb=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -23,6 +25,10 @@ while [ $# -gt 0 ]; do
         --kconfig)    kconfig="$2"; shift 2;;
         --out_dir_base) obase="$2"; shift 2;;
         --target)     target="$2"; shift 2;;
+        --mods_n)     mods_n="$2"; shift 2;;
+        --swap)       swap="$2"; shift 2;;
+        --zram_mb)    zram_mb="$2"; shift 2;;
+        --zram_algo)  zram_algo="$2"; shift 2;;
         --read_files) read_files="$2"; shift 2;;
         --read_mb)    read_mb="$2"; shift 2;;
         *) echo "未知参数: $1" >&2; exit 2;;
@@ -32,33 +38,72 @@ done
 OUT="${EXPF_OUT:?EXPF_OUT 未设置}"
 mkdir -p "$OUT"
 
-# —— 被 Ctrl-C / expf cancel 停止时干净退出（框架发 SIGINT）——
 trap 'echo "[kbuild_ra] interrupted"; exit 0' INT TERM
 
 alloc_sum() { grep -E '^allocstall' /proc/vmstat | awk '{s+=$2} END{print s+0}'; }
-psi_some() {
-    awk '/^some/{for(i=1;i<=NF;i++) if($i ~ /^total=/){sub("total=","",$i); print $i; exit}}' \
-        /proc/pressure/memory
+vkey() { awk -v k="$1" '$1==k{print $2}' /proc/vmstat; }
+psi_some() { awk '/^some/{for(i=1;i<=NF;i++) if($i ~ /^total=/){sub("total=","",$i); print $i; exit}}' /proc/pressure/memory; }
+meminfo() { awk -v k="$1:" '$1==k{print $2}' /proc/meminfo; }
+buddy_o9() { awk '{s+=$14} END{print s+0}' /proc/buddyinfo; }
+extfrag() { cat /sys/kernel/debug/extfrag/extfrag_index 2>/dev/null | tr '\n' ' '; }
+
+# —— swap 形态（disk / zram / both）：整场设置一次，记录到 swapstate.txt ——
+setup_swap() {
+    case "$swap" in
+        zram|both)
+            modprobe zram 2>/dev/null || { echo "modprobe zram 失败"; return 1; }
+            [ "$swap" = zram ] && swapoff -a 2>/dev/null
+            if [ -e /sys/block/zram0 ]; then
+                swapoff /dev/zram0 2>/dev/null || true
+                echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+                echo "$zram_algo" > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+                echo "${zram_mb}M" > /sys/block/zram0/disksize || return 1
+                mkswap /dev/zram0 >/dev/null 2>&1
+                swapon /dev/zram0 || return 1
+            fi
+            ;;
+        disk)
+            swapoff /dev/zram0 2>/dev/null || true
+            grep -q '/swap.img' /proc/swaps || swapon /swap.img 2>/dev/null || true
+            ;;
+    esac
+    {
+        echo "== swap=$swap zram_mb=$zram_mb zram_algo=$zram_algo =="
+        cat /proc/swaps
+        grep -E '^MemTotal' /proc/meminfo
+    } > "$OUT/swapstate.txt"
 }
 
 {
     echo "mode=$mode rounds=$rounds jobs=$jobs"
     echo "kernel=$(uname -r)"
-    echo "mem_total_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
-    echo "src=$src kconfig=$kconfig target=$target"
+    echo "mem_total_kb=$(meminfo MemTotal)"
+    echo "src=$src kconfig=$kconfig target=$target out_dir_base=$obase"
+    echo "mods_n=$mods_n swap=$swap zram_mb=$zram_mb zram_algo=$zram_algo"
     echo "read_files=$read_files read_mb=$read_mb"
     for k in filemap_nodr readahead_nodr readahead_enomem_continue; do
         [ -r "/proc/sys/vm/$k" ] && echo "knob[$k]=$(cat /proc/sys/vm/$k)"
     done
 } | tee "$OUT/meta.txt"
 
-echo "round,real_s,user_s,sys_s,allocstall_sum,psi_mem_some_us,rc" > "$OUT/rounds.csv"
+echo "round,real_s,user_s,sys_s,allocstall_sum,psi_mem_some_us,rc,allocstall_normal,allocstall_movable,oom_kill,pgscan_direct,pgsteal_direct,compact_stall,compact_success,memfree_kb,anon_kb,cached_kb,buddy9_free,ko_count" > "$OUT/rounds.csv"
+
+# mods_n>0：裁剪 config 只保留前 N 个 =m 模块（+依赖），构建目标改为 vmlinux+modules
+trim_config() {
+    local O="$1" n="$2"
+    grep -E '^CONFIG_[A-Z0-9_]+=m$' "$O/.config" | head -n "$n" | cut -d= -f1 > "$OUT/keep_modules.txt"
+    sed -i 's/^CONFIG_\([A-Z0-9_]*\)=m$/CONFIG_\1=n/' "$O/.config"
+    while read -r s; do
+        [ -n "$s" ] && ( cd "$src" && scripts/config --file "$O/.config" --module "$s" )
+    done < "$OUT/keep_modules.txt"
+    ( cd "$src" && make O="$O" olddefconfig >/dev/null 2>&1 )
+    echo "kept_m=$(grep -c '=m' "$O/.config")"
+}
 
 case "$mode" in
 smoke)
     a0=$(alloc_sum); p0=$(psi_some)
     t0=$(date +%s%N)
-    # 做一点点真实工作：读一个内核源文件 + 短暂等待，验证产物能回收
     head -c 1048576 "$src/Makefile" > /dev/null 2>&1 || true
     sleep 2
     t1=$(date +%s%N)
@@ -68,22 +113,40 @@ smoke)
     ;;
 build)
     TIMEFORMAT='%R %U %S'
+    setup_swap || { echo "swap 设置失败" >&2; exit 3; }
     i=1
     while [ "$i" -le "$rounds" ]; do
         O="$obase-$i"
         rm -rf "$O"; mkdir -p "$O"
         cp "$kconfig" "$O/.config"
         ( cd "$src" && make O="$O" olddefconfig >/dev/null 2>&1 )
+        targets="$target"
+        if [ "$mods_n" -gt 0 ]; then
+            trim_config "$O" "$mods_n" | tee -a "$OUT/meta.txt"
+            targets="vmlinux modules"
+        fi
         sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+        {
+            grep -E '^(MemFree|Cached|AnonPages):' /proc/meminfo
+            cat /proc/buddyinfo
+            grep -E '^(allocstall|oom_kill|pgscan_direct|pgsteal_direct|compact_stall|compact_success|workingset_refault_file|pgpgin)' /proc/vmstat
+            echo "extfrag=$(extfrag)"
+        } > "$OUT/startstate-$i.txt"
+        mf=$(meminfo MemFree); an=$(meminfo AnonPages); ca=$(meminfo Cached); b9=$(buddy_o9)
+        a0=$(alloc_sum); n0=$(vkey allocstall_normal); m0=$(vkey allocstall_movable)
+        ok0=$(vkey oom_kill); sd0=$(vkey pgscan_direct); st0=$(vkey pgsteal_direct)
+        c0=$(vkey compact_stall); cs0=$(vkey compact_success); p0=$(psi_some)
         cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_before-$i.txt" 2>/dev/null || true
-        a0=$(alloc_sum); p0=$(psi_some)
-        { time make -C "$src" O="$O" -j"$jobs" $target > "$OUT/build-$i.log" 2>&1 ; } 2> "$OUT/time-$i.txt"
+        { time make -C "$src" O="$O" -j"$jobs" $targets > "$OUT/build-$i.log" 2>&1 ; } 2> "$OUT/time-$i.txt"
         rc=$?
         cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_after-$i.txt" 2>/dev/null || true
-        a1=$(alloc_sum); p1=$(psi_some)
+        a1=$(alloc_sum); n1=$(vkey allocstall_normal); m1=$(vkey allocstall_movable)
+        ok1=$(vkey oom_kill); sd1=$(vkey pgscan_direct); st1=$(vkey pgsteal_direct)
+        c1=$(vkey compact_stall); cs1=$(vkey compact_success); p1=$(psi_some)
+        ko=$(find "$O" -name '*.ko' 2>/dev/null | wc -l)
         read -r real user sys < "$OUT/time-$i.txt"
-        echo "$i,$real,$user,$sys,$((a1-a0)),$((p1-p0)),$rc" >> "$OUT/rounds.csv"
-        echo "round $i rc=$rc real=${real}s user=${user}s sys=${sys}s allocstall=$((a1-a0))"
+        echo "$i,$real,$user,$sys,$((a1-a0)),$((p1-p0)),$rc,$((n1-n0)),$((m1-m0)),$((ok1-ok0)),$((sd1-sd0)),$((st1-st0)),$((c1-c0)),$((cs1-cs0)),$mf,$an,$ca,$b9,$ko" >> "$OUT/rounds.csv"
+        echo "round $i rc=$rc real=${real}s user=${user}s sys=${sys}s allocstall=$((a1-a0)) oom=$((ok1-ok0)) pgscan_direct=$((sd1-sd0)) compact=$((c1-c0)) buddy9=$b9 ko=$ko"
         i=$((i+1))
     done
     ;;

@@ -54,6 +54,31 @@
       "type": "string",
       "default": "/tmp/expf-kbuild",
       "description": "O= 构建目录前缀（第 i 轮用 <前缀>-i）"
+    },
+    "mods_n": {
+      "type": "integer",
+      "default": 0,
+      "description": ">0 时裁剪 config 只保留前 N 个 =m 模块，构建 vmlinux+modules"
+    },
+    "swap": {
+      "type": "string",
+      "enum": [
+        "disk",
+        "zram",
+        "both"
+      ],
+      "default": "disk",
+      "description": "整场使用的 swap 形态"
+    },
+    "zram_mb": {
+      "type": "integer",
+      "default": 4096,
+      "description": "zram 容量(MB)"
+    },
+    "zram_algo": {
+      "type": "string",
+      "default": "zstd",
+      "description": "zram 压缩算法"
     }
   }
 }
