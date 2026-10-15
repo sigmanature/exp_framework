@@ -145,6 +145,8 @@ i=1
 while [ "$i" -le "$rounds" ]; do
     sync
     [ "$drop" = 1 ] && echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+    # 每轮前后各拍一次内核 readahead 计数（kexp_ra_stats，见内核补丁）→ 差分得每轮值
+    cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_before-$i.txt" 2>/dev/null || true
     a0=$(vsum '^allocstall'); n0=$(vkey allocstall_normal); m0=$(vkey allocstall_movable)
     r0=$(vkey workingset_refault_file); g0=$(vkey pgpgin); p0=$(psi_some)
     TIMEFORMAT='%R %U %S'
@@ -152,6 +154,7 @@ while [ "$i" -le "$rounds" ]; do
     { time ( j=1; while [ "$j" -le "$readers" ]; do read_share "$share" & j=$((j+1)); done; wait ); } \
         2> "$OUT/round-$i.log"
     rc=$?
+    cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_after-$i.txt" 2>/dev/null || true
     a1=$(vsum '^allocstall'); n1=$(vkey allocstall_normal); m1=$(vkey allocstall_movable)
     r1=$(vkey workingset_refault_file); g1=$(vkey pgpgin); p1=$(psi_some)
     read -r real user sys < "$OUT/round-$i.log"
