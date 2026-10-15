@@ -1,61 +1,49 @@
 {
   "$schema": "../manifest.schema.json",
   "schema": 1,
-  "description": "page-cache readahead 微基准：按轮顺序读大文件（read 或 mmap），可设并发/预读窗口/drop_caches，记录 real/user/sys 与 vmstat(allocstall/refault/pgscan…) 增量，产物写进 EXPF_OUT 由框架拉回。",
+  "description": "page-cache readahead 微基准（精简）：单文件、mmap 顺序触碰、可绑核；每轮记录 real 与 vmstat、以及‘起点状态’(memfree/cached/anon/buddy order9) 与内核 readahead 计数差分。",
   "runs_on": "device",
   "entry": "run.sh",
   "params": {
-    "files": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      },
+    "file": {
+      "type": "string",
       "required": true,
-      "description": "要读的大文件列表（按此顺序读，逗号分隔）"
+      "description": "要（顺序）读的单个文件"
     },
     "rounds": {
       "type": "integer",
       "default": 3,
       "description": "轮数"
     },
-    "mb_per_round": {
+    "mb": {
       "type": "integer",
-      "default": 4096,
-      "description": "每轮读取的总 MB（按文件数与并发摊分）"
+      "default": 0,
+      "description": "每轮读多少 MB；0=整份文件"
     },
-    "readers": {
+    "cpu": {
       "type": "integer",
-      "default": 1,
-      "description": "并发读者数（每个读者各读一部分）"
-    },
-    "method": {
-      "type": "string",
-      "enum": [
-        "read",
-        "mmap"
-      ],
-      "default": "read",
-      "description": "read=dd 顺序读；mmap=mmap 逐页触碰（两者 readahead 行为不同）"
+      "default": -1,
+      "description": ">=0 时用 taskset -c 绑到该 CPU；-1=不绑"
     },
     "drop_caches": {
       "type": "integer",
       "default": 1,
-      "description": "每轮前是否 drop_caches（1=是）"
+      "description": "每轮前 drop_caches（1=是）"
     },
     "read_ahead_kb": {
       "type": "integer",
       "default": 0,
-      "description": ">0 时把文件所在块设备的 queue/read_ahead_kb 设为该值（实验后恢复原值）；0=不改"
+      "description": ">0 时设置文件所在块设备的 queue/read_ahead_kb（收尾恢复）；0=不改"
     },
-    "hog_mb": {
+    "make_mb": {
       "type": "integer",
       "default": 0,
-      "description": ">0 时整场压一块匿名内存（MB）制造压力，收尾释放；0=不压"
+      "description": ">0 且文件不存在时，先造一个该大小的非稀疏文件"
     },
     "mount_img": {
       "type": "string",
       "default": "",
-      "description": "可选：实验前确保该 ext4 镜像已 loop 挂载（root 的 data=journal 禁用了 large folio，需独立 ordered 镜像）"
+      "description": "可选：实验 ext4 镜像（未挂载时 loop 挂上）"
     },
     "mount_dir": {
       "type": "string",
