@@ -7,12 +7,24 @@
   "params": {
     "mode": {
       "type": "string",
-      "enum": ["smoke", "build", "read"],
+      "enum": [
+        "smoke",
+        "build",
+        "read"
+      ],
       "default": "smoke",
       "description": "smoke=只验证链路；build=编译内核；read=顺序读大文件"
     },
-    "rounds": { "type": "integer", "default": 1, "description": "轮数" },
-    "jobs": { "type": "integer", "default": 10, "description": "build 模式的 make -j" },
+    "rounds": {
+      "type": "integer",
+      "default": 1,
+      "description": "轮数"
+    },
+    "jobs": {
+      "type": "integer",
+      "default": 10,
+      "description": "build 模式的 make -j"
+    },
     "src": {
       "type": "string",
       "default": "/tmp/kexp-src",
@@ -37,6 +49,11 @@
       "type": "integer",
       "default": 0,
       "description": "read 模式：每轮从文件里读的总 MB（0=读完整个文件集）"
+    },
+    "out_dir_base": {
+      "type": "string",
+      "default": "/tmp/expf-kbuild",
+      "description": "O= 构建目录前缀（第 i 轮用 <前缀>-i）"
     }
   }
 }

@@ -8,6 +8,7 @@ set -u
 
 mode=smoke; rounds=1; jobs=10
 src=/tmp/kexp-src
+obase=/tmp/expf-kbuild
 kconfig=/home/test/linux-mm-new/linux-arm64/.config
 target=bzImage
 read_files=""
@@ -20,6 +21,7 @@ while [ $# -gt 0 ]; do
         --jobs)       jobs="$2"; shift 2;;
         --src)        src="$2"; shift 2;;
         --kconfig)    kconfig="$2"; shift 2;;
+        --out_dir_base) obase="$2"; shift 2;;
         --target)     target="$2"; shift 2;;
         --read_files) read_files="$2"; shift 2;;
         --read_mb)    read_mb="$2"; shift 2;;
@@ -68,7 +70,7 @@ build)
     TIMEFORMAT='%R %U %S'
     i=1
     while [ "$i" -le "$rounds" ]; do
-        O="/tmp/expf-kbuild-$i"
+        O="$obase-$i"
         rm -rf "$O"; mkdir -p "$O"
         cp "$kconfig" "$O/.config"
         ( cd "$src" && make O="$O" olddefconfig >/dev/null 2>&1 )
