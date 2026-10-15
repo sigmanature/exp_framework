@@ -59,16 +59,24 @@ restore_ra() {
 hog_pid=""
 start_hog() {
     [ "$hog_mb" -gt 0 ] || return 0
+    rm -f "$OUT/hog.ready"
+    # 先压满（touch 每一页）并写 READY 标记，之后才允许开始计时读——
+    # 否则第 1 轮是在“边分配边读”，3 轮条件不一致（实测第 1 轮有压力、后两轮没有）。
     python3 -c '
 import sys, time
-mb = int(sys.argv[1])
+mb = int(sys.argv[1]); ready = sys.argv[2]
 b = bytearray(mb * 1024 * 1024)
 for i in range(0, len(b), 4096):
     b[i] = 1
+open(ready, "w").write("ready\n")
 time.sleep(3600)
-' "$hog_mb" &
+' "$hog_mb" "$OUT/hog.ready" &
     hog_pid=$!
-    sleep 1
+    i=0
+    while [ ! -f "$OUT/hog.ready" ] && [ "$i" -lt 900 ]; do
+        sleep 1; i=$((i+1))
+    done
+    echo "hog_mb=$hog_mb ready_after_s=$i"
 }
 release_hog() {
     [ -n "$hog_pid" ] && kill "$hog_pid" 2>/dev/null
