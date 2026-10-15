@@ -1,0 +1,30 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "page-cache readahead 微基准：按轮顺序读大文件（read 或 mmap），可设并发/预读窗口/drop_caches，记录 real/user/sys 与 vmstat(allocstall/refault/pgscan…) 增量，产物写进 EXPF_OUT 由框架拉回。",
+  "runs_on": "device",
+  "entry": "run.sh",
+  "params": {
+    "files": {
+      "type": "array",
+      "items": { "type": "string" },
+      "required": true,
+      "description": "要读的大文件列表（按此顺序读，逗号分隔）"
+    },
+    "rounds": { "type": "integer", "default": 3, "description": "轮数" },
+    "mb_per_round": { "type": "integer", "default": 4096, "description": "每轮读取的总 MB（按文件数与并发摊分）" },
+    "readers": { "type": "integer", "default": 1, "description": "并发读者数（每个读者各读一部分）" },
+    "method": {
+      "type": "string",
+      "enum": ["read", "mmap"],
+      "default": "read",
+      "description": "read=dd 顺序读；mmap=mmap 逐页触碰（两者 readahead 行为不同）"
+    },
+    "drop_caches": { "type": "integer", "default": 1, "description": "每轮前是否 drop_caches（1=是）" },
+    "read_ahead_kb": {
+      "type": "integer",
+      "default": 0,
+      "description": ">0 时把文件所在块设备的 queue/read_ahead_kb 设为该值（实验后恢复原值）；0=不改"
+    }
+  }
+}
