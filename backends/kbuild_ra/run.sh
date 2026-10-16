@@ -8,8 +8,8 @@
 set -u
 
 mode=smoke; rounds=1; jobs=10
-src=/tmp/kexp-src
-obase=/tmp/expf-kbuild
+src=/home/test/kexp-src
+obase=/home/test/expf-kbuild
 kconfig=/home/test/linux-mm-new/linux-arm64/.config
 target=bzImage
 mods_n=0

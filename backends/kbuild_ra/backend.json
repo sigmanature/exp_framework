@@ -27,7 +27,7 @@
     },
     "src": {
       "type": "string",
-      "default": "/tmp/kexp-src",
+      "default": "/home/test/kexp-src",
       "description": "build 模式的干净源码树（O= 构建要求源码树无 in-tree 产物）"
     },
     "kconfig": {
@@ -52,8 +52,8 @@
     },
     "out_dir_base": {
       "type": "string",
-      "default": "/tmp/expf-kbuild",
-      "description": "O= 构建目录前缀（第 i 轮用 <前缀>-i）"
+      "default": "/home/test/expf-kbuild",
+      "description": "O= 构建目录前缀（第 i 轮用 <前缀>-i）；**必须在持久盘**（默认 /home/test/expf-kbuild）"
     },
     "mods_n": {
       "type": "integer",
