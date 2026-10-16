@@ -32,8 +32,44 @@ class LinuxHost(Platform):
                          "description": "重启前用 grub-reboot 选择的一次性 GRUB 条目；空=直接重启"},
         "reboot_settle_s": {"type": "integer", "default": 30,
                             "description": "重启回来后等待的秒数"},
+        "cpu_governor": {"type": "string", "default": "",
+                         "description": "非空则每轮把 cpu*/cpufreq/scaling_governor 写成它（如 performance）"},
+        "no_turbo": {"type": "string", "default": "",
+                     "description": "\"1\"/\"0\"；非空则写 intel_pstate/no_turbo（1=关 turbo）"},
     }
     supports_restart = True
+
+    def prepare_device(self) -> dict:
+        """每轮幂等：按 config.platform.cpu_governor / no_turbo 固定 CPU 调频状态，并回读记录。
+
+        不配就不碰 CPU（默认行为不变）。这两项重启后会回到默认值，所以每轮都要重设。
+        """
+        gov = (self.cfg.get("cpu_governor") or "").strip()
+        nt = (self.cfg.get("no_turbo") or "").strip()
+        if not gov and not nt:
+            return {}
+        from exp_framework import transport
+
+        if gov:
+            transport.shell_root(
+                self.serial,
+                f"for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do "
+                f"echo {shlex.quote(gov)} > $g; done",
+                timeout_s=30, check=False)
+        if nt:
+            transport.shell_root(
+                self.serial,
+                f"echo {shlex.quote(nt)} > /sys/devices/system/cpu/intel_pstate/no_turbo",
+                timeout_s=30, check=False)
+
+        got_gov = transport.shell_root(
+            self.serial, "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+            timeout_s=15, check=False).strip()
+        got_nt = transport.shell_root(
+            self.serial, "cat /sys/devices/system/cpu/intel_pstate/no_turbo",
+            timeout_s=15, check=False).strip()
+        return {"cpu": {"governor": got_gov, "no_turbo": got_nt,
+                        "want_governor": gov, "want_no_turbo": nt}}
 
     def reboot_device_and_wait(self, serial: str, stop_event=None,
                                timeout_s: int = 600) -> dict:
