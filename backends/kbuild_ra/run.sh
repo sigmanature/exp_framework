@@ -41,7 +41,7 @@ mkdir -p "$OUT"
 trap 'echo "[kbuild_ra] interrupted"; exit 0' INT TERM
 
 alloc_sum() { grep -E '^allocstall' /proc/vmstat | awk '{s+=$2} END{print s+0}'; }
-vkey() { awk -v k="$1" '$1==k{print $2}' /proc/vmstat; }
+vkey() { awk -v k="$1" '$1==k{v=$2} END{print v+0}' /proc/vmstat; }
 psi_some() { awk '/^some/{for(i=1;i<=NF;i++) if($i ~ /^total=/){sub("total=","",$i); print $i; exit}}' /proc/pressure/memory; }
 meminfo() { awk -v k="$1:" '$1==k{print $2}' /proc/meminfo; }
 buddy_o9() { awk '{s+=$14} END{print s+0}' /proc/buddyinfo; }
@@ -86,7 +86,7 @@ setup_swap() {
     done
 } | tee "$OUT/meta.txt"
 
-echo "round,real_s,user_s,sys_s,allocstall_sum,psi_mem_some_us,rc,allocstall_normal,allocstall_movable,oom_kill,pgscan_direct,pgsteal_direct,compact_stall,compact_success,memfree_kb,anon_kb,cached_kb,buddy9_free,ko_count" > "$OUT/rounds.csv"
+echo "round,real_s,user_s,sys_s,allocstall_sum,psi_mem_some_us,rc,allocstall_normal,allocstall_movable,oom_kill,pgscan_direct,pgsteal_direct,compact_stall,compact_success,memfree_kb,anon_kb,cached_kb,buddy9_free,ko_count,alloc_stall_wmark,alloc_stall_fragment" > "$OUT/rounds.csv"
 
 # mods_n>0：裁剪 config 只保留前 N 个 =m 模块（+依赖），构建目标改为 vmlinux+modules
 trim_config() {
@@ -129,12 +129,13 @@ build)
         {
             grep -E '^(MemFree|Cached|AnonPages):' /proc/meminfo
             cat /proc/buddyinfo
-            grep -E '^(allocstall|oom_kill|pgscan_direct|pgsteal_direct|compact_stall|compact_success|workingset_refault_file|pgpgin)' /proc/vmstat
+            grep -E '^(allocstall|alloc_stall_wmark|alloc_stall_fragment|oom_kill|pgscan_direct|pgsteal_direct|compact_stall|compact_success|workingset_refault_file|pgpgin)' /proc/vmstat
             echo "extfrag=$(extfrag)"
         } > "$OUT/startstate-$i.txt"
         mf=$(meminfo MemFree); an=$(meminfo AnonPages); ca=$(meminfo Cached); b9=$(buddy_o9)
         a0=$(alloc_sum); n0=$(vkey allocstall_normal); m0=$(vkey allocstall_movable)
         ok0=$(vkey oom_kill); sd0=$(vkey pgscan_direct); st0=$(vkey pgsteal_direct)
+        asw0=$(vkey alloc_stall_wmark); asf0=$(vkey alloc_stall_fragment)
         c0=$(vkey compact_stall); cs0=$(vkey compact_success); p0=$(psi_some)
         cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_before-$i.txt" 2>/dev/null || true
         { time make -C "$src" O="$O" -j"$jobs" $targets > "$OUT/build-$i.log" 2>&1 ; } 2> "$OUT/time-$i.txt"
@@ -142,10 +143,11 @@ build)
         cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_after-$i.txt" 2>/dev/null || true
         a1=$(alloc_sum); n1=$(vkey allocstall_normal); m1=$(vkey allocstall_movable)
         ok1=$(vkey oom_kill); sd1=$(vkey pgscan_direct); st1=$(vkey pgsteal_direct)
+        asw1=$(vkey alloc_stall_wmark); asf1=$(vkey alloc_stall_fragment)
         c1=$(vkey compact_stall); cs1=$(vkey compact_success); p1=$(psi_some)
         ko=$(find "$O" -name '*.ko' 2>/dev/null | wc -l)
         read -r real user sys < "$OUT/time-$i.txt"
-        echo "$i,$real,$user,$sys,$((a1-a0)),$((p1-p0)),$rc,$((n1-n0)),$((m1-m0)),$((ok1-ok0)),$((sd1-sd0)),$((st1-st0)),$((c1-c0)),$((cs1-cs0)),$mf,$an,$ca,$b9,$ko" >> "$OUT/rounds.csv"
+        echo "$i,$real,$user,$sys,$((a1-a0)),$((p1-p0)),$rc,$((n1-n0)),$((m1-m0)),$((ok1-ok0)),$((sd1-sd0)),$((st1-st0)),$((c1-c0)),$((cs1-cs0)),$mf,$an,$ca,$b9,$ko,$((asw1-asw0)),$((asf1-asf0))" >> "$OUT/rounds.csv"
         echo "round $i rc=$rc real=${real}s user=${user}s sys=${sys}s allocstall=$((a1-a0)) oom=$((ok1-ok0)) pgscan_direct=$((sd1-sd0)) compact=$((c1-c0)) buddy9=$b9 ko=$ko"
         i=$((i+1))
     done
