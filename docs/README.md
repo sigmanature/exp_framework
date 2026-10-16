@@ -7,6 +7,11 @@
 | [queue/protocol.md](queue/protocol.md) | 队列数据契约：文件布局、字段表、outcome、只读查询 API | 外部消费者（GUI/agent/脚本） |
 | [queue/scheduler.md](queue/scheduler.md) | 调度器：spawn/认领、自愈、单实例 | 开发者/运维 |
 | [cli.md](cli.md) | `expf` 命令参考：每个子命令的作用、参数、副作用、返回码 | 所有人 |
+| [spec/manifest.md](spec/manifest.md) | 采样器/后端包清单规范：目录+清单、字段、参数、source、钩子、发现与错误 | 包作者（含 AI） |
+| [spec/artifacts.md](spec/artifacts.md) | 运行目录的产物契约与 `artifacts.json` 索引：布局、字段、角色词汇、`outputs` 声明、写入时机 | 所有人 / 插件作者 |
+| [spec/preferences.md](spec/preferences.md) | 共享偏好 `~/.config/expf/preferences.json`：分层与来源、编辑器命令模板、`expf config` | 所有人 |
+| [spec/transport.md](spec/transport.md) | 传输层：怎么到达设备侧（adb / ssh / local）、`config.transport`、ssh 认证与密码、契约、写自己的传输、目标系统 | 所有人 / 传输作者 |
+| [spec/plugins.md](spec/plugins.md) | 单文件 Python 插件（平台/后端/采样器）：放哪儿、`params` 声明、信任等级、出错行为 | 插件作者（含 AI） |
 
 ## 维护约定
 

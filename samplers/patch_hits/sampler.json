@@ -1,0 +1,17 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "kswapd_balance_compaction_hits 起止各读一次（补丁命中计数）",
+  "source": [
+    {
+      "cmd": "cat /proc/sys/vm/kswapd_balance_compaction_hits",
+      "stage": "start",
+      "output": "patch_hits_start.txt"
+    },
+    {
+      "cmd": "cat /proc/sys/vm/kswapd_balance_compaction_hits",
+      "stage": "stop",
+      "output": "patch_hits_stop.txt"
+    }
+  ]
+}

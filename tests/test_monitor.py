@@ -68,6 +68,58 @@ class TestRunMonitor(unittest.TestCase):
         self.assertGreaterEqual(t, 1500.0)
         self.assertLess(t, 2600.0)
 
+class TestRunMonitorErrorPaths(unittest.TestCase):
+    """报错路径必须可见且不拖垮监控线程。
+
+    回归背景：monitor.py 曾缺 `import sys`，这两条路径一执行就 NameError——
+    监控链路自己的故障反而把真正的错误吞掉，而此前没有任何测试覆盖它们。"""
+
+    def _mon(self, backend=None):
+        mon = RunMonitor(_session("exp-err"), backend or _FakeBackend(), threading.Event(),
+                         timeout_s=100, poll_s=0.05)
+        mon._in_workload = True
+        return mon
+
+    @mock.patch("exp_framework.experiment.session.RunSession.heartbeat")
+    def test_probe_failure_is_visible_and_does_not_count_as_progress(self, _hb):
+        import contextlib
+        import io
+        b = _FakeBackend()
+        b.progress = mock.Mock(side_effect=RuntimeError("probe boom"))
+        mon = self._mon(b)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            mon._check_tick()                         # 不抛
+        self.assertIn("progress() failed: probe boom", err.getvalue())
+        self.assertIn("exp-err", err.getvalue())
+        self.assertIsNone(mon._last_counter, "探针故障不算进展")
+        self.assertFalse(mon.escalated, "探针故障本身不触发停滞升级")
+
+    @mock.patch("exp_framework.experiment.session.RunSession.progress",
+                side_effect=OSError("cursor write failed"))
+    @mock.patch("exp_framework.experiment.session.RunSession.heartbeat",
+                side_effect=OSError("heartbeat write failed"))
+    def test_session_write_failures_are_logged_not_raised(self, _hb, _pg):
+        import contextlib
+        import io
+        mon = self._mon()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            mon._check_tick()                         # 心跳和进展写入都失败：不抛、不停监控
+        out = err.getvalue()
+        self.assertIn("heartbeat failed: heartbeat write failed", out)
+        self.assertIn("progress failed: cursor write failed", out)
+
+    @mock.patch("exp_framework.experiment.session.RunSession.heartbeat")
+    def test_backend_without_progress_only_keeps_alive(self, hb):
+        class NoProgress:
+            backend_config = {}
+        mon = self._mon(NoProgress())
+        mon._check_tick()
+        hb.assert_called_once()
+        self.assertFalse(mon.escalated)
+        self.assertIsNone(mon._last_counter)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

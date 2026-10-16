@@ -8,7 +8,7 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
-from exp_framework.utils.thermal_model import (compute_virtual_skin,
+from exp_framework.platform.pixel.thermal_model import (compute_virtual_skin,
                                                virtual_skin_series)
 
 

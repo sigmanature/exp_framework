@@ -9,7 +9,7 @@ import time
 from typing import Dict, List, Optional, Sequence, Tuple
 from xml.etree import ElementTree
 
-from .adb_utils import adb_shell_cp
+from exp_framework import transport
 
 # ---------------------------------------------------------------------------
 # Default text match / exclude lists for consent dialogs
@@ -85,12 +85,12 @@ def _find_clickable_ancestor(elem, parent_map) -> Optional:
 
 
 def _tap(serial: str, x: int, y: int) -> bool:
-    cp = adb_shell_cp(serial, f"input tap {x} {y}", timeout_s=5, check=False)
+    cp = transport.shell_cp(serial, f"input tap {x} {y}", timeout_s=5, check=False)
     return cp.returncode == 0
 
 
 def _swipe(serial: str, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 300) -> bool:
-    cp = adb_shell_cp(serial, f"input swipe {x1} {y1} {x2} {y2} {duration_ms}", timeout_s=5, check=False)
+    cp = transport.shell_cp(serial, f"input swipe {x1} {y1} {x2} {y2} {duration_ms}", timeout_s=5, check=False)
     return cp.returncode == 0
 
 # ---------------------------------------------------------------------------
@@ -100,11 +100,11 @@ def _swipe(serial: str, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 3
 
 def dump_ui(serial: str, dump_file: str = "/data/local/tmp/interactive_ui.xml") -> Optional:
     """Dump current screen UI hierarchy via uiautomator, return parsed XML root or None."""
-    cp = adb_shell_cp(serial, f"uiautomator dump {dump_file}", timeout_s=15, check=False)
+    cp = transport.shell_cp(serial, f"uiautomator dump {dump_file}", timeout_s=15, check=False)
     if cp.returncode != 0:
         return None
     time.sleep(0.3)
-    cp = adb_shell_cp(serial, f"cat {dump_file}", timeout_s=12, check=False)
+    cp = transport.shell_cp(serial, f"cat {dump_file}", timeout_s=12, check=False)
     data = (cp.stdout or "").strip()
     if not data:
         return None
@@ -245,10 +245,10 @@ def interact_douyin(serial: str, swipes: int = 5, gap_s: float = 2.0) -> Dict:
     """
     result: Dict = {"swipes": swipes, "swiped": 0, "errors": 0}
 
-    adb_shell_cp(serial, "am force-stop com.ss.android.ugc.aweme", timeout_s=8)
+    transport.shell_cp(serial, "am force-stop com.ss.android.ugc.aweme", timeout_s=8)
     time.sleep(0.5)
 
-    cp = adb_shell_cp(
+    cp = transport.shell_cp(
         serial,
         "am start -n com.ss.android.ugc.aweme/.splash.SplashActivity",
         timeout_s=15,
@@ -289,10 +289,10 @@ def interact_camera(serial: str, shots: int = 3, gap_s: float = 1.5) -> Dict:
     """
     result: Dict = {"shots": shots, "taken": 0, "method": "unknown", "errors": 0}
 
-    adb_shell_cp(serial, "am force-stop com.google.android.GoogleCamera", timeout_s=8)
+    transport.shell_cp(serial, "am force-stop com.google.android.GoogleCamera", timeout_s=8)
     time.sleep(0.5)
 
-    cp = adb_shell_cp(
+    cp = transport.shell_cp(
         serial,
         "am start -a android.media.action.STILL_IMAGE_CAMERA",
         timeout_s=15,
@@ -350,7 +350,7 @@ def interact_camera(serial: str, shots: int = 3, gap_s: float = 1.5) -> Dict:
     # Method 3: fallback to KEYCODE_CAMERA
     result["method"] = "keyevent_camera"
     for _ in range(shots):
-        cp2 = adb_shell_cp(serial, "input keyevent KEYCODE_CAMERA", timeout_s=5, check=False)
+        cp2 = transport.shell_cp(serial, "input keyevent KEYCODE_CAMERA", timeout_s=5, check=False)
         if cp2.returncode == 0:
             result["taken"] += 1
         else:
@@ -371,22 +371,6 @@ INTERACTION_FUNCTIONS = {
 }
 
 
-def run_app_interaction(serial: str, pkg: str) -> Optional[Dict]:
-    """Look up pkg in INTERACTION_MAP and run the matching interaction function.
-
-    Returns the result dict, or None if no interaction is registered for this package.
-    """
-    interaction_name = INTERACTION_MAP.get(pkg)
-    if interaction_name is None:
-        return None
-    func = INTERACTION_FUNCTIONS.get(interaction_name)
-    if func is None:
-        return None
-    try:
-        return func(serial)
-    except Exception as e:
-        return {"error": str(e)}
-
 def interact_bilibili(serial: str, clicks: int = 10, gap_s: float = 0.3) -> Dict:
     """Launch bilibili, tap video cards to play videos and hold memory.
 
@@ -398,9 +382,9 @@ def interact_bilibili(serial: str, clicks: int = 10, gap_s: float = 0.3) -> Dict
     Returns dict with keys: clicks, clicked, errors.
     """
     result: Dict = {"clicks": clicks, "clicked": 0, "errors": 0}
-    adb_shell_cp(serial, "am force-stop tv.danmaku.bili", timeout_s=8)
+    transport.shell_cp(serial, "am force-stop tv.danmaku.bili", timeout_s=8)
     time.sleep(0.5)
-    cp = adb_shell_cp(serial, "am start -n tv.danmaku.bili/.MainActivityV2",
+    cp = transport.shell_cp(serial, "am start -n tv.danmaku.bili/.MainActivityV2",
                       timeout_s=15, check=False)
     if cp.returncode != 0 or "Error:" in (cp.stdout or ""):
         result["errors"] = 1
@@ -426,7 +410,7 @@ def interact_bilibili(serial: str, clicks: int = 10, gap_s: float = 0.3) -> Dict
         time.sleep(gap_s)
         if i < clicks - 1:
             # 播放 -> BACK 回列表（不在播放页内 dump/点击）
-            adb_shell_cp(serial, "input keyevent KEYCODE_BACK", timeout_s=8)
+            transport.shell_cp(serial, "input keyevent KEYCODE_BACK", timeout_s=8)
             time.sleep(0.6)
     return result
 
@@ -437,9 +421,9 @@ def interact_youtube(serial: str, swipes: int = 3, gap_s: float = 0.8) -> Dict:
     Returns dict with keys: swipes, swiped, clicked, errors.
     """
     result: Dict = {"swipes": swipes, "swiped": 0, "clicked": 0, "errors": 0}
-    adb_shell_cp(serial, "am force-stop com.google.android.youtube", timeout_s=8)
+    transport.shell_cp(serial, "am force-stop com.google.android.youtube", timeout_s=8)
     time.sleep(0.5)
-    cp = adb_shell_cp(
+    cp = transport.shell_cp(
         serial,
         "am start -n com.google.android.youtube/.app.honeycomb.Shell$HomeActivity",
         timeout_s=15, check=False)

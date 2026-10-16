@@ -19,11 +19,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 SRC_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -115,25 +114,34 @@ def _print_run_rows(rows: List[Dict[str, Any]]) -> None:
         print(fmt.format(*row))
 
 
-def cmd_enqueue(args) -> int:
-    cfg = _load_config(args.config)
-    c = cfg.get("config", {})
-    ctx = c.get("exp_ctx", {}) or {}
-    exp_name = ctx.get("exp_name") or args.exp_name
+def enqueue_config(cfg: Dict[str, Any], serial: str, *, exp_name: Optional[str] = None,
+                   delay: Any = None, out_base: Optional[str] = None,
+                   session: str = "", agent_tool: str = "expf",
+                   ensure: bool = True) -> Tuple[int, Optional[str], Optional[str]]:
+    """校验并入队一份配置。返回 (退出码, exp_id, run_dir)；退出码 0 成功 / 1 被拒 / 2 配置无效。
+
+    `expf enqueue` 与 `expf sample` 共用，行为（含输出）完全一致。"""
+    from exp_framework.experiment.validation import ConfigError, validate_config
+    try:
+        validate_config(cfg)
+    except ConfigError as exc:
+        print(f"配置无效，未入队: {exc}", file=sys.stderr)
+        return 2, None, None
+    ctx = cfg["config"].get("exp_ctx") or {}
+    exp_name = ctx.get("exp_name") or exp_name
     if not exp_name:
         print("exp_name 缺失（config.exp_ctx.exp_name 或 --exp-name）",
               file=sys.stderr)
-        return 2
+        return 2, None, None
     from exp_framework.experiment.config import parse_delay
     try:
-        delay_s = parse_delay(args.delay if args.delay is not None
-                              else cfg.get("delay"))
+        delay_s = parse_delay(delay if delay is not None else cfg.get("delay"))
     except ValueError as exc:
         print(f"delay 无效: {exc}", file=sys.stderr)
-        return 2
+        return 2, None, None
     ts = time.strftime("%Y%m%d_%H%M%S")
     exp_id = f"{exp_name}_{ts}"
-    out_base = args.out_base or str(Path.home() / ".worklog")
+    out_base = out_base or str(Path.home() / ".worklog")
     run_dir = str(Path(out_base) / exp_id)
     spec_path = _write_spec(exp_id, cfg)
     spec = {
@@ -141,30 +149,36 @@ def cmd_enqueue(args) -> int:
         "out_base": out_base,
         "run_dir": run_dir,
         "config_path": str(spec_path),
-        "session_id": args.session or "",
-        "agent_tool": args.agent_tool or "expf",
+        "session_id": session or "",
+        "agent_tool": agent_tool or "expf",
     }
     if delay_s > 0:
         from datetime import datetime, timedelta, timezone
         spec["not_before"] = (datetime.now(timezone.utc)
                               + timedelta(seconds=delay_s)
                               ).isoformat(timespec="seconds")
-    # exp_ctx.platform 是权威键；exp_ctx.domain 是改名前的旧键名，
-    # 仍读一下做兼容（老模板未随之更新时不至于静默回落成默认 pixel）。
-    platform = ctx.get("platform") or ctx.get("domain") or "pixel"
-    r = exp_lock_enqueue(platform, args.serial, spec)
+    platform = ctx["platform"]      # 平台身份唯一来源；validate_config 已保证存在且已注册
+    r = exp_lock_enqueue(platform, serial, spec)
     delay_txt = ""
     if delay_s > 0:
         local = time.strftime("%H:%M:%S", time.localtime(time.time() + delay_s))
         delay_txt = f" delay={delay_s}s(not_before {local})"
-    print(f"{r} exp_id={exp_id} platform={platform} device={args.serial}"
+    print(f"{r} exp_id={exp_id} platform={platform} device={serial}"
           f" run_dir={run_dir}{delay_txt}")
     if not r.startswith("queued:") and r != "running":
-        return 1
-    if args.no_ensure:
-        return 0
-    _ensure()
-    return 0
+        return 1, exp_id, run_dir
+    if ensure:
+        _ensure()
+    return 0, exp_id, run_dir
+
+
+def cmd_enqueue(args) -> int:
+    rc, _, _ = enqueue_config(_load_config(args.config), args.serial,
+                              exp_name=args.exp_name, delay=args.delay,
+                              out_base=args.out_base, session=args.session,
+                              agent_tool=args.agent_tool,
+                              ensure=not args.no_ensure)
+    return rc
 
 
 def _ensure() -> None:
@@ -186,8 +200,33 @@ def cmd_status(args) -> int:
     return 0
 
 
+def _archived_rows(platform: Optional[str], device: Optional[str]) -> List[Dict[str, Any]]:
+    """归档历史行（形状同 exp_lock_iter_runs 的行：补齐 platform/device）。"""
+    from exp_framework.utils.exp_lock import read_history
+    rows: List[Dict[str, Any]] = []
+    for item in read_history().get("archived", []):
+        p, _, dev = str(item.get("key", "")).partition(":")
+        if platform is not None and p != platform:
+            continue
+        if device is not None and dev != device:
+            continue
+        row = {k: v for k, v in item.items() if k != "key"}
+        row["platform"], row["device"] = p, dev
+        rows.append(row)
+    return sorted(rows, key=lambda r: r.get("submitted_at") or "")
+
+
 def cmd_list(args) -> int:
-    """默认：活跃项（queued/running）表格；--all 含终态；--json 结构化。"""
+    """默认：活跃项（queued/running）表格；--all 含 cursor 里的终态；--archived 只看已归档历史；--json 结构化。
+
+    终态项超过每设备 20 个时由调度器滚动归档到 run_cursor_history.json（见 docs/queue/）。"""
+    if args.archived:
+        rows = _archived_rows(args.platform, args.serial)
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=1))
+        else:
+            _print_run_rows(rows)
+        return 0
     states = None if args.all else _ACTIVE_STATES
     rows = exp_lock_iter_runs(platform=args.platform, device=args.serial,
                               states=states)
@@ -195,6 +234,10 @@ def cmd_list(args) -> int:
         print(json.dumps(rows, ensure_ascii=False, indent=1))
     else:
         _print_run_rows(rows)
+        if args.all:    # 不静默：--all 看不到被归档的，明说有多少、怎么看
+            n = len(_archived_rows(args.platform, args.serial))
+            if n:
+                print(f"(另有 {n} 条更早的终态项已归档；用 `expf list --archived` 查看)")
     return 0
 
 
@@ -319,6 +362,8 @@ def build_parser() -> argparse.ArgumentParser:
                                             "docs/cli.md）")
     p.add_argument("--version", action="version",
                    version=f"%(prog)s {__version__}")
+    p.add_argument("-c", dest="overrides", action="append", metavar="KEY=VALUE", default=[],
+                   help="只对本次命令生效的偏好覆盖（可重复，优先级最高；键见 `expf config list`）")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     q = sub.add_parser("enqueue", help="入队一个实验（写 run_specs + cursor）")
@@ -346,7 +391,9 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--serial", default=None, help="仅看该设备")
     ls.add_argument("--platform", default=None, help="仅看该 platform")
     ls.add_argument("--all", action="store_true",
-                    help="含终态项（默认仅 queued/running）")
+                    help="含 cursor 里的终态项（默认仅 queued/running）")
+    ls.add_argument("--archived", action="store_true",
+                    help="只看已滚动归档到 history 的更早终态项")
     ls.add_argument("--json", action="store_true", help="输出结构化 JSON")
     ls.set_defaults(func=cmd_list)
 
@@ -392,6 +439,75 @@ def build_parser() -> argparse.ArgumentParser:
     es = sub.add_parser("ensure-sched", help="幂等拉起调度器")
     es.set_defaults(func=cmd_ensure_sched)
 
+    rn = sub.add_parser("run", help="入队并前台跟随一个完整实验：设备忙就排队，日志实时转到前台"
+                                    "（同时一直保存在 run_dir/runner.log）；Ctrl-C 阶梯见 docs/cli.md")
+    rn.add_argument("config")
+    rn.add_argument("--serial", default=None, help="缺省取配置 exp_ctx.serial")
+    rn.add_argument("--out-base", default=None)
+    rn.add_argument("--exp-name", default=None)
+    rn.add_argument("--delay", default=None, help="启动延时，覆盖配置顶层 delay（秒或 90s/40m/1.5h）")
+    rn.set_defaults(func=lambda a: __import__("exp_framework.modes", fromlist=["x"]).run_run(
+        a.config, a.serial, a.out_base, a.exp_name, a.delay))
+
+    va = sub.add_parser("validate", help="离线校验配置并打印它实际会做什么（不连设备、不入队）")
+    va.add_argument("config")
+    va.set_defaults(func=lambda a: __import__("exp_framework.modes", fromlist=["x"]).run_validate(a.config))
+
+    ck = sub.add_parser("check", help="设备只读检查：读回 sysctl_nodes/boot_params 当前值并比较，"
+                                      "检查采样器前置条件（永不写、不刷机）")
+    ck.add_argument("config")
+    ck.add_argument("--serial", default=None, help="缺省取配置 exp_ctx.serial")
+    ck.set_defaults(func=lambda a: __import__("exp_framework.modes", fromlist=["x"]).run_check(
+        a.config, a.serial))
+
+    ap = sub.add_parser("apply", help="写 sysctl 节点（含 zram）并回读，然后什么都不跑；不入队；"
+                                      "设备上有 running 实验就拒绝")
+    ap.add_argument("config")
+    ap.add_argument("--serial", default=None, help="缺省取配置 exp_ctx.serial")
+    ap.add_argument("--boot-params", "--bootarg", dest="boot_params", action="store_true",
+                    help="同时执行配置里的 boot_params 处理逻辑（由平台决定；pixel 会刷机重启）")
+    ap.set_defaults(func=lambda a: __import__("exp_framework.modes", fromlist=["x"]).run_apply(
+        a.config, a.serial, a.boot_params))
+
+    sm = sub.add_parser("sample", help="只启动采样器：走队列 + idle 后端，前台跟随，Ctrl-C 停止并落盘")
+    sm.add_argument("config")
+    sm.add_argument("--serial", default=None, help="缺省取配置 exp_ctx.serial")
+    sm.add_argument("--duration", type=float, default=None, help="采样秒数；不给则直到 Ctrl-C")
+    sm.set_defaults(func=lambda a: __import__("exp_framework.modes", fromlist=["x"]).run_sample(
+        a.config, a.serial, a.duration))
+
+    mc = sub.add_parser("manifest", help="插件检查：采样器/后端清单型包 + 平台/后端/采样器的 Python 插件文件")
+    msub = mc.add_subparsers(dest="mcmd", required=True)
+    mcc = msub.add_parser("check", help="校验插件；路径可以是包目录、含包的目录、或 .py 文件；不给路径则检查全部标准目录")
+    mcc.add_argument("paths", nargs="*")
+    mcc.add_argument("--kind", choices=("sampler", "backend", "platform", "transport"), default=None)
+    mcc.set_defaults(func=lambda a: __import__("exp_framework.modes", fromlist=["x"]).run_manifest_check(
+        a.paths, a.kind))
+
+    cf = sub.add_parser("config", help="共享偏好（~/.config/expf/preferences.json，expf UI 与 log_view 共用）")
+    csub = cf.add_subparsers(dest="ccmd", required=True)
+    _modes = lambda: __import__("exp_framework.modes", fromlist=["x"])        # noqa: E731
+    cl = csub.add_parser("list", help="列出全部偏好与实际生效的编辑器命令")
+    cl.add_argument("--show-origin", action="store_true", help="每个值标出来自哪一层（默认/用户文件/环境变量/命令行）")
+    cl.add_argument("--json", action="store_true")
+    cl.set_defaults(func=lambda a: _modes().run_config_list(a.show_origin, a.json))
+    cg = csub.add_parser("get", help="取一个偏好的值（脚本友好：只打印值）")
+    cg.add_argument("key")
+    cg.add_argument("--show-origin", action="store_true")
+    cg.set_defaults(func=lambda a: _modes().run_config_get(a.key, a.show_origin))
+    cs = csub.add_parser("set", help="写入用户文件（先按 schema 校验）")
+    cs.add_argument("key")
+    cs.add_argument("value")
+    cs.set_defaults(func=lambda a: _modes().run_config_set(a.key, a.value))
+    cu = csub.add_parser("unset", help="从用户文件删除一个偏好（回到更低一层的值）")
+    cu.add_argument("key")
+    cu.set_defaults(func=lambda a: _modes().run_config_unset(a.key))
+    ct = csub.add_parser("test-open", help="测试打开：用与 expf UI/log_view 相同的方式打开一个文件（可带 :行号）或目录")
+    ct.add_argument("target", nargs="?", default=None, help="缺省：自动建一个测试文件")
+    ct.add_argument("--dir", dest="directory", action="store_true", help="测试打开目录")
+    ct.add_argument("--dry-run", action="store_true", help="只显示将运行的命令，不启动")
+    ct.set_defaults(func=lambda a: _modes().run_config_test_open(a.target, a.directory, a.dry_run))
+
     ui = sub.add_parser("ui", help="本地 Qt GUI（需 pip install \"exp-framework[gui]\"）")
     ui.add_argument("ui_args", nargs=argparse.REMAINDER,
                     help="原样透传给 GUI（如 --screenshot x.png）")
@@ -402,6 +518,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
+    from exp_framework.utils import preferences
+    try:
+        preferences.set_cli_overrides(args.overrides)           # 命令行层：只对本次进程生效
+    except preferences.PreferencesError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     return args.func(args)
 
 

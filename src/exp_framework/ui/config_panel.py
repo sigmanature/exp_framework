@@ -4,7 +4,7 @@
 sysctl_nodes / boot_params / sample_config / 其它），右 = 标题 + 过滤 + 字段树。
 - 分区只是视图根（QTreeView.setRootIndex），所有分区共享同一棵
   ConfigTreeModel：在任何分区里勾选/编辑都进入同一份最终配置。
-- 标题 = model.name()（name，原 _template），独立显示，不在树里。
+- 标题 = model.name()（name），独立显示，不在树里。
 - 本面板不知道工具栏/队列：对外只暴露 model 与 edited 信号，最终提交
   配置由主窗组装（注入 serial/platform/exp_name）。
 """

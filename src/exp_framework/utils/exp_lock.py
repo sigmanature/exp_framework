@@ -33,7 +33,6 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import sys
 import tempfile
 import threading
 import time
@@ -63,118 +62,45 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def busy_message(platform: str, device: str, exp_id: str) -> str:
-    """设备被占用时可复用的提示文案（文案含可执行命令）。"""
-    return (
-        f"设备 ({platform},{device}) 已被占用，实验 {exp_id} 不能启动。\n"
-        f"等待设备空闲的命令（轮询，空闲即返回 True）：\n"
-        f"  python3 -c \"import sys; sys.path.insert(0, 'src'); "
-        f"from exp_framework.utils.exp_lock import exp_lock_poll_until_free; "
-        f"print(exp_lock_poll_until_free('{platform}', '{device}', "
-        f"poll_s=10, max_wait_s=3600))\"\n"
-        f"查询占用者：\n"
-        f"  python3 -c \"import sys; sys.path.insert(0, 'src'); "
-        f"from exp_framework.utils.exp_lock import exp_lock_status; "
-        f"print(exp_lock_status('{platform}', '{device}'))\"\n"
-        f"设备空闲后再重跑本命令。")
-
-
 def _read_cursor() -> Dict[str, Any]:
     if not CURSOR_FILE.exists():
         return {"version": CURSOR_VERSION, "entries": {}}
     try:
         d = json.loads(CURSOR_FILE.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {"version": CURSOR_VERSION, "entries": {}}
+    except (OSError, json.JSONDecodeError) as exc:
+        # 不能当成“空队列”继续：下一次任何写入都会把整个队列历史覆盖成空（静默丢数据）。
+        # 写入是原子替换，正常运行不会读到半写文件，走到这里说明文件真的坏了/不可读。
+        raise CursorFormatError(
+            f"{CURSOR_FILE}: 无法读取或不是合法 JSON（{exc}）。队列状态不可信，已拒绝继续；"
+            f"请检查/修复该文件（必要时先备份再删除）") from exc
     return _normalize(d)
 
 
+class CursorFormatError(RuntimeError):
+    """cursor 文件是旧形态（v1 顶层字段 / queue[] / 旧字段名 domain）。不做静默转换。"""
+
+
 def _normalize(d: Dict[str, Any]) -> Dict[str, Any]:
-    """读取时处理两种旧形态，输出恒为 v2（runs[]）。
-
-    不信任 version 标记：在途旧 runner 进程会在 v2 文件上继续写 v1 顶层
-    字段（state/exp_id/pid/heartbeat_ts/...，无 runs[]）。因此每次读取：
-    1) entry 无 runs[]（纯 v1 文件）→ 包成 runs[0]（queue[] 转 queued 项）；
-    2) entry 有 runs[] 但顶层还有 v1 字段（旧进程混写）→ 把顶层状态合并进
-       对应的 runs 项（顶层是旧进程的“当前真相”）。
-    3) entry 带旧字段名 "domain"（改名前写入）→ 迁移为 "platform"
-       （domain/platform 曾是两个语义重复的字段，合并为 platform 一个）。
-    旧进程全部停用后，本函数退化为恒等返回，可删。
-    """
+    """校验 cursor 形状。**不兼容旧形态**：遇到 v1 / domain 直接报错并说明怎么处理，
+    而不是静默转换（转换会掩盖“还有旧进程在写旧格式”这类需要人知道的问题）。"""
     if d.get("version") != CURSOR_VERSION:
-        d["version"] = CURSOR_VERSION
+        raise CursorFormatError(
+            f"{CURSOR_FILE}: version={d.get('version')!r}，只支持 {CURSOR_VERSION}。"
+            f"这是旧格式文件：确认没有任何实验在跑后，备份并删除它（队列历史会丢）再重试")
+    legacy = ("exp_id", "state", "pid", "heartbeat_ts", "claimed_at", "finished_at",
+              "exit_reason", "outcome", "session_id", "agent_tool", "tmux_session", "run_dir")
     for key, e in (d.get("entries") or {}).items():
-        if "domain" in e:
-            e.setdefault("platform", e.pop("domain"))
-        has_runs = isinstance(e.get("runs"), list)
-        has_legacy = e.get("exp_id") is not None or e.get("state") is not None
-        if not has_runs:
-            if not has_legacy:
-                continue
-            # 纯 v1 单条目 → runs[0]
-            now = _now()
-            item = {
-                "exp_id": e.get("exp_id", ""),
-                "state": e.get("state", "queued"),
-                "out_base": e.get("out_base", ""),
-                "run_dir": e.get("run_dir", ""),
-                "config_path": None,
-                "session_id": e.get("session_id", ""),
-                "agent_tool": e.get("agent_tool", ""),
-                "tmux_session": e.get("tmux_session", ""),
-                "pid": e.get("pid"),
-                "claimed_at": e.get("claimed_at"),
-                "heartbeat_ts": e.get("heartbeat_ts"),
-                "progress_ts": None,
-                "progress_detail": "",
-                "launch_pid": None,
-                "launch_ts": None,
-                "submitted_at": e.get("submitted_at")
-                or e.get("enqueued_at") or e.get("claimed_at") or now,
-                "finished_at": e.get("finished_at"),
-                "outcome": e.get("outcome"),
-            }
-            runs = [item]
-            for q in (e.get("queue") or []):
-                if not q.get("exp_id"):
-                    continue
-                runs.append({
-                    "exp_id": q.get("exp_id", ""), "state": "queued",
-                    "out_base": q.get("out_base", ""),
-                    "run_dir": q.get("run_dir", ""), "config_path": None,
-                    "session_id": q.get("session_id", ""),
-                    "agent_tool": q.get("agent_tool", ""),
-                    "tmux_session": q.get("tmux_session", ""), "pid": None,
-                    "claimed_at": None, "heartbeat_ts": None,
-                    "progress_ts": None, "progress_detail": "",
-                    "launch_pid": None, "launch_ts": None,
-                    "submitted_at": q.get("enqueued_at") or now,
-                    "finished_at": None, "outcome": None,
-                })
-            e["runs"] = runs
-            e.pop("queue", None)
-            continue
-        # has_runs：顶层带 v1 残留 → 合并进对应 runs 项（旧进程的顶层即真相）
-        if has_legacy:
-            for r in e["runs"]:
-                if r.get("exp_id") == e.get("exp_id"):
-                    for f in ("state", "pid", "heartbeat_ts", "claimed_at",
-                              "finished_at", "exit_reason", "outcome"):
-                        if e.get(f) is not None:
-                            r[f] = e[f]
-                    break
-            # 合并后清顶层 v1 残留，防止下次重复合并（不删 platform/device）
-            for f in ("exp_id", "state", "pid", "heartbeat_ts",
-                      "claimed_at", "finished_at", "exit_reason", "outcome",
-                      "session_id", "agent_tool", "tmux_session", "run_dir"):
-                e.pop(f, None)
-    return d
-
-
-def migrate_v1_to_v2() -> Dict[str, Any]:
-    """把磁盘旧结构落成 v2 文件（读取时归一化 + 重写）。返回结构供核对。"""
-    d = _read_cursor()
-    _write_cursor(d)
+        if not isinstance(e, dict):
+            raise CursorFormatError(f"{CURSOR_FILE}: entries[{key!r}] 不是对象")
+        old = sorted([f for f in legacy if f in e] + [f for f in ("domain",) if f in e])
+        if old or not isinstance(e.get("runs"), list):
+            raise CursorFormatError(
+                f"{CURSOR_FILE}: entries[{key!r}] 是旧形态（旧字段 {old or '无 runs[]'}）。"
+                f"有旧进程仍在写旧格式，或文件来自旧版本。确认设备上没有 running 的实验，"
+                f"停掉旧进程后备份并修复/删除该条目")
+        if "queue" in e:
+            raise CursorFormatError(
+                f"{CURSOR_FILE}: entries[{key!r}] 含旧字段 queue[]（v1 形态）。删除该键后重试")
     return d
 
 
@@ -194,16 +120,26 @@ def _write_cursor(d: Dict[str, Any]) -> None:
         raise
 
 
-def _write_history(items: List[Dict[str, Any]]) -> None:
-    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+def read_history() -> Dict[str, Any]:
+    """读归档历史（run_cursor_history.json）。不存在 = 还没归档过 = 空；损坏/不可读抛 CursorFormatError。
+
+    此前写历史时 `except … hist = {"archived": []}` 会把损坏的历史静默覆盖成只剩本次归档的条目。"""
     if not HISTORY_FILE.exists():
-        HISTORY_FILE.write_text(json.dumps({"archived": []},
-                                           ensure_ascii=False, indent=1)
-                                + "\n", encoding="utf-8")
+        return {"archived": []}
     try:
         hist = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        hist = {"archived": []}
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CursorFormatError(
+            f"{HISTORY_FILE}: 无法读取或不是合法 JSON（{exc}）。归档已拒绝继续以免覆盖历史；"
+            f"请检查/修复该文件（必要时先备份再删除）") from exc
+    if not isinstance(hist, dict) or not isinstance(hist.get("archived", []), list):
+        raise CursorFormatError(f"{HISTORY_FILE}: 形状不对，应为 {{\"archived\": [...]}}")
+    return hist
+
+
+def _write_history(items: List[Dict[str, Any]]) -> None:
+    HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    hist = read_history()      # 损坏/不可读会抛 CursorFormatError，而不是静默覆盖整个历史
     hist.setdefault("archived", []).extend(items)
     fd, tmp = tempfile.mkstemp(dir=str(HISTORY_FILE.parent), suffix=".tmp")
     try:

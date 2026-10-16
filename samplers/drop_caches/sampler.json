@@ -1,0 +1,10 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "启动时 sync 并 drop_caches（改变设备内存状态！）",
+  "source": {
+    "cmd": "sync; echo 3 > /proc/sys/vm/drop_caches",
+    "stage": "start",
+    "output": "drop_caches.txt"
+  }
+}

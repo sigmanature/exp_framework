@@ -56,7 +56,7 @@ One concrete example on Pixel 6 test devices is:
 - `/sys/fs/ext4/dm-3/max_folio_order_cap`
 
 Plain `adb shell su -c 'echo 2 > ...'` may fail with `Permission denied`, while a TTY-backed call succeeds.
-If that happens, prefer the TTY pattern documented below (or the skill's `adb_utils.adb_shell(..., tty=True)` helper).
+If that happens, prefer the TTY pattern documented below (or the skill's `transport.shell(..., tty=True)` helper with the adb transport).
 
 ### 3) `run-as <package>` (no root, app-private files)
 If the app is debuggable, `run-as` can read `/data/data/<pkg>/...`.

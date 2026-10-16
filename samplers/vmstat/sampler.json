@@ -1,0 +1,22 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "/proc/vmstat 周期采样（起止快照与指标推导由内置 vmstat_snapshot 采样器负责，共用本键）",
+  "source": {
+    "read": "/proc/vmstat",
+    "output": "vmstat_samples.csv"
+  },
+  "params": {
+    "interval_s": {
+      "type": "integer",
+      "description": "采样间隔（秒）；不写则继承 sample_config.cycle_sample.interval_s"
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "vmstat 字段名"
+    }
+  }
+}

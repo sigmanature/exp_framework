@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Dict, Any, List
 import threading
 
+from exp_framework.experiment.declared import Declared
+
 REGISTRY: Dict[str, type] = {}
 
 
@@ -18,6 +20,7 @@ def register(name: str):
     """类装饰器：把后端类注册到 REGISTRY，name 即 config 中 backend.name。"""
     def deco(cls):
         cls.name = name
+        cls._declare(f"backend {name!r}")
         REGISTRY[name] = cls
         return cls
     return deco
@@ -35,8 +38,18 @@ def create_experiment(name: str, backend_config: Dict[str, Any],
                           stop_event)
 
 
-class Experiment(ABC):
-    """实验后端基类。框架流程：prepare -> sample_start -> run -> sample_end。"""
+class Experiment(Declared, ABC):
+    """实验后端基类。框架流程：prepare -> sample_start -> run -> sample_end。
+
+    `params`（类属性，见 declared.Declared）声明后端的参数（config.backend.config 下的键）：
+    声明了 → 校验 + 默认值由框架合并进 self.backend_config；没声明 → 不校验、原样透传。
+    后端自己的产物目录是 `<运行目录>/<后端名>/`（self.work_dir），其下文件默认归 result；
+    `outputs` 里更具体的声明（比如该目录下的脚本、日志）优先。
+    """
+
+    @classmethod
+    def declared_outputs(cls) -> Dict[str, str]:
+        return {f"{cls.name}/*": "result", **super().declared_outputs()}
 
     name: str = ""
 
@@ -44,7 +57,9 @@ class Experiment(ABC):
                  global_config: Dict[str, Any],
                  serial: str, out_dir: Path,
                  stop_event: threading.Event):
-        self.backend_config = backend_config   # config["backend"]["config"]
+        defaults = self.param_defaults()
+        # config["backend"]["config"]；声明过默认值的键在用户没写时由框架补上
+        self.backend_config = {**defaults, **backend_config} if defaults else backend_config
         self.global_config = global_config     # config 顶层（采样/全局参数）
         self.serial = serial
         self.out_dir = out_dir                 # 实验输出目录

@@ -1,0 +1,10 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "kswapd_balance_compaction_hits 仅结束时读一次（旧版 patch_hits 写法，输出 patch_hits.txt）",
+  "source": {
+    "cmd": "cat /proc/sys/vm/kswapd_balance_compaction_hits",
+    "stage": "stop",
+    "output": "patch_hits.txt"
+  }
+}

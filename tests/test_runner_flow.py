@@ -4,12 +4,15 @@
 - rounds=1/3 与 precondition once/per_round 的调用次数
 - 任何终态（正常/失败/占用）都经 _finish_with_lock 收尾：
   锁只在此释放，manifest 终态只在此写出
+- 生命周期出错语义：无锁阶段（_plan）出错快速返回，配置类错误拒绝队列项且
+  不占锁；认领之后任何出错都保证放锁
 """
 from __future__ import annotations
 
-import argparse
 import contextlib
+import copy
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -21,19 +24,27 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 import sys
 sys.path.insert(0, str(SRC))
 
+from exp_framework.experiment import runner
 from exp_framework.experiment.runner import run_with_config
+from exp_framework.experiment.validation import ConfigError
+
+CLAIM_KEY = "pixel:SERIAL"
 
 
 class FakeSession:
     def __init__(self):
         self.sampling_result = {"samples": 1, "errors": 0}
         self.crash_event = threading.Event()
+        self.errors = []
+        self.samplers = []          # 与真 SampleSession 一致：已启动的采样器
 
 
 class FakePlatform:
     def __init__(self):
         self.prepare_calls = 0
         self.teardown_calls = 0
+        self.teardown_exc = None
+        self.residuals = []
 
     def prepare_device(self):
         self.prepare_calls += 1
@@ -41,9 +52,11 @@ class FakePlatform:
 
     def teardown(self):
         self.teardown_calls += 1
+        if self.teardown_exc:
+            raise self.teardown_exc
 
     def device_residuals(self, serial):
-        return []
+        return list(self.residuals)
 
 
 class FakeBackend:
@@ -53,6 +66,8 @@ class FakeBackend:
         self.precondition_calls = 0
         self.run_calls = 0
         self.cleanup_calls = 0
+        self.cleanup_exc = None
+        self.residual_exc = None
         self.fail_on_round_2 = False
 
     def prepare(self):
@@ -77,24 +92,30 @@ class FakeBackend:
 
     def cleanup(self):
         self.cleanup_calls += 1
+        if self.cleanup_exc:
+            raise self.cleanup_exc
+
+    def device_residuals(self, serial):
+        if self.residual_exc:
+            raise self.residual_exc
+        return []
 
 
-def _args() -> argparse.Namespace:
-    return argparse.Namespace(
-        rounds=None, precondition_mode=None, counters="", interval_s=60,
-        no_crash_detect=True, clear_logcat=False, post_prepare_cmd=None,
-        post_workload_cmd=None, exp_name=None, claim_key="pixel:SERIAL",
-        from_config=None)
+def _peek_item(launch_pid=None, exp_id="exp-test") -> dict:
+    """调度器盖过印记的队首项（launch_pid 默认 = 本进程，即"属于本 runner"）。"""
+    return {"exp_id": exp_id, "state": "queued", "out_base": "/unused",
+            "run_dir": "", "config_path": "/specs/exp-test.json",
+            "launch_pid": os.getpid() if launch_pid is None else launch_pid}
 
 
 def _input_cfg(rounds=None, precond_mode=None):
-    cfg = {"exp_ctx": {"exp_name": "t", "domain": "pixel"},
+    cfg = {"exp_ctx": {"exp_name": "t", "platform": "pixel"},
            "backend": {"name": "fake", "config": {}}}
     if rounds is not None:
         cfg["rounds"] = rounds
     if precond_mode is not None:
         cfg["precondition"] = {"mode": precond_mode}
-    return {"config": cfg, "sample_config": {}}
+    return {"config_version": 2, "config": cfg, "sample_config": {}}
 
 
 class TestRunnerFlow(unittest.TestCase):
@@ -103,21 +124,30 @@ class TestRunnerFlow(unittest.TestCase):
         self.platform = FakePlatform()
         self.releases = []          # (state, reason) exp_lock_release 记录
         self.tmpdir = tempfile.mkdtemp(prefix="expf_flow_")
+        self.cfg = _input_cfg()     # load_config 返回其深拷贝（runner 会注入 serial）
+        self.peek = _peek_item()
+        self.claim_calls = 0        # 认领发生次数（0 = 从未占过锁）
 
     def tearDown(self):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _patches(self):
+        def _claim(d, s, stamp):
+            self.claim_calls += 1
+            return ("running",
+                    {"exp_id": "exp-test", "out_base": str(self.tmpdir),
+                     "run_dir": f"{self.tmpdir}/exp-test",
+                     "config_path": "/specs/exp-test.json"})
         return [
-            mock.patch("exp_framework.experiment.session.exp_lock_claim_head_stamped",
-                       side_effect=lambda d, s, stamp: (
-                           "running",
-                           {"exp_id": "exp-test", "out_base": str(
-                               self.tmpdir),
-                            "run_dir": f"{self.tmpdir}/exp-test",
-                            "config_path": "/specs/exp-test.json"})),
-            mock.patch("exp_framework.experiment.runner._load_input_config",
-                       return_value=_input_cfg()),
+            mock.patch("exp_framework.experiment.session."
+                       "exp_lock_claim_head_stamped", side_effect=_claim),
+            mock.patch("exp_framework.experiment.runner.exp_lock_peek",
+                       side_effect=lambda p, d: self.peek),
+            mock.patch("exp_framework.experiment.runner.load_config",
+                       side_effect=lambda path: copy.deepcopy(self.cfg)),
+            mock.patch.dict(
+                "exp_framework.experiment.experiment.REGISTRY", {"fake": object}),
+            mock.patch("exp_framework.experiment.runner.sample_cleanup_remote"),
             mock.patch("exp_framework.experiment.session.exp_lock_heartbeat",
                        return_value="ok"),
             mock.patch("exp_framework.experiment.session.exp_lock_progress",
@@ -127,7 +157,8 @@ class TestRunnerFlow(unittest.TestCase):
             mock.patch("exp_framework.experiment.session.exp_lock_release",
                        side_effect=lambda d, s, e, st, outcome=None:
                        self.releases.append((st, outcome)) or f"ok:{st}"),
-            mock.patch("exp_framework.utils.adb_utils.ensure_privilege"),
+            mock.patch("exp_framework.transport.adb.AdbTransport.ensure_available"),   # 不依赖本机装了 adb
+            mock.patch("exp_framework.transport.ensure_privilege"),
             mock.patch("exp_framework.experiment.runner._device_online",
                        return_value=True),
             mock.patch("exp_framework.experiment.runner._device_residual_check",
@@ -141,12 +172,13 @@ class TestRunnerFlow(unittest.TestCase):
             mock.patch("exp_framework.experiment.runner.sample_end"),
         ]
 
-    def _run(self, input_cfg, extra_patches=()):
+    def _run(self, input_cfg, extra_patches=(), stop_event=None):
+        self.cfg = input_cfg
         with contextlib.ExitStack() as stack:
             for p in list(self._patches()) + list(extra_patches):
                 stack.enter_context(p)
-            return run_with_config("SERIAL", Path(self.tmpdir), input_cfg,
-                                   _args(), threading.Event())
+            return run_with_config("SERIAL", CLAIM_KEY,
+                                   stop_event or threading.Event())
 
     def _final_manifest(self) -> dict:
         """读实验根目录（唯一子目录）下的最终 run_manifest.json。"""
@@ -182,7 +214,7 @@ class TestRunnerFlow(unittest.TestCase):
         self.assertIn("fragment", manifest)
 
     def test_precondition_per_round(self):
-        manifest = self._run(_input_cfg(rounds=3, precond_mode="per_round"))
+        self._run(_input_cfg(rounds=3, precond_mode="per_round"))
         self.assertEqual(self.backend.precondition_calls, 3)
         self.assertEqual(self.backend.run_calls, 3)
 
@@ -194,8 +226,9 @@ class TestRunnerFlow(unittest.TestCase):
             side_effect=lambda serial, **kw:
             self.reboots.append(serial) or {"booted": True})]
         manifest = self._run({
+            "config_version": 2,
             "config": {
-                "exp_ctx": {"exp_name": "t", "domain": "pixel"},
+                "exp_ctx": {"exp_name": "t", "platform": "pixel"},
                 "backend": {"name": "fake", "config": {}},
                 "precondition": {"mode": "once", "restart": True},
             },
@@ -225,11 +258,7 @@ class TestRunnerFlow(unittest.TestCase):
             ev.set()
             return orig_run()
         self.backend.run = run_and_stop
-        with contextlib.ExitStack() as stack:
-            for p in self._patches():
-                stack.enter_context(p)
-            run_with_config("SERIAL", Path(self.tmpdir), _input_cfg(),
-                            _args(), ev)
+        self._run(_input_cfg(), stop_event=ev)
         self.assertEqual(self.releases[-1][0], "stopped")
         self.assertEqual(self._final_manifest()["status"], "stopped")
 
@@ -257,11 +286,262 @@ class TestRunnerFlow(unittest.TestCase):
                 "exp_framework.experiment.session.exp_lock_claim_head_stamped",
                 return_value=("rejected:no-queued", None)))
             with self.assertRaises(RuntimeError):
-                run_with_config("SERIAL", Path(self.tmpdir), None,
-                                _args(), threading.Event())
+                run_with_config("SERIAL", CLAIM_KEY, threading.Event())
         # 未被拒绝的 claim 上锁不放 -> 不调用 release/cleanup
         self.assertEqual(self.releases, [])
         self.assertEqual(self.backend.cleanup_calls, 0)
+
+    # ---------------- 生命周期出错语义（无锁快速返回 / 认领后必放锁）----------------
+
+    def _run_expect(self, input_cfg, exc_type, **kw):
+        with self.assertRaises(exc_type):
+            self._run(input_cfg, **kw)
+
+    def test_invalid_config_rejected_before_claim(self):
+        """rounds=0 是配置错误：无锁阶段拒绝队列项（config_invalid），
+        从未认领、从未创建后端/平台——这是"认领后到 try 之前"那个洞的回归。"""
+        self._run_expect(_input_cfg(rounds=0), ConfigError)
+        self.assertEqual(self.claim_calls, 0, "配置错误不应认领锁")
+        self.assertEqual(len(self.releases), 1)
+        state, outcome = self.releases[0]
+        self.assertEqual(state, "failed")
+        self.assertEqual(outcome["reason_code"], "config_invalid")
+        self.assertIn("rounds", outcome["reason_detail"])
+        self.assertEqual(self.backend.run_calls, 0)
+        self.assertEqual(self.backend.cleanup_calls, 0)
+        self.assertEqual(self.platform.prepare_calls, 0)
+
+    def test_invalid_precondition_mode_rejected_before_claim(self):
+        self._run_expect(_input_cfg(precond_mode="bogus"), ConfigError)
+        self.assertEqual(self.claim_calls, 0)
+        self.assertEqual(self.releases[0][1]["reason_code"], "config_invalid")
+
+    def test_unregistered_backend_rejected_before_claim(self):
+        cfg = _input_cfg()
+        cfg["config"]["backend"]["name"] = "no_such_backend"
+        self._run_expect(cfg, ConfigError)
+        self.assertEqual(self.claim_calls, 0)
+        self.assertEqual(self.releases[0][1]["reason_code"], "config_invalid")
+
+    def test_unreadable_config_rejected_before_claim(self):
+        """spec 文件读不到 / JSON 损坏：同样是无锁阶段拒绝。"""
+        for err in (FileNotFoundError("no spec"),
+                    json.JSONDecodeError("bad json", "{", 0)):
+            self.releases.clear()
+            with self.subTest(err=type(err).__name__):
+                extra = [mock.patch(
+                    "exp_framework.experiment.runner.load_config",
+                    side_effect=err)]
+                with self.assertRaises(ConfigError):
+                    self._run(_input_cfg(), extra_patches=extra)
+                self.assertEqual(self.releases[0][1]["reason_code"],
+                                 "config_invalid")
+
+    def test_reject_only_items_stamped_for_this_process(self):
+        """手动误起的 runner（队首印记不是本进程）不能替别人拒绝队首项。"""
+        self.peek = _peek_item(launch_pid=os.getpid() + 1)
+        self._run_expect(_input_cfg(rounds=0), ConfigError)
+        self.assertEqual(self.releases, [])
+        self.assertEqual(self.claim_calls, 0)
+
+    def test_no_queued_head_raises_without_claim(self):
+        self.peek = None
+        self._run_expect(_input_cfg(), RuntimeError)
+        self.assertEqual(self.claim_calls, 0)
+        self.assertEqual(self.releases, [])
+
+    def test_failure_right_after_claim_still_releases(self):
+        """认领后的第一步就失败（队首在 peek 与认领之间变了）：锁仍被放掉。"""
+        self.peek = _peek_item(exp_id="someone-else")
+        self._run_expect(_input_cfg(), RuntimeError)
+        self.assertEqual(self.claim_calls, 1)
+        self.assertEqual(self.releases[-1][0], "failed")
+        self.assertEqual(self.backend.run_calls, 0)
+
+    def test_failure_creating_backend_still_releases(self):
+        """create_experiment 抛异常（backend 对象从未创建）：锁放掉，且不炸 cleanup。"""
+        extra = [mock.patch(
+            "exp_framework.experiment.runner.create_experiment",
+            side_effect=RuntimeError("cannot create"))]
+        with self.assertRaises(RuntimeError):
+            self._run(_input_cfg(), extra_patches=extra)
+        self.assertEqual(self.releases[-1][0], "failed")
+        self.assertEqual(self.backend.cleanup_calls, 0)
+
+    def test_finish_crash_still_forces_release(self):
+        """收尾函数自己崩了：最外层兜底强制放锁（游标不能卡 running）。"""
+        extra = [mock.patch(
+            "exp_framework.experiment.runner._finish_with_lock",
+            side_effect=RuntimeError("finish exploded"))]
+        self._run(_input_cfg(), extra_patches=extra)
+        self.assertEqual(self.releases[-1][0], "failed")
+
+    def test_device_cleanup_before_finish_on_exception(self):
+        """异常路径：设备端遗留要在残留检查（_finish_with_lock）之前先停。"""
+        order = []
+        extra = [
+            mock.patch("exp_framework.experiment.runner.device_cleanup",
+                       side_effect=lambda *a, **k: order.append("cleanup")),
+            mock.patch("exp_framework.experiment.runner._finish_with_lock",
+                       side_effect=lambda *a, **k: order.append("finish")),
+        ]
+        self.backend.fail_on_round_2 = True
+        with self.assertRaises(RuntimeError):
+            self._run(_input_cfg(rounds=3), extra_patches=extra)
+        self.assertEqual(order, ["cleanup", "finish"])
+
+    def test_normal_run_does_not_call_device_cleanup(self):
+        extra = [mock.patch("exp_framework.experiment.runner.device_cleanup")]
+        with contextlib.ExitStack() as stack:
+            mocks = [stack.enter_context(p) for p in extra]
+            self._run(_input_cfg())
+        mocks[0].assert_not_called()
+
+    def test_live_holder_cleared_after_run(self):
+        self._run(_input_cfg())
+        self.assertIsNone(runner._LIVE.session)
+        self.assertIsNone(runner._LIVE.backend)
+
+    def test_serial_injected_into_exp_ctx(self):
+        """verify 系列从 exp_ctx.serial 读设备号：以 runner 参数为准注入。"""
+        manifest = self._run(_input_cfg())
+        self.assertEqual(manifest["config"]["exp_ctx"]["serial"], "SERIAL")
+
+    # ---------------- 实际采了什么写进 manifest ----------------
+
+    def _manifest_with_samplers(self, names, sampling_enabled=True):
+        sess = FakeSession()
+        sess.samplers = [mock.Mock(**{"name": n}) for n in names]
+        for m, n in zip(sess.samplers, names):
+            m.name = n
+        cfg = _input_cfg()
+        if not sampling_enabled:
+            cfg["sample_config"] = {"enabled": False}
+        patch = mock.patch("exp_framework.experiment.runner.sample_start", return_value=sess)
+        return self._run(cfg, extra_patches=[patch])
+
+    def test_manifest_records_started_samplers_and_crash_detection_on(self):
+        m = self._manifest_with_samplers(["tasktime", "vmstat_snapshot", "logcat"])
+        self.assertEqual(m["rounds"][0].get("samplers"), None)          # 回合摘要不重复存
+        fm = self._final_manifest()
+        self.assertEqual(fm["samplers"], ["tasktime", "vmstat_snapshot", "logcat"])
+        self.assertEqual(fm["crash_detection"], "enabled")
+
+    def test_manifest_crash_detection_off_without_target_packages(self):
+        self._manifest_with_samplers(["vmstat_snapshot"])
+        fm = self._final_manifest()
+        self.assertEqual(fm["samplers"], ["vmstat_snapshot"])
+        self.assertEqual(fm["crash_detection"], "disabled: 后端没有目标包")
+
+    def test_manifest_records_sampling_switched_off(self):
+        self._manifest_with_samplers([], sampling_enabled=False)
+        fm = self._final_manifest()
+        self.assertEqual(fm["samplers"], [])
+        self.assertEqual(fm["crash_detection"], "disabled: sample_config.enabled=false")
+        self.assertEqual(fm["sampling"], "disabled")
+
+    # ---------------- 产物索引 artifacts.json ----------------
+
+    def _run_dir(self) -> Path:
+        dirs = [p for p in Path(self.tmpdir).iterdir() if p.is_dir()]
+        self.assertEqual(len(dirs), 1)
+        return dirs[0]
+
+    def test_run_ends_with_an_artifact_index_that_lists_the_final_state_files(self):
+        self._run(_input_cfg())
+        run_dir = self._run_dir()
+        idx = json.loads((run_dir / "artifacts.json").read_text("utf-8"))
+        by = {f["path"]: f for f in idx["files"]}
+        self.assertEqual(idx["version"], 1)
+        for rel, role in (("run_manifest.json", "config"), ("state/exit_code", "evidence"),
+                          ("state/outcome.json", "evidence"), ("state/stop_reason.json", "evidence")):
+            self.assertIn(rel, by, "索引是最后写的，终态文件都要在里面")
+            self.assertEqual((by[rel]["role"], by[rel]["producer"]), (role, "framework"))
+        on_disk = sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*") if p.is_file())
+        self.assertEqual(sorted([*by, "artifacts.json"]), sorted(on_disk), "索引与磁盘上的文件逐个一致")
+        self.assertGreaterEqual((run_dir / "artifacts.json").stat().st_mtime_ns,
+                                (run_dir / "state" / "outcome.json").stat().st_mtime_ns)
+
+    def test_index_is_written_for_a_failed_run_too(self):
+        self.backend.fail_on_round_2 = True
+        with self.assertRaises(Exception):
+            self._run(_input_cfg(rounds=3))
+        idx = json.loads((self._run_dir() / "artifacts.json").read_text("utf-8"))
+        self.assertIn("state/outcome.json", {f["path"] for f in idx["files"]})
+
+    def test_a_failing_index_write_never_changes_the_run_outcome(self):
+        import io
+        buf = io.StringIO()
+        extra = [mock.patch("exp_framework.experiment.artifacts.write_index", side_effect=OSError("disk full"))]
+        with contextlib.redirect_stderr(buf):
+            manifest = self._run(_input_cfg(), extra_patches=extra)
+        self.assertEqual(manifest["status"], "finished")
+        self.assertEqual([r[0] for r in self.releases], ["done"])
+        self.assertFalse((self._run_dir() / "artifacts.json").exists())
+        self.assertIn("收尾告警: artifacts.json: OSError: disk full", buf.getvalue(), "失败要当告警说出来")
+        self.assertNotIn("close_session crashed", buf.getvalue(), "是软告警，不能把收尾搞成崩溃")
+
+    def test_unclaimed_files_are_called_out_on_stderr(self):
+        import io
+        buf = io.StringIO()
+
+        def _stray(*a, **k):
+            (self._run_dir() / "stray_file.dat").write_text("x")
+            return FakeSession()
+        extra = [mock.patch("exp_framework.experiment.runner.sample_start", side_effect=_stray)]
+        with contextlib.redirect_stderr(buf):
+            self._run(_input_cfg(), extra_patches=extra)
+        self.assertIn("没有声明者", buf.getvalue())
+        self.assertIn("stray_file.dat", buf.getvalue())
+
+    # ---------------- 收尾错误作为数据（safe_call）----------------
+
+    def test_cleanup_failure_marks_cleanup_failed_and_records_errors(self):
+        self.backend.cleanup_exc = RuntimeError("boom")
+        marked = []
+        extra = [mock.patch(
+            "exp_framework.experiment.session.exp_lock_mark_cleanup_failed",
+            side_effect=lambda d, s, e, reason: marked.append(reason) or "ok")]
+        self._run(_input_cfg(), extra_patches=extra)
+        self.assertEqual(self.releases, [], "清理失败不放锁，只标 cleanup_failed")
+        self.assertEqual(len(marked), 1)
+        self.assertIn("backend.cleanup: RuntimeError: boom", marked[0])
+        final = self._final_manifest()
+        self.assertEqual(final["cleanup_errors"],
+                         ["backend.cleanup: RuntimeError: boom"])
+
+    def test_teardown_failure_does_not_skip_backend_cleanup_and_vice_versa(self):
+        self.backend.cleanup_exc = RuntimeError("c")
+        self.platform.teardown_exc = OSError("t")
+        extra = [mock.patch(
+            "exp_framework.experiment.session.exp_lock_mark_cleanup_failed",
+            return_value="ok")]
+        self._run(_input_cfg(), extra_patches=extra)
+        self.assertEqual(self.backend.cleanup_calls, 1)
+        self.assertEqual(self.platform.teardown_calls, 1)
+        errs = self._final_manifest()["cleanup_errors"]
+        self.assertEqual(len(errs), 2)
+        self.assertTrue(errs[0].startswith("backend.cleanup: RuntimeError"))
+        self.assertTrue(errs[1].startswith("platform.teardown: OSError"))
+
+    def test_clean_run_has_no_cleanup_errors_key(self):
+        self._run(_input_cfg())
+        self.assertNotIn("cleanup_errors", self._final_manifest())
+
+    def test_residuals_are_collected_and_a_failing_layer_is_data(self):
+        """_device_residual_check：某一层检查抛异常→记成数据，其余层照常合并。"""
+        self.backend.residual_exc = RuntimeError("probe failed")
+        self.platform.residuals = ["cvd still up"]
+        with mock.patch("exp_framework.experiment.runner."
+                        "sample_device_residuals",
+                        return_value=["trace probe 残留"]):
+            problems = runner._device_residual_check(
+                "SERIAL", self.backend, self.platform)
+        # 顺序 = sample → backend → platform；backend 层的失败是数据，不阻断 platform 层
+        self.assertEqual(problems, [
+            "trace probe 残留",
+            "backend residual check: RuntimeError: probe failed",
+            "cvd still up"])
 
 
 if __name__ == "__main__":

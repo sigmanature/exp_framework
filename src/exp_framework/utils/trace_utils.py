@@ -16,19 +16,31 @@ Design (aligned with the frag20ms probe pattern):
 """
 from __future__ import annotations
 
-import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-from exp_framework.utils import adb_utils
+from exp_framework import transport
 
-PROBE_DIR = "/data/local/tmp/trace_capture"
-PROBE_SCRIPT = f"{PROBE_DIR}/probe.sh"
-STOP_FILE = f"{PROBE_DIR}/stop"
-HEARTBEAT_FILE = f"{PROBE_DIR}/heartbeat"
+
+
+def probe_dir(serial: str) -> str:
+    """设备侧放 trace 探针脚本/抓取结果的目录：传输的暂存目录下的 trace_capture/。"""
+    return f"{transport.scratch_dir(serial)}/trace_capture"
+
+
+def _probe_script(serial: str) -> str:
+    return f"{probe_dir(serial)}/probe.sh"
+
+
+def _stop_file(serial: str) -> str:
+    return f"{probe_dir(serial)}/stop"
+
+
+def _heartbeat_file(serial: str) -> str:
+    return f"{probe_dir(serial)}/heartbeat"
 HEARTBEAT_INTERVAL_S = 30
 HEARTBEAT_TTL_S = 60
 TRACE_ROOT = "/sys/kernel/tracing"
@@ -47,8 +59,7 @@ def _adb(serial: str, cmd: str, timeout_s: int = 30, retries: int = 3) -> str:
     returned immediately (no blind retries)."""
     last = ""
     for attempt in range(max(1, retries)):
-        cp = subprocess.run(["adb", "-s", serial, "shell", cmd],
-                            capture_output=True, text=True, timeout=timeout_s)
+        cp = transport.run(serial, cmd, timeout_s=timeout_s)
         if cp.returncode == 0:
             return (cp.stdout or "") + (cp.stderr or "")
         last = (cp.stdout or "") + (cp.stderr or "")
@@ -57,14 +68,12 @@ def _adb(serial: str, cmd: str, timeout_s: int = 30, retries: int = 3) -> str:
 
 
 def _adb_ok(serial: str, cmd: str, timeout_s: int = 30) -> bool:
-    cp = subprocess.run(["adb", "-s", serial, "shell", cmd],
-                        capture_output=True, text=True, timeout=timeout_s)
-    return cp.returncode == 0
+    return transport.run(serial, cmd, timeout_s=timeout_s).returncode == 0
 
 
 def _adb_root(serial: str, cmd: str, timeout_s: int = 30) -> str:
-    """权限命令（root/su 自动），见 adb_utils.adb_shell_root。"""
-    return adb_utils.adb_shell_root(serial, cmd, timeout_s=timeout_s, check=False)
+    """权限命令（root/su 自动），见 transport.shell_root。"""
+    return transport.shell_root(serial, cmd, timeout_s=timeout_s, check=False)
 
 
 def base_path(instance: Optional[str]) -> str:
@@ -177,10 +186,6 @@ def create_instance(serial: str, name: str) -> None:
     _adb_root(serial, f"mkdir -p {TRACE_ROOT}/instances/{name}")
 
 
-def remove_instance(serial: str, name: str) -> None:
-    _adb_root(serial, f"rmdir {TRACE_ROOT}/instances/{name}")
-
-
 # ------------------------------------------------------------- probe lifecycle
 
 def deploy_trace_probe(serial: str, captures: Sequence[Dict]) -> None:
@@ -188,7 +193,7 @@ def deploy_trace_probe(serial: str, captures: Sequence[Dict]) -> None:
     reader_lines: List[str] = []
     for cap in captures:
         name = cap.get("name") or MAIN_NAME
-        out = f"{PROBE_DIR}/{name}.trace"
+        out = f"{probe_dir(serial)}/{name}.trace"
         if name == MAIN_NAME:
             base = TRACE_ROOT
         else:
@@ -196,14 +201,14 @@ def deploy_trace_probe(serial: str, captures: Sequence[Dict]) -> None:
         reader_lines.append(
             f"( while [ ! -e \"$STOP\" ]; do "
             f"timeout 2 cat {base}/trace_pipe >> {out}; done ) &")
-        reader_lines.append(f"echo $! >> {PROBE_DIR}/readers.pid")
+        reader_lines.append(f"echo $! >> {probe_dir(serial)}/readers.pid")
     readers = "\n".join(reader_lines)
     script = f"""#!/system/bin/sh
 # auto-generated trace capture probe (parallel per-buffer readers)
-PROBE_DIR={PROBE_DIR}
-STOP={STOP_FILE}
-HB={HEARTBEAT_FILE}
-rm -f "$STOP" {PROBE_DIR}/readers.pid
+PROBE_DIR={probe_dir(serial)}
+STOP={_stop_file(serial)}
+HB={_heartbeat_file(serial)}
+rm -f "$STOP" {probe_dir(serial)}/readers.pid
 touch "$HB"
 {readers}
 # exit on STOP marker, or on stale heartbeat (host died / host aborted):
@@ -217,13 +222,11 @@ while [ ! -e "$STOP" ]; do
 done
 """
     Path("/tmp/opencode/trace_probe_gen.sh").write_text(script, encoding="utf-8")
-    _adb_root(serial, f"mkdir -p {PROBE_DIR}; chmod 777 {PROBE_DIR}")
-    cp = subprocess.run(["adb", "-s", serial, "push",
-                         "/tmp/opencode/trace_probe_gen.sh", PROBE_SCRIPT],
-                        capture_output=True, text=True, timeout=60)
+    _adb_root(serial, f"mkdir -p {probe_dir(serial)}; chmod 777 {probe_dir(serial)}")
+    cp = transport.push(serial, "/tmp/opencode/trace_probe_gen.sh", _probe_script(serial), timeout_s=60)
     if cp.returncode != 0:
         raise RuntimeError(f"trace probe push failed: {cp.stderr}")
-    _adb_root(serial, f"chmod 755 {PROBE_SCRIPT}")
+    _adb_root(serial, f"chmod 755 {_probe_script(serial)}")
 
 
 def _heartbeat_loop(serial: str) -> None:
@@ -231,7 +234,7 @@ def _heartbeat_loop(serial: str) -> None:
     HEARTBEAT_INTERVAL_S. Dies with the host process (daemon thread); if the
     host is killed/aborted the probe self-exits after HEARTBEAT_TTL_S."""
     while not _heartbeat_stop.wait(HEARTBEAT_INTERVAL_S):
-        _adb_root(serial, f"touch {HEARTBEAT_FILE}", timeout_s=15)
+        _adb_root(serial, f"touch {_heartbeat_file(serial)}", timeout_s=15)
 
 
 def start_trace_probe(serial: str, captures: Sequence[Dict],
@@ -250,7 +253,7 @@ def start_trace_probe(serial: str, captures: Sequence[Dict],
         reset_buffer(serial, name)
         set_trace_clock_mono(serial, name)
         # drop stale device-side output from previous runs (probe appends)
-        _adb_root(serial, f"rm -f {PROBE_DIR}/{name}.trace")
+        _adb_root(serial, f"rm -f {probe_dir(serial)}/{name}.trace")
         if stacktrace and kb < STACKTRACE_MIN_BUFFER_KB:
             print(f"[trace] capture {name!r}: stacktrace=on with "
                   f"buffer_kb={kb} (< {STACKTRACE_MIN_BUFFER_KB}); "
@@ -275,7 +278,7 @@ def start_trace_probe(serial: str, captures: Sequence[Dict],
         set_buffer_kb(serial, name, kb)
         tracing_on(serial, name, True)
     try:
-        _adb_root(serial, f"(setsid sh {PROBE_SCRIPT} </dev/null >/dev/null 2>&1 &)")
+        _adb_root(serial, f"(setsid sh {_probe_script(serial)} </dev/null >/dev/null 2>&1 &)")
         _heartbeat_stop = threading.Event()
         _heartbeat_thread = threading.Thread(
             target=_heartbeat_loop, args=(serial,), daemon=True)
@@ -285,7 +288,7 @@ def start_trace_probe(serial: str, captures: Sequence[Dict],
             ready = True
             for cap in captures:
                 name = cap.get("name") or MAIN_NAME
-                if not _adb_ok(serial, f"test -f {PROBE_DIR}/{name}.trace",
+                if not _adb_ok(serial, f"test -f {probe_dir(serial)}/{name}.trace",
                                timeout_s=10):
                     ready = False
                     break
@@ -293,14 +296,14 @@ def start_trace_probe(serial: str, captures: Sequence[Dict],
                 return
             time.sleep(1)
         raise RuntimeError("trace probe did not become ready "
-                           f"(expected files under {PROBE_DIR})")
+                           f"(expected files under {probe_dir(serial)})")
     except Exception:
         _stop_heartbeat()
         # stop the probe that may already be running, wait for its self-exit
         # (bounded reads), then remove marker files so no state is left over
-        _adb_root(serial, f"touch {STOP_FILE}", timeout_s=15)
+        _adb_root(serial, f"touch {_stop_file(serial)}", timeout_s=15)
         time.sleep(3)
-        _adb_root(serial, f"rm -f {STOP_FILE} {PROBE_DIR}/readers.pid",
+        _adb_root(serial, f"rm -f {_stop_file(serial)} {probe_dir(serial)}/readers.pid",
                   timeout_s=15)
         raise
 
@@ -318,7 +321,7 @@ def stop_trace_probe(serial: str, captures: Sequence[Dict], out_dir: Path,
     """Stop readers: STOP marker + tracing off (stops new events). Readers use
     bounded reads and exit by themselves within ~2s of the marker appearing."""
     _stop_heartbeat()
-    _adb_root(serial, f"touch {STOP_FILE}")
+    _adb_root(serial, f"touch {_stop_file(serial)}")
     # stop new events; readers drain remaining data within their bounded reads
     tracing_on(serial, None, False)
     for cap in captures:
@@ -343,7 +346,7 @@ def stop_trace_probe(serial: str, captures: Sequence[Dict], out_dir: Path,
     deadline = time.monotonic() + wait_timeout_s
     while time.monotonic() < deadline:
         alive = False
-        for pid_line in _adb_root(serial, f"cat {PROBE_DIR}/readers.pid 2>/dev/null",
+        for pid_line in _adb_root(serial, f"cat {probe_dir(serial)}/readers.pid 2>/dev/null",
                                    timeout_s=10).split():
             if pid_line.isdigit() and _adb_ok(serial, f"kill -0 {pid_line}",
                                               timeout_s=10):
@@ -354,11 +357,10 @@ def stop_trace_probe(serial: str, captures: Sequence[Dict], out_dir: Path,
         time.sleep(1)
     for cap in captures:
         name = cap.get("name") or MAIN_NAME
-        remote = f"{PROBE_DIR}/{name}.trace"
+        remote = f"{probe_dir(serial)}/{name}.trace"
         local = out_dir / f"trace_{name}.txt"
-        subprocess.run(["adb", "-s", serial, "pull", remote, str(local)],
-                       capture_output=True, timeout=60)
-    _adb_root(serial, f"rm -f {STOP_FILE} {PROBE_DIR}/readers.pid")
+        transport.pull(serial, remote, local, timeout_s=60)
+    _adb_root(serial, f"rm -f {_stop_file(serial)} {probe_dir(serial)}/readers.pid")
 
 
 # ------------------------------------------------------------------ gate 预检

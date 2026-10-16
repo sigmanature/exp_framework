@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import subprocess
 import time
-from typing import Optional, Sequence
+from typing import Sequence
 
 
 def sleep_interruptible(stop_event, seconds: float) -> bool:

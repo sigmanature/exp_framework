@@ -3,7 +3,6 @@
 角色与语义：
 - 每个叶子一行：勾选(包含/排除) + 键名 + 值；容器行：三态勾选 + 折叠
 - 最终配置 = 修剪树：只保留勾选节点（顶层 "_" 开头的元数据键提交时剔除）
-- 运行时记录字段(start_host_ts/status/packages_resolved/samples/...)：只读、默认不勾
 - 工具栏联动字段(serial, config.exp_ctx.{platform,exp_name,serial})：值列只读，随工具栏刷新
 
 性能约定（展开滚动是压测大头）：
@@ -28,14 +27,11 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QLabel,
                                QLineEdit, QPlainTextEdit,
                                QStyledItemDelegate, QVBoxLayout)
 
-# ---- 顶层运行时记录字段（结果档案，不是输入配置）：GUI 不建节点 ----
-RUNTIME_TOP_KEYS = {"start_host_ts", "end_host_ts", "status",
-                    "packages_resolved", "samples", "sample_errors"}
-
-# ---- 标题字段：不建树节点，独立存到 model._name，UI 顶部单独大标题显示。
-# "name" 是权威键；"_template" 是改名前的旧键（自由文本备注），读入时兼容，
-# 写出统一用 "name"（另存为模板/提交预览都不再产出 "_template"）。----
-NAME_KEYS = ("name", "_template")
+# ---- 标题字段：不建树节点，独立存到 model._name，UI 顶部单独大标题显示。----
+# 旧键 `_template`、顶层 `serial`、run_manifest 复制来的运行结果键已从全部模板清掉，
+# 校验器（validation.TOP_LEVEL_KEYS）也会拒绝它们——UI 不再替它们兜底，否则 UI 里看到的
+# 和实际提交/校验的就不是同一份东西。
+NAME_KEY = "name"
 
 # ---- Perfetto 风格分区列表：固定分区 -> 树里的路径。
 # 左侧分区列表的每一项对应树上的一个（可能不存在的）子树根；main_window
@@ -59,8 +55,7 @@ MASTER_GATE_PATH = "sample_config"
 
 # ---- 工具栏联动字段：path -> 说明 ----
 SYNC_PATHS = {
-    "serial": "设备 serial（工具栏管理）",
-    "config.exp_ctx.platform": "实验平台/队列域（工具栏管理，原 domain 已合并）",
+    "config.exp_ctx.platform": "实验平台/队列域（工具栏管理）",
     "config.exp_ctx.exp_name": "实验名（工具栏管理）",
     "config.exp_ctx.serial": "exp_ctx.serial（工具栏管理）",
 }
@@ -75,7 +70,7 @@ _SKIP = object()  # 修剪时表示"剔除"
 class Node:
     """树节点：key/值/类型/勾选态；row=在父 children 中的序号（O(1) parent）。"""
     __slots__ = ("key", "value", "ntype", "parent", "children", "checked",
-                 "runtime", "sync", "gated", "is_element", "row", "_path")
+                 "sync", "gated", "is_element", "row", "_path", "spec")
 
     def __init__(self, key: str, value: Any, ntype: str, parent: "Node",
                  is_element: bool = False):
@@ -85,12 +80,14 @@ class Node:
         self.parent = parent
         self.children: List["Node"] = []
         self.checked = Qt.Checked
-        self.runtime = False
         self.sync = ""
         self.gated = False  # 开关型容器：勾选态 ↔ enabled 值联动（sample_config 域）
         self.is_element = is_element
         self.row = 0
         self._path: Optional[str] = None
+        # 包清单 params 里这个参数的规格（type/enum/default/description/items/flag），非包参数为 None。
+        # 来源只读 manifest.params——UI 不自己硬编码候选值，否则和校验器的口径会分叉。
+        self.spec: Optional[Dict[str, Any]] = None
 
     def path(self) -> str:
         if self._path is None:
@@ -109,6 +106,78 @@ class Node:
         if not self.children:
             return 1
         return sum(c.leaf_count() for c in self.children)
+
+
+def package_param_specs() -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """各插件声明的参数规格：{"sampler:<名>"|"backend:<名>"|"platform:<名>": {参数名: 规格}}。
+
+    唯一来源是插件自己的 `params` 声明（校验器用的是同一份），UI 不自己编候选值。
+    没声明 params 的插件不出现（未声明 = 不校验，没有可提示的东西）。"""
+    import exp_framework.backend  # noqa: F401  (注册副作用)
+    import exp_framework.platform  # noqa: F401  (注册副作用)
+    from exp_framework.experiment.platform import PLATFORM_REGISTRY
+    from exp_framework.backend import packaged as backend_pkgs
+    from exp_framework.experiment import samplers  # noqa: F401  (注册副作用)
+    from exp_framework.experiment.samplers import packaged as sampler_pkgs
+    out: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for kind, table in (("sampler", sampler_pkgs.MANIFESTS), ("backend", backend_pkgs.MANIFESTS)):
+        for name, m in table.items():
+            if m.params:
+                out[f"{kind}:{name}"] = m.params
+    for name, cls in PLATFORM_REGISTRY.items():
+        specs = cls.declared_params()
+        if specs:
+            out[f"platform:{name}"] = specs
+    return out
+
+
+def param_spec_for_path(path: str, specs: Dict[str, Dict[str, Dict[str, Any]]],
+                        backend_name: str = "", platform_name: str = "") -> Optional[Dict[str, Any]]:
+    """配置树路径 → 该节点对应的包参数规格（数组元素 `[i]` → 数组 items 的规格，含 enum）。
+
+    sample_config.<采样器>.<参数>[.[i]]       → sampler:<采样器> 的 params
+    config.backend.config.<参数>[.[i]]        → backend:<backend_name> 的 params
+    config.platform.<参数>[.[i]]              → platform:<platform_name> 的 params
+    后端名/平台名不在路径里（在 config.backend.name / config.exp_ctx.platform），所以由调用方传入。"""
+    segs = path.split(".")
+    elem = bool(segs) and segs[-1].startswith("[") and segs[-1].endswith("]")
+    if elem:
+        segs = segs[:-1]
+    if len(segs) == 3 and segs[0] == "sample_config":
+        table = specs.get(f"sampler:{segs[1]}")
+    elif len(segs) == 4 and segs[:3] == ["config", "backend", "config"] and backend_name:
+        table = specs.get(f"backend:{backend_name}")
+    elif len(segs) == 3 and segs[:2] == ["config", "platform"] and platform_name:
+        table = specs.get(f"platform:{platform_name}")
+    else:
+        return None
+    spec = (table or {}).get(segs[-1])
+    if spec is None:
+        return None
+    if elem:
+        return spec.get("items") if spec.get("type") == "array" else None
+    return spec
+
+
+def _spec_tip(spec: Optional[Dict[str, Any]]) -> str:
+    """包参数规格 → tooltip 追加文本（空规格返回空串）。"""
+    if not spec:
+        return ""
+    lines = []
+    if spec.get("description"):
+        lines.append(str(spec["description"]))
+    bits = []
+    if spec.get("type"):
+        bits.append(f"类型 {spec['type']}")
+    if "default" in spec:
+        bits.append(f"默认 {json.dumps(spec['default'], ensure_ascii=False)}")
+    if "enum" in spec:
+        bits.append(f"候选 {json.dumps(spec['enum'], ensure_ascii=False)}")
+    if spec.get("items") and spec["items"].get("enum"):
+        bits.append(f"元素候选 {json.dumps(spec['items']['enum'], ensure_ascii=False)}")
+    if bits:
+        lines.append("；".join(bits))
+    return ("\n[参数] " + "\n       ".join(lines)) if lines else ""
 
 
 def _detect_type(value: Any) -> str:
@@ -155,7 +224,7 @@ class ConfigTreeModel(QAbstractItemModel):
         super().__init__(parent)
         self._root = Node("\0root", None, "dict", None)
         self._edits: Dict[str, Any] = {}
-        self._name: str = ""  # name/_template：独立大标题，不建树节点
+        self._name: str = ""  # name：独立大标题，不建树节点
         self._gray = QBrush(QColor(120, 120, 120))
         self._blue = QBrush(QColor(40, 90, 160))
 
@@ -166,29 +235,25 @@ class ConfigTreeModel(QAbstractItemModel):
         self.beginResetModel()
         self._root = Node("\0root", None, "dict", None)
         self._name = ""
-        for k in NAME_KEYS:  # "name" 优先；"_template" 是改名前的旧键
-            if data.get(k):
-                self._name = str(data[k])
-                break
+        if data.get(NAME_KEY):
+            self._name = str(data[NAME_KEY])
         children = []
         for k, v in data.items():
-            if k in RUNTIME_TOP_KEYS or k in NAME_KEYS:
-                continue  # 运行时记录字段/标题字段不进工作台树
+            if k == NAME_KEY:
+                continue  # 标题字段不进工作台树
             child = build_node(str(k), v, self._root)
             child.row = len(children)
             children.append(child)
         self._root.children = children
         self._mark_sync(self._root, "")
         self._mark_gated(self._root, "")
+        self._mark_params()
         self._edits = {}
         self.endResetModel()
 
     def name(self) -> str:
-        """标题文案（name，改名前叫 _template）；无则空串。"""
+        """标题文案（name）；无则空串。"""
         return self._name
-
-    def set_name(self, text: str) -> None:
-        self._name = text.strip()
 
     def list_sections(self) -> List[Tuple[str, str, int]]:
         """Perfetto 风格分区枚举：[(label, path, field_count), ...]。
@@ -212,36 +277,41 @@ class ConfigTreeModel(QAbstractItemModel):
                 out.append(("其它 (config.*)", "config", other_leaf))
         return out
 
-    def _mark_gated(self, node: Node, prefix: str) -> None:
-        """标记开关型容器（沿传路径串，不预缓存全树 path()）。
+    def _mark_params(self) -> None:
+        """把包清单 params 的规格挂到对应节点（枚举下拉与提示的数据源）。
 
-        范围（对应 sample.py 的域级 enabled 守卫）：
-        - sample_config 本体（主开关，runner 读 enabled 决定是否采样）
-        - sample_config 的直接子域（tasktime/trace/power/lock_stat/cycle_sample）
-        - cycle_sample 的直接子域（counters/vmstat/... 采样域）
-        - 任意位置直接含布尔 enabled 子节点的 dict（如 vmstat.buddyinfo）
-        enabled 叶子值保留模板原值；用户切换容器勾选时才联动（set_checked）。
+        参数节点本身（含整个数组，用于提示）和数组元素（拿 items 规格，用于下拉）都挂。
+        值不在 enum 里也照常显示——UI 不替校验器拒绝，入队前 validate_config 会按同一份清单报错。"""
+        specs = package_param_specs()
+        if not specs:
+            return
+        bn = self.find_path("config.backend.name")
+        backend_name = str(bn.value) if bn is not None and bn.value else ""
+        pn = self.find_path("config.exp_ctx.platform")
+        platform_name = str(pn.value) if pn is not None and pn.value else ""
+        stack = list(self._root.children)
+        while stack:
+            n = stack.pop()
+            if n.children:
+                stack.extend(n.children)
+            n.spec = param_spec_for_path(n.path(), specs, backend_name, platform_name)
+
+    def _mark_gated(self, node: Node, prefix: str) -> None:
+        """标记开关型容器：**只有** sample_config 本体（采样总开关）。
+
+        采样器没有各自的 enabled 开关——“键存在才启用”：取消勾选 = 导出里没有该键
+        （_prune 对未勾节点的默认行为），不需要也不应该往里注入 enabled:false
+        （校验器会拒绝 cycle_sample.enabled 之类的注入）。模板里用户自己写的
+        `enabled` 布尔只是普通字段，可编辑。
         """
         for c in node.children:
             path = f"{prefix}.{c.key}" if prefix else c.key
-            if c.ntype == "dict" and c.children and not c.is_element:
-                has_enabled = any(x.key == "enabled" and x.ntype == "bool"
-                                  for x in c.children)
-                if path == MASTER_GATE_PATH:
-                    c.gated = True
-                elif path.startswith(MASTER_GATE_PATH + "."):
-                    rel = path[len(MASTER_GATE_PATH) + 1:].split(".")
-                    if len(rel) == 1 or (rel[0] == "cycle_sample"
-                                         and len(rel) == 2):
-                        c.gated = True  # 直接子域 / cycle 采样域
-                if has_enabled:
-                    c.gated = True
-                if c.gated:
-                    for x in c.children:
-                        if x.key == "enabled" and x.ntype == "bool":
-                            x.sync = "enabled（随容器勾选联动，勿手改）"
-            if c.children:
-                self._mark_gated(c, path)
+            if path == MASTER_GATE_PATH and c.ntype == "dict" and c.children \
+                    and not c.is_element:
+                c.gated = True
+                for x in c.children:
+                    if x.key == "enabled" and x.ntype == "bool":
+                        x.sync = "enabled（随容器勾选联动，勿手改）"
 
     def _gated_enabled_value(self, node: Node) -> Any:
         """gated 容器输出用 enabled 值：未勾=必 false；勾了=用模板/联动值。"""
@@ -267,7 +337,7 @@ class ConfigTreeModel(QAbstractItemModel):
     def can_remove(self, node: Node) -> bool:
         """右键菜单用：gated/runtime/sync 子树不可删（关断语义走取消勾选）。"""
         p = node.parent
-        if p is None or node.runtime or node.sync or node.gated \
+        if p is None or node.sync or node.gated \
                 or (p is self._root and node.key in ("config", "sample_config")) \
                 or self._subtree_has_locked(node):
             return False
@@ -339,11 +409,11 @@ class ConfigTreeModel(QAbstractItemModel):
         base = Qt.ItemIsEnabled | Qt.ItemIsSelectable
         node = self.node_from_index(index)
         if index.column() == self.COL_CHECK:
-            if node is not None and (node.runtime or node.sync):
-                return base  # 运行时/联动字段：勾选框锁定（开关语义在容器行）
+            if node is not None and node.sync:
+                return base  # 联动字段：勾选框锁定（开关语义在容器行）
             return base | Qt.ItemIsUserCheckable
         if (index.column() == self.COL_VALUE and node is not None
-                and not node.children and not node.runtime and not node.sync
+                and not node.children and not node.sync
                 and node.ntype not in ("dict", "list_scalar", "list_obj")):
             return base | Qt.ItemIsEditable
         return base
@@ -364,8 +434,7 @@ class ConfigTreeModel(QAbstractItemModel):
                 tip = node.path()
                 if node.sync:
                     tip += f"\n[联动] {node.sync}"
-                if node.runtime:
-                    tip += "\n[只读] 运行时记录字段，默认不进入最终配置"
+                tip += _spec_tip(node.spec)
                 return tip
             if col == self.COL_VALUE and isinstance(node.value, str):
                 return node.value[:400]
@@ -373,7 +442,7 @@ class ConfigTreeModel(QAbstractItemModel):
         if role == Qt.ForegroundRole:
             if col == self.COL_VALUE and node.sync:
                 return self._blue  # 联动字段值=工具栏镜像，蓝显
-            if node.runtime or node.checked == Qt.Unchecked:
+            if node.checked == Qt.Unchecked:
                 return self._gray
             return None
         if role != Qt.DisplayRole:
@@ -416,7 +485,7 @@ class ConfigTreeModel(QAbstractItemModel):
         return False
 
     def _set_leaf_value(self, node: Node, value) -> bool:
-        if node.children or node.runtime or node.sync \
+        if node.children or node.sync \
                 or node.ntype in ("dict", "list_scalar", "list_obj"):
             return False
         try:
@@ -521,8 +590,7 @@ class ConfigTreeModel(QAbstractItemModel):
     def prune_to_config(self, strip_underscore: bool = True) -> Dict[str, Any]:
         """勾选语义 -> 最终配置（dict 部分勾选=保留勾选子项；空容器剔除）。
 
-        name（原 _template）单独存于 self._name，不在树里，这里统一用
-        "name" 键回填到导出结果最前——写出的 JSON 永远是新 schema。
+        name 单独存于 self._name，不在树里，这里用 "name" 键回填到导出结果最前。
         """
         out: Dict[str, Any] = {}
         if self._name:
@@ -602,7 +670,7 @@ class ConfigTreeModel(QAbstractItemModel):
 
     def sync_runtime_params(self, serial: str, platform: str, exp_name: str) -> None:
         """工具栏值写入联动节点（只改已存在节点；缺节点由提交注入兜底）。"""
-        mapping = {"serial": serial, "config.exp_ctx.serial": serial,
+        mapping = {"config.exp_ctx.serial": serial,
                    "config.exp_ctx.platform": platform,
                    "config.exp_ctx.exp_name": exp_name}
         for path, val in mapping.items():
@@ -612,13 +680,18 @@ class ConfigTreeModel(QAbstractItemModel):
             if node is not None and node.value != val:
                 node.value = val
                 self._emit_node(node)
+                if path == "config.exp_ctx.platform":
+                    self._mark_params()          # 换平台 = 换一套设置声明，提示/下拉跟着换
 
     # ---------------- 结构编辑（右键菜单）----------------
 
     def add_list_item(self, node: Node) -> None:
         """列表尾部追加一项（标量按旧类型推默认值；对象列表按末项节点克隆结构）。"""
+        elem_spec = (node.spec or {}).get("items") if node.spec else None
         if node.ntype == "list_scalar":
-            if node.children and all(c.ntype == "int" for c in node.children):
+            if elem_spec and elem_spec.get("enum"):
+                val = elem_spec["enum"][0]        # 包清单声明了候选：新元素默认第一个，别一加就违反 enum
+            elif node.children and all(c.ntype == "int" for c in node.children):
                 val = 0
             elif node.children and all(c.ntype == "float" for c in node.children):
                 val = 0.0
@@ -630,6 +703,7 @@ class ConfigTreeModel(QAbstractItemModel):
         self.beginInsertRows(pidx, len(node.children), len(node.children))
         child = build_node(f"[{len(node.children)}]", val, node, is_element=True)
         child.row = len(node.children)
+        child.spec = elem_spec                    # 新元素同样出下拉/提示（_mark_params 只在 load 时跑一次）
         # 新元素继承父列表勾选态，避免"父未勾、子已勾"的不变量破坏
         child.checked = Qt.Unchecked if node.checked == Qt.Unchecked else Qt.Checked
         node.children.append(child)
@@ -657,7 +731,7 @@ class ConfigTreeModel(QAbstractItemModel):
     def remove_path(self, node: Node) -> bool:
         """删除该节点（元素/子树均可；根/顶层骨架/运行时/联动字段防误删）。"""
         p = node.parent
-        if p is None or node.runtime or node.sync \
+        if p is None or node.sync \
                 or (p is self._root and node.key in ("config", "sample_config")) \
                 or self._subtree_has_locked(node):
             return False
@@ -772,10 +846,6 @@ class ConfigTreeModel(QAbstractItemModel):
         for k in [k for k in self._edits if k.startswith(prefix)]:
             del self._edits[k]
 
-    def _idx_parent(self, node: Node) -> QModelIndex:
-        p = node.parent
-        return QModelIndex() if p is None or p is self._root else self._idx(p)
-
     def _container_idx(self, node: Node) -> QModelIndex:
         """结构编辑的父容器索引：root -> QModelIndex()（顶层行的合法父）。"""
         if node is self._root or node.parent is None:
@@ -786,7 +856,7 @@ class ConfigTreeModel(QAbstractItemModel):
         stack = [node]
         while stack:
             n = stack.pop()
-            if n.runtime or n.sync:
+            if n.sync:
                 return True
             stack.extend(n.children)
         return False
@@ -825,7 +895,7 @@ class ConfigFilterProxy(QSortFilterProxyModel):
 # ---------------- 值编辑委托 ----------------
 
 class _MultiLineEdit(QPlainTextEdit):
-    """多行文本编辑器（长字符串/_template），失焦即提交。"""
+    """多行文本编辑器（长字符串/name），失焦即提交。"""
 
 
 class ConfigDelegate(QStyledItemDelegate):
@@ -839,11 +909,21 @@ class ConfigDelegate(QStyledItemDelegate):
 
     def createEditor(self, parent, option, index):
         node = self._node(index)
-        if node is None or node.children or node.runtime or node.sync:
+        if node is None or node.children or node.sync:
             return None
         if node.ntype == "bool":
             combo = QComboBox(parent)
             combo.addItems(["false", "true"])
+            combo.currentIndexChanged.connect(
+                lambda _i, ed=combo: self.commitData.emit(ed))
+            return combo
+        enum = (node.spec or {}).get("enum")
+        if enum:
+            # 包清单声明了候选值：下拉，且只能选候选（可编辑自由输入会绕过 enum）。
+            # 当前值若不在候选里（旧模板/手写），setEditorData 会把它作为第一项保留，不静默改值。
+            combo = QComboBox(parent)
+            combo.addItems([str(e) for e in enum])
+            combo.setProperty("is_enum", True)
             combo.currentIndexChanged.connect(
                 lambda _i, ed=combo: self.commitData.emit(ed))
             return combo
@@ -862,7 +942,13 @@ class ConfigDelegate(QStyledItemDelegate):
     def setEditorData(self, editor, index):
         node = self._node(index)
         value = node.value if node is not None else index.data(Qt.EditRole)
-        if isinstance(editor, QComboBox):
+        if isinstance(editor, QComboBox) and editor.property("is_enum"):
+            texts = [editor.itemText(i) for i in range(editor.count())]
+            cur = "" if value is None else str(value)
+            if cur not in texts:
+                editor.insertItem(0, cur)          # 保留当前（不合法）值，让用户看见而不是被悄悄改掉
+            editor.setCurrentIndex(editor.findText(cur))
+        elif isinstance(editor, QComboBox):
             editor.setCurrentIndex(1 if value else 0)
         elif isinstance(editor, _MultiLineEdit):
             editor.setPlainText("" if value is None else str(value))
@@ -872,7 +958,10 @@ class ConfigDelegate(QStyledItemDelegate):
             super().setEditorData(editor, index)
 
     def setModelData(self, editor, model, index):
-        if isinstance(editor, QComboBox):
+        if isinstance(editor, QComboBox) and editor.property("is_enum"):
+            # 写回文本即可：_set_leaf_value 按节点已有类型（int/float/str）统一转换，所有编辑共用这一条路径
+            model.setData(index, editor.currentText(), Qt.EditRole)
+        elif isinstance(editor, QComboBox):
             model.setData(index, editor.currentText() == "true", Qt.EditRole)
         elif isinstance(editor, _MultiLineEdit):
             model.setData(index, editor.toPlainText(), Qt.EditRole)

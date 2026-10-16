@@ -7,7 +7,7 @@ EXP_SPEC_ROOT，必须在 import exp_framework 前设置）；ensure_scheduler �
 为 no-op（否则会拉起一个指向临时 cursor 的常驻调度器）。
 覆盖：
   1. 选模板 -> 树渲染（运行时字段隐藏、name 抽成标题）
-  2. 主开关 / 子域 gated 语义
+  2. 主开关 gated 语义；采样器取消勾选 = 键不存在且导出可入队；包 params 的 enum → 下拉
   3. 过滤
   4. 分区导航（setRootIndex 收窄 / 切回全部）
   5. 250 项长列表展开/滚动压测
@@ -29,6 +29,9 @@ _TMP = Path(tempfile.mkdtemp(prefix="expf_ui_driver_"))
 os.environ["EXP_CURSOR_FILE"] = str(_TMP / "run_cursor.json")
 os.environ["EXP_SPEC_ROOT"] = str(_TMP / "run_specs")
 os.environ["EXP_HISTORY_FILE"] = str(_TMP / "history.json")
+# 窗口 closeEvent 会把布局写进 QSettings（~/.config/expf/ui.conf）；驱动必须用临时配置目录，不能动用户真实的窗口布局。
+# 必须在 PySide6 被使用前设置（Qt 在第一次构造 QSettings 时解析路径并缓存）。
+os.environ["XDG_CONFIG_HOME"] = str(_TMP / "config")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -88,10 +91,10 @@ check("template loaded", win.current_template_path is not None and
       m.rowCount() > 0, f"rows={m.rowCount()}")
 QTest.qWait(400)
 tops = [m.index(i, 1).data() for i in range(m.rowCount())]
-check("runtime fields hidden", not ({"status", "samples", "start_host_ts",
-      "end_host_ts", "packages_resolved", "sample_errors"} & set(tops)),
+check("no legacy/runtime keys in the template", not ({"status", "samples", "start_host_ts",
+      "end_host_ts", "packages_resolved", "sample_errors", "_template", "serial"} & set(tops)),
       f"tops={tops}")
-check("name extracted as title", "_template" not in tops and m.name() != ""
+check("name extracted as title", "name" not in tops and m.name() != ""
       and cp.title_label.text() == m.name(), f"title={m.name()[:40]!r}")
 check("preview carries name", win.build_submit_config().get("name") == m.name())
 win.capture_screenshot(str(OUT / "stage1_default.png"))
@@ -113,24 +116,65 @@ def dig(d, path):
     return d
 
 
-sub, stack = None, [sc]
-while stack and sub is None:
-    n = stack.pop()
-    for c in n.children:
-        if c.gated and c is not sc:
-            sub = c
-            break
-        if c.children:
-            stack.append(c)
+# 采样器没有各自的 enabled 开关：键存在才启用 → 取消勾选 = 导出里没有该键，
+# 且导出结果必须仍能通过入队校验（回归：曾给 cycle_sample 注入 enabled 被校验器拒绝）。
+from exp_framework.experiment.validation import ConfigError, validate_config  # noqa: E402
+
+sub = next((c for c in sc.children if c.key not in ("enabled", "cycle_sample") and c.children), None)
 if sub is None:
-    check("subdomain gated (skip)", True, "无子域开关")
+    check("sampler uncheck (skip)", True, "模板无采样器")
 else:
     m.set_checked(sub, Qt.Unchecked)
-    check("subdomain off skeleton",
-          dig(win.build_submit_config(), sub.path()) == {"enabled": False})
-    check("master unaffected by subdomain off",
-          dig(win.build_submit_config(), sc.path())["enabled"] is True)
+    out_cfg = win.build_submit_config()
+    check("sampler off = key absent", sub.key not in out_cfg["sample_config"],
+          f"{sub.key}")
+    check("master unaffected by sampler off", out_cfg["sample_config"].get("enabled") is True)
+    try:
+        validate_config(out_cfg)
+        ok_v, why = True, ""
+    except ConfigError as exc:
+        ok_v, why = False, str(exc)[:200]
+    check("export after uncheck passes enqueue validation", ok_v, why)
     m.set_checked(sub, Qt.Checked)
+    try:
+        validate_config(win.build_submit_config())
+        ok_v, why = True, ""
+    except ConfigError as exc:
+        ok_v, why = False, str(exc)[:200]
+    check("export untouched passes enqueue validation", ok_v, why)
+    check("no injected enabled in sampler sections",
+          all("enabled" not in v for k, v in win.build_submit_config()["sample_config"].items()
+              if isinstance(v, dict)))
+
+# 2b. 包清单 params 的 enum → 下拉（合成包走真实发现路径；仓库内置包都没有 enum）
+import json as _json  # noqa: E402
+from PySide6.QtWidgets import QComboBox  # noqa: E402
+from exp_framework.ui.config_model import ConfigDelegate  # noqa: E402
+
+_plug = _TMP / "plugins" / "samplers" / "drv_enum"
+_plug.mkdir(parents=True)
+(_plug / "run.sh").write_text("#!/bin/sh\n")
+(_plug / "sampler.json").write_text(_json.dumps({"runs_on": "host", "params": {
+    "mode": {"type": "string", "enum": ["fast", "full"], "description": "采集模式"}}}))
+os.environ["EXPF_PLUGIN_DIRS"] = str(_TMP / "plugins")
+from exp_framework.experiment.samplers import packaged as _sp  # noqa: E402
+_sp.load_packages()
+_data = _json.loads((tpl_dir / "default_memstress_manifest.json").read_text())
+_data["sample_config"]["drv_enum"] = {"mode": "fast"}
+m.load(_data)
+_node = m.find_path("sample_config.drv_enum.mode")
+check("enum spec attached from the manifest", _node is not None and _node.spec
+      and _node.spec.get("enum") == ["fast", "full"])
+_ed = ConfigDelegate().createEditor(None, None, m.createIndex(_node.row, m.COL_VALUE, _node))
+check("enum param edits with a dropdown of exactly the manifest choices",
+      isinstance(_ed, QComboBox) and [_ed.itemText(i) for i in range(_ed.count())] == ["fast", "full"])
+_tip = m.data(m.createIndex(_node.row, m.COL_KEY, _node), Qt.ToolTipRole)
+check("tooltip carries the description and choices", "采集模式" in _tip and "候选" in _tip, _tip.replace("\n", " | ")[:80])
+del os.environ["EXPF_PLUGIN_DIRS"]
+_sp.load_packages()
+from exp_framework.experiment.sampler import SAMPLER_REGISTRY as _SR  # noqa: E402
+_SR.pop("drv_enum", None)
+m.load(_json.loads((tpl_dir / "default_memstress_manifest.json").read_text()))   # 还原给后续步骤
 
 # 3. 过滤
 cp.filter_edit.setText("burst")

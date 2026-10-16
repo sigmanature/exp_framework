@@ -8,16 +8,16 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Tuple
 
-from . import adb_utils
+from exp_framework import transport
 
 _ROW_RE = re.compile(r"^\s*(\S+):\s+([\d.\s]+)$")
 
 
 def read_lock_stat(serial: str) -> str:
     try:
-        return adb_utils.adb_shell_root(serial, "cat /proc/lock_stat",
+        return transport.shell_root(serial, "cat /proc/lock_stat",
                                     timeout_s=30, tty=True, check=True)
     except Exception:
         return ""

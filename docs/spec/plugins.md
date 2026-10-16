@@ -1,0 +1,133 @@
+# 插件规范：单文件 Python 插件与参数声明
+
+框架里有四种可以扩展的东西，写法**对称**：
+
+| 种类 | config 里怎么用 | 清单型包（目录 + JSON） | 单文件 Python 插件 |
+|---|---|---|---|
+| 采样器 | `sample_config.<名>` | `samplers/<名>/sampler.json` | `samplers/<名>.py` |
+| 后端 | `config.backend.name` + `.config` | `backends/<名>/backend.json` | `backends/<名>.py` |
+| 平台 | `config.exp_ctx.platform` + `config.platform` | —（平台需要代码） | `platforms/<名>.py` |
+| 传输 | `config.transport` | —（传输需要代码） | `transports/<名>.py`，见 [transport.md](transport.md) |
+
+清单型包的规范见 [manifest.md](manifest.md)（适合“跑一个脚本/读一个内核文件”，不用写 Python）。
+本文讲 Python 插件：需要在框架进程里写逻辑（命令式拉起设备、自定义采样循环、复用框架 API）时用。
+
+## 1. 放哪儿
+
+把 `.py` 文件放进任一**插件根**下的对应子目录，下一次任何 `expf` 进程启动就会加载它（runner 每次实验都是新进程，所以不用重启调度器）：
+
+1. 仓库根：`<repo>/samplers/`、`backends/`、`platforms/`、`transports/`
+2. 用户目录：`~/.config/expf/samplers/`、`backends/`、`platforms/`、`transports/`
+3. 环境变量 `EXPF_PLUGIN_DIRS`（冒号分隔），其下同样分四个子目录
+
+文件名以 `_` 或 `.` 开头的被忽略（放辅助模块用）。不递归子目录。
+
+## 2. 最小例子
+
+平台：
+
+```python
+# ~/.config/expf/platforms/myboard.py
+from exp_framework.experiment.platform import Platform, register_platform
+
+@register_platform("myboard")
+class MyBoard(Platform):
+    description = "一句话说明"
+    params = {
+        "serial_port": {"type": "string", "required": True, "description": "串口设备，如 /dev/ttyUSB0"},
+        "boot_timeout_s": 120,                  # 简写：默认值 120，类型 integer
+        "power_cycle": False,
+    }
+
+    def prepare_device(self):                   # 每轮 prepare 前；self.cfg 已含声明的默认值
+        ...
+        return {"serial_port": self.cfg["serial_port"]}      # 并入 run_manifest
+```
+
+config 里就是 `"exp_ctx": {"platform": "myboard"}` 加 `"platform": {"serial_port": "/dev/ttyUSB0"}`。
+
+后端（`self.backend_config` 已含声明的默认值）：
+
+```python
+# ~/.config/expf/backends/mytest.py
+from exp_framework.experiment.experiment import Experiment, register
+
+@register("mytest")
+class MyTest(Experiment):
+    params = {"duration_s": 30, "mode": {"type": "string", "enum": ["a", "b"], "default": "a"}}
+    def prepare(self): return {}
+    def run(self): ...
+```
+
+采样器（`self.cfg` 是 `sample_config[config_key]`，已按三层默认值合并；**键存在才启用**，和所有采样器一样）：
+
+```python
+# ~/.config/expf/samplers/mysamp.py
+from exp_framework.experiment.sampler import Sampler, register_sampler
+
+@register_sampler
+class MySamp(Sampler):
+    name = config_key = "mysamp"
+    params = {"interval_s": 5}
+    def start(self): ...
+    def stop(self): ...
+```
+
+基类契约（钩子、顺序、产物目录）见 [../architecture.md](../architecture.md)；现成的内置实现
+（`src/exp_framework/backend/`、`platform/`、`experiment/samplers/`）就是最好的范例。
+
+## 3. `params`：与清单同一套词汇
+
+类属性 `params` 与清单里的 `params` **词汇完全相同**（见 [manifest.md §3](manifest.md)）：
+`type / default / enum / items / description / required`，支持 `"interval_s": 5` 简写。声明了就得到：
+
+- **校验**：`expf validate` / 入队前报未知键（带“是不是 xxx？”）、类型、枚举、缺必填项；
+- **默认值**：用户没写的键，框架在构造时补进 `self.cfg`（平台）/ `self.backend_config`（后端）/ 有效采样配置（采样器）；
+- **UI 提示**：参数说明、类型、枚举下拉；`expf validate` 打印“默认: {…}”。
+
+没声明（`params = None`，默认）→ 不校验、原样透传。声明写错（比如 `"type": "float"`）是程序错误，
+**加载插件时就失败**，不会拖到某次实验才炸。
+
+## 4. `outputs`：声明你写了哪些文件
+
+插件往运行目录写文件，就在类上声明 `outputs = {匹配模式: 角色}`（词汇与规则见 [artifacts.md](artifacts.md)）。
+运行结束时框架据此写 `artifacts.json`；没声明的文件会被列为 `role=other` 并在 stderr 点名，提醒你补上。
+
+```python
+class MySamp(Sampler):
+    name = config_key = "mysamp"
+    outputs = {"mysamp_*.csv": "sample", "mysamp_report.md": "result"}
+```
+
+## 5. 信任等级
+
+**加载一个插件 = 在 expf 进程里执行这个文件**，权限就是你自己的账号。runner（每次实验）、调度器守护进程和 GUI 都会加载。
+这和清单型包的 `entry` 脚本是同一个信任级别（都是你放进来的代码、都以你的身份跑），区别只是插件跑在框架进程里而不是子进程里：
+文件里的死循环、`sys.exit()` 会影响加载它的那个进程。**不要把不信任的文件放进插件目录。**
+
+## 6. 出错时（不静默）
+
+| 情况 | 行为 |
+|---|---|
+| 文件抛异常 / 语法错 / `sys.exit` / 声明写错 | 整个文件**不生效**（回滚它注册的一切，不留一半），其它文件不受影响 |
+| 与内置、清单型包或别的插件**重名** | 整个文件被拒绝，**不覆盖**已有的 |
+| 一个文件没注册任何东西 / 放错目录（`platforms/` 下注册了后端） | 拒绝，并说明该怎么改 |
+
+每次失败都会：① 进程启动时往 stderr 打一行（哪个文件、什么原因）；② config 里用了未注册的名字时，报错信息附上这些失败原因；
+③ `expf manifest check` 逐个列出。
+
+## 7. 检查
+
+```bash
+expf manifest check                         # 检查全部标准目录：清单型包 + Python 插件，逐项 OK/FAIL
+expf manifest check ./myboard.py            # 检查某个文件（种类由它注册的东西决定）
+expf manifest check --kind platform         # 只看某一种
+```
+
+输出形如：
+
+```
+OK    platform myboard            python  myboard.py             params: boot_timeout_s, power_cycle, serial_port
+FAIL  python   /home/me/.config/expf/backends/broken.py
+      ManifestError: backend 'broken': params.x: type 必须是 [...]，得到 'float'（broken.py:3）
+```

@@ -42,6 +42,7 @@ stopped              done | stopped | failed | cleanup_failed
 | queued → running | runner 启动认领（仅队首、印记匹配） | `exp_lock_claim_head_stamped` | — |
 | queued → stopped | 用户撤队（`expf cancel/clear`、GUI） | `exp_lock_cancel` | `user_stop` |
 | queued → failed | 调度器 spawn 连续失败 `RETRY_MAX` 次 | `exp_lock_release` | `sched_failed` |
+| queued → failed | runner 认领前配置校验不过（只处理调度器给本进程盖了印记的项；从未 running，不占设备） | `RunSession.release` | `config_invalid` |
 | running → done | runner 收尾：无异常、未停止、清理干净 | `RunSession.release` | `ok` |
 | running → stopped | runner 收尾：收到停止信号（`expf cancel/clear`、GUI、手动 kill）、无异常、清理干净 | `RunSession.release` | `user_stop` / `signal` |
 | running → failed | runner 收尾：异常，或非主动停止（看门狗） | `RunSession.release` | `crash` / `progress_timeout` / … |
@@ -75,7 +76,10 @@ runner 收尾终态判定（`runner._terminal_state`，按优先级）：
 - 认领身份由印记绑定：调度器把 spawn 出的子进程 pid 写进队首 `launch_pid`，
   runner 只认领 `launch_pid == 自身 pid` 的项。
 - 终态不可再迁移（`cleanup_failed → failed` 的人工放行除外）。
-- 终态项不删除，按设备滚动归档到 history（`exp_lock_archive`，默认保留 20 个）。
+- 终态项不删除，按设备滚动归档到 history：**调度器每拍**对每个设备检查，终态项（`done`/`failed`/`stopped`/`cleanup_failed`）
+  超过 20 个（`scheduler.ARCHIVE_KEEP`）就把最早的移入 `run_cursor_history.json`；`queued`/`running` 永不归档。
+  归档失败（如历史文件损坏）只记入调度器日志（`archive failed: …`），不影响排队；损坏的历史文件不会被覆盖。
+  已归档的项在 cursor 里查不到：`expf list --archived` 看历史，`expf cancel/start-now` 对它们会明说“已结束并归档”。
 
 ## 4. 已知问题
 

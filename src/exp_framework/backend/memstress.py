@@ -8,15 +8,13 @@ import json
 import random
 import re
 import shlex
-import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Sequence
 
-from exp_framework.utils.adb_utils import adb_shell
-from exp_framework.utils.signal_utils import (run_interruptible,
-                                              sleep_interruptible)
+from exp_framework import transport
+from exp_framework.utils.signal_utils import sleep_interruptible
 
 from exp_framework.experiment.experiment import Experiment, register
 
@@ -25,7 +23,7 @@ from exp_framework.experiment.experiment import Experiment, register
 
 def validate_packages(serial: str, pkgs: Sequence[str]) -> List[str]:
     """返回设备上已安装的包子集。"""
-    out = adb_shell(serial, "pm list packages", timeout_s=30, check=False)
+    out = transport.shell(serial, "pm list packages", timeout_s=30, check=False)
     installed = set()
     for line in out.splitlines():
         line = line.strip()
@@ -72,13 +70,13 @@ def _resolve_activity_from_dumpsys(output: str, pkg: str) -> Optional[str]:
 
 def resolve_activity(serial: str, pkg: str) -> Optional[str]:
     """解析包的 LAUNCHER 组件（多级回退）。"""
-    out = adb_shell(serial, f"pm resolve-activity --brief {pkg}",
+    out = transport.shell(serial, f"pm resolve-activity --brief {pkg}",
                     timeout_s=10, check=False)
     for line in out.splitlines():
         line = line.strip()
         if "/" in line and not line.startswith("Error"):
             return line
-    out2 = adb_shell(
+    out2 = transport.shell(
         serial,
         f"cmd package resolve-activity --brief -a android.intent.action.MAIN "
         f"-c android.intent.category.LAUNCHER {pkg}",
@@ -87,51 +85,12 @@ def resolve_activity(serial: str, pkg: str) -> Optional[str]:
         line = line.strip()
         if "/" in line:
             return line
-    out3 = adb_shell(serial, f"dumpsys package {pkg}", timeout_s=20,
+    out3 = transport.shell(serial, f"dumpsys package {pkg}", timeout_s=20,
                      check=False)
     resolved = _resolve_activity_from_dumpsys(out3, pkg)
     if resolved is not None:
         return resolved
     return None
-
-
-def start_activity(serial: str, component: str,
-                   float_extras: Optional[Dict[str, float]] = None) -> str:
-    shell_cmd = "am start -W -n " + shlex.quote(component)
-    for key, value in (float_extras or {}).items():
-        shell_cmd += " --ef " + shlex.quote(key) + " " + shlex.quote(f"{float(value):.8g}")
-    cp = subprocess.run(["adb", "-s", serial, "shell", shell_cmd],
-                        capture_output=True, text=True, timeout=90)
-    output = ((cp.stdout or "") + (cp.stderr or "")).strip()
-    bad_markers = ["Error:", "Exception", "not found", "does not exist",
-                   "result=", "Status: timeout"]
-    if cp.returncode != 0 or any(marker in output for marker in bad_markers):
-        raise RuntimeError(f"am start failed for {component}: rc={cp.returncode} "
-                           f"output={output[:400]}")
-    return output
-
-
-def exit_to_home(serial: str):
-    subprocess.run(["adb", "-s", serial, "shell", "input", "keyevent",
-                    "KEYCODE_HOME"], capture_output=True, timeout=10)
-
-
-def force_stop_packages(serial: str, pkgs: Sequence[str]):
-    for pkg in pkgs:
-        subprocess.run(["adb", "-s", serial, "shell", "am", "force-stop", pkg],
-                       capture_output=True, timeout=15)
-
-
-def launch_and_background(serial: str, component: str, hold_ms: int,
-                          mode: str,
-                          float_extras: Optional[Dict[str, float]] = None):
-    start_activity(serial, component, float_extras=float_extras)
-    if mode == "interactive":
-        time.sleep(0.6)
-        from exp_framework.utils.interactive import interactive_click_loop
-        interactive_click_loop(serial)
-    time.sleep(max(0, hold_ms) / 1000.0)
-    exit_to_home(serial)
 
 
 # ---------------- 设备端 cycle runner 脚本生成 ----------------
@@ -393,6 +352,19 @@ echo "total_cycles=$MAX_CYCLES total_ok=$total_ok total_err=$total_err" > "$DONE
 
 @register("memstress")
 class Memstress(Experiment):
+    requires_os = ("android",)
+    outputs = {
+        "memstress/cycle_timing.json": "result", "memstress/cycle_timing.md": "result",
+        "memstress/cycle_log.jsonl": "sample",
+        "memstress/device_*.tsv": "sample", "memstress/launch_*.tsv": "sample",
+        "memstress/dumpsys_meminfo_start.txt": "sample", "memstress/workload_end.txt": "sample",
+        "memstress/device_done.txt": "evidence", "memstress/hang_snapshot.log": "evidence",
+        "memstress/launch_failures.txt": "evidence",
+        "memstress/runner_self.log": "log",
+        "memstress/*.sh": "script",
+        "memstress/resolved_activities.json": "config",
+    }
+
     """app 冷启动压力实验：每 cycle 洗牌取 burst 个包启动。"""
 
     def _cfg(self, key: str, default=None):
@@ -402,8 +374,7 @@ class Memstress(Experiment):
 
     def _device_progress_raw(self) -> tuple:
         """读设备端进展产物：events 行数 + 已完成 cycle 数。"""
-        from exp_framework.utils import adb_utils
-        out = adb_utils.adb_shell_root(
+        out = transport.shell_root(
             self.serial,
             "wc -l < /data/local/tmp/memstress_events.tsv 2>/dev/null; "
             "wc -l < /data/local/tmp/memstress_cycles.tsv 2>/dev/null",
@@ -444,31 +415,28 @@ rm -f "$PID"
 """
         local = Path("/tmp/opencode/proact_keep.sh")
         local.write_text(script, encoding="utf-8")
-        from exp_framework.utils import adb_utils
-        subprocess.run(["adb", "-s", self.serial, "push", str(local),
-                        self._PROACT_SH], capture_output=True, timeout=30)
-        adb_utils.adb_shell_root(self.serial, f"chmod 755 {self._PROACT_SH}",
+        transport.push(self.serial, local, self._PROACT_SH, timeout_s=30)
+        transport.shell_root(self.serial, f"chmod 755 {self._PROACT_SH}",
                                  timeout_s=15, check=False)
-        adb_utils.adb_shell_root(
+        transport.shell_root(
             self.serial,
             f"(setsid sh {self._PROACT_SH} </dev/null >/dev/null 2>&1 &)",
             timeout_s=15, check=False)
 
     def _stop_proact_keeper(self) -> None:
-        from exp_framework.utils import adb_utils
-        adb_utils.adb_shell_root(self.serial, f"touch {self._PROACT_STOP}",
+        transport.shell_root(self.serial, f"touch {self._PROACT_STOP}",
                                  timeout_s=15, check=False)
         deadline = time.time() + 15
         while time.time() < deadline:
-            alive = adb_utils.adb_shell_root(
+            alive = transport.shell_root(
                 self.serial,
-                f"pid=$(cat /data/local/tmp/proact_keep_pid 2>/dev/null); "
-                f"[ -n \"$pid\" ] && kill -0 $pid 2>/dev/null && echo ALIVE",
+                "pid=$(cat /data/local/tmp/proact_keep_pid 2>/dev/null); "
+                "[ -n \"$pid\" ] && kill -0 $pid 2>/dev/null && echo ALIVE",
                 timeout_s=15, check=False).strip()
             if "ALIVE" not in alive:
                 break
             sleep_interruptible(self.stop_event, 1)
-        adb_utils.adb_shell_root(
+        transport.shell_root(
             self.serial, f"rm -f {self._PROACT_STOP} "
                          f"/data/local/tmp/proact_keep_pid",
             timeout_s=15, check=False)
@@ -497,10 +465,8 @@ rm -f "$PID"
             json.dumps(resolved, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8")
         try:
-            start_meminfo = run_interruptible(
-                self.stop_event,
-                ["adb", "-s", self.serial, "shell", "dumpsys", "meminfo"],
-                timeout_s=60)
+            start_meminfo = transport.run(self.serial, "dumpsys meminfo", timeout_s=60,
+                                          stop_event=self.stop_event)
             (self.work_dir / "dumpsys_meminfo_start.txt").write_text(
                 start_meminfo.stdout or "", encoding="utf-8")
         except Exception:
@@ -529,16 +495,16 @@ rm -f "$PID"
         pm = self._cfg("prefrag", {}) or {}
         if not pm.get("enabled"):
             return {}
-        from exp_framework.prefrag import (fragment_douyin_until,
+        from exp_framework.utils.prefrag import (fragment_douyin_until,
                                            set_network)
         from exp_framework.utils import device_nodes as _dn
 
         if pm.get("killall_before", True):
-            adb_shell(self.serial, "am kill-all || true",
+            transport.shell(self.serial, "am kill-all || true",
                       timeout_s=15, check=False)
             time.sleep(2)
         if pm.get("lmkd_off", False):
-            adb_shell(self.serial, "stop lmkd", timeout_s=15, check=False)
+            transport.shell(self.serial, "stop lmkd", timeout_s=15, check=False)
             time.sleep(1)
 
         if pm.get("killall_only"):
@@ -612,11 +578,9 @@ rm -f "$PID"
             started = False
             for attempt in range(5):
                 try:
-                    push_cp = run_interruptible(
-                        self.stop_event,
-                        ["adb", "-s", self.serial, "push", str(local_script),
-                         "/data/local/tmp/device_cycle_runner.sh"],
-                        timeout_s=60)
+                    push_cp = transport.push(
+                        self.serial, local_script, "/data/local/tmp/device_cycle_runner.sh",
+                        timeout_s=60, stop_event=self.stop_event)
                     if push_cp.returncode != 0:
                         raise RuntimeError((push_cp.stdout or "")
                                            + (push_cp.stderr or ""))
@@ -628,9 +592,8 @@ rm -f "$PID"
                         "/data/local/tmp/memstress_events.tsv && "
                         "(setsid /data/local/tmp/device_cycle_runner.sh "
                         "</dev/null >/dev/null 2>&1 &)")
-                    from exp_framework.utils import adb_utils
-                    adb_utils.adb_shell_root(self.serial, start_cmd,
-                                             timeout_s=60, check=True)
+                    transport.shell_root(self.serial, start_cmd,
+                                         timeout_s=60, check=True)
                     started = True
                     break
                 except Exception as e:
@@ -657,16 +620,11 @@ rm -f "$PID"
             while True:
                 sleep_interruptible(self.stop_event, poll_interval_s)
                 if self.stop_event.is_set():
-                    subprocess.run(
-                        ["adb", "-s", self.serial, "shell",
-                         "touch /data/local/tmp/memstress_stop"],
-                        capture_output=True, timeout=15)
+                    transport.run(self.serial, "touch /data/local/tmp/memstress_stop", timeout_s=15)
                 try:
-                    done_out = run_interruptible(
-                        self.stop_event,
-                        ["adb", "-s", self.serial, "shell",
-                         "cat /data/local/tmp/memstress_done 2>/dev/null"],
-                        timeout_s=15).stdout.strip()
+                    done_out = transport.run(
+                        self.serial, "cat /data/local/tmp/memstress_done 2>/dev/null",
+                        timeout_s=15, stop_event=self.stop_event).stdout.strip()
                 except Exception:
                     done_out = ""
                 if done_out:
@@ -674,11 +632,9 @@ rm -f "$PID"
                           file=sys.stderr)
                     break
                 try:
-                    lines_out = run_interruptible(
-                        self.stop_event,
-                        ["adb", "-s", self.serial, "shell",
-                         "wc -l < /data/local/tmp/memstress_cycles.tsv 2>/dev/null"],
-                        timeout_s=15).stdout.strip()
+                    lines_out = transport.run(
+                        self.serial, "wc -l < /data/local/tmp/memstress_cycles.tsv 2>/dev/null",
+                        timeout_s=15, stop_event=self.stop_event).stdout.strip()
                     cur_lines = int(lines_out) if lines_out.isdigit() else 0
                 except Exception:
                     cur_lines = last_lines
@@ -694,10 +650,8 @@ rm -f "$PID"
                 # 仅统计显式探测失败，避免 cycle 慢被误判为设备丢失
                 if not self.stop_event.is_set():
                     try:
-                        alive = run_interruptible(
-                            self.stop_event,
-                            ["adb", "-s", self.serial, "shell", "echo ok"],
-                            timeout_s=5).stdout.strip() == "ok"
+                        alive = transport.run(self.serial, "echo ok", timeout_s=5,
+                                              stop_event=self.stop_event).stdout.strip() == "ok"
                     except Exception:
                         alive = False
                     if alive:
@@ -718,10 +672,7 @@ rm -f "$PID"
                            f"(last_cycle={last_lines}/{max_cycles})")
                     print(msg, file=sys.stderr)
                     try:
-                        subprocess.run(
-                            ["adb", "-s", self.serial, "shell",
-                             "touch /data/local/tmp/memstress_stop"],
-                            capture_output=True, timeout=15)
+                        transport.run(self.serial, "touch /data/local/tmp/memstress_stop", timeout_s=15)
                     except Exception:
                         pass
                     raise RuntimeError(msg)
@@ -744,11 +695,8 @@ rm -f "$PID"
             ("/data/local/tmp/runner_self.log", "runner_self.log"),
         ):
             try:
-                run_interruptible(
-                    self.stop_event,
-                    ["adb", "-s", self.serial, "pull", remote,
-                     str(self.work_dir / local)],
-                    timeout_s=30)
+                transport.pull(self.serial, remote, self.work_dir / local, timeout_s=30,
+                               stop_event=self.stop_event)
             except Exception:
                 pass
 
@@ -933,8 +881,7 @@ rm -f "$PID"
     def stop_device(self) -> None:
         """立即请求设备端 cycle runner 退出（幂等；信号/异常清理时调用）。"""
         try:
-            from exp_framework.utils import adb_utils
-            adb_utils.adb_shell_root(self.serial, "touch /data/local/tmp/memstress_stop",
+                transport.shell_root(self.serial, "touch /data/local/tmp/memstress_stop",
                                      timeout_s=15, check=False)
         except Exception:
             pass
@@ -948,10 +895,10 @@ rm -f "$PID"
         """软停后强杀设备端 cycle runner（管道阻塞等 stop 文件不可达时用）。
 
         正常路径: touch STOP → grace → 读 memstress_pid 精确 kill；
-        无 pid 文件回退 pkill（旧启动遗留）。
+        pid 文件不存在时（例如 runner 刚拉起、还没来得及写 pid 就被强杀）退回按脚本名匹配——
+        这是边界兜底，不是版本兼容：去掉它，这个窗口里就杀不掉设备端进程。
         """
-        from exp_framework.utils import adb_utils
-        adb_utils.adb_shell_root(self.serial, "touch /data/local/tmp/memstress_stop",
+        transport.shell_root(self.serial, "touch /data/local/tmp/memstress_stop",
                                  timeout_s=15, check=False)
         time.sleep(grace_s)
         cmd = (
@@ -965,7 +912,7 @@ rm -f "$PID"
             '  xargs -r kill -9 2>/dev/null; '
             '  echo "no pid file, ps-awk fallback"; '
             'fi')
-        out = adb_utils.adb_shell_root(self.serial, cmd,
+        out = transport.shell_root(self.serial, cmd,
                                        timeout_s=15, check=False)
         print(f"[{self.serial}] force_kill_device: {out}", file=sys.stderr)
 
@@ -975,9 +922,8 @@ rm -f "$PID"
         只查自己部署的东西（runner 脚本/心跳日志），采样设施残留由
         sample 层负责（sample_device_residuals）。
         """
-        from exp_framework.utils import adb_utils
         try:
-            out = adb_utils.adb_shell_root(
+            out = transport.shell_root(
                 serial, "ps -A | grep '[d]evice_cycle_runner'",
                 timeout_s=5, check=False)
             if (out or "").strip():

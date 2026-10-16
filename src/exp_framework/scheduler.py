@@ -16,12 +16,9 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import subprocess
 import sys
-import tempfile
-import threading
 import time
 import fcntl
 from pathlib import Path
@@ -33,6 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 from exp_framework.utils.code_version import src_hash
 from exp_framework.utils.exp_lock import (CURSOR_FILE,
                                           is_delayed,
+                                          exp_lock_archive,
                                           exp_lock_list,
                                           exp_lock_stamp_head,
                                           exp_lock_release)
@@ -47,6 +45,7 @@ DEFAULT_POLL_S = 5.0
 STALE_HEARTBEAT_S = 120.0   # 存活心跳陈旧阈值（>即视为进程可能已死）
 MAX_LAUNCH_AGE_S = 120.0    # launch 占位最大年龄（超过且 pid 死 → 重试）
 RETRY_MAX = 3               # 同一 queued 项连续 spawn 失败次数上限
+ARCHIVE_KEEP = 20           # 每设备 cursor 里保留的最近终态项数；更早的滚动归档到 history
 
 _fail_counts: Dict[str, int] = {}   # 进程内 spawn 失败计数（重启清零）
 
@@ -202,7 +201,31 @@ def tick() -> Dict[str, List[str]]:
         exp_lock_stamp_head(platform, device, proc.pid)
         actions.setdefault(key, []).append(
             f"launched {head['exp_id']} pid={proc.pid}")
+    _archive_sweep(d, actions)
     return actions
+
+
+def _archive_sweep(d: Dict[str, Any], actions: Dict[str, List[str]]) -> None:
+    """每拍对每个设备滚动归档终态项（只留最近 ARCHIVE_KEEP 个）。
+
+    放在排队逻辑之后、独立 try：归档失败（历史文件坏/磁盘问题）只记录，绝不能让队列推不动；
+    但也不静默——失败原因进 actions，会随 `[sched] tick` 日志打印。
+    exp_lock_archive 只移 done/failed/stopped/cleanup_failed，且各自带 @_with_lock，
+    不会动 queued/running。"""
+    for key, entry in (d.get("entries") or {}).items():
+        terminal = [r for r in entry.get("runs", [])
+                    if r.get("state") in ("done", "failed", "stopped", "cleanup_failed")]
+        if len(terminal) <= ARCHIVE_KEEP:
+            continue
+        platform = entry.get("platform", key.split(":", 1)[0])
+        device = entry.get("device", key.split(":", 1)[1])
+        try:
+            res = exp_lock_archive(platform, device, keep=ARCHIVE_KEEP)
+        except Exception as exc:     # noqa: BLE001 — 归档是附带职责，失败不得拖垮调度
+            actions.setdefault(key, []).append(f"archive failed: {type(exc).__name__}: {exc}")
+            continue
+        if res.startswith("ok:moved=") and res != "ok:moved=0":
+            actions.setdefault(key, []).append(f"archived {res.split('=')[1]} 个终态项 → history")
 
 
 # ---------------- 单实例 / ensure ----------------

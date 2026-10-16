@@ -1,6 +1,5 @@
 """Generic configuration helpers (sample_config partial overrides)."""
 
-from typing import Any, Dict
 
 
 def deep_merge(base: dict, override: dict) -> dict:

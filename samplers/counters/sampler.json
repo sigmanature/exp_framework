@@ -1,0 +1,22 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "mTHP 16kB 计数器（transparent_hugepage/hugepages-16kB/stats/*）周期采样",
+  "source": {
+    "read": "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/stats/{key}",
+    "output": "raw_samples.csv"
+  },
+  "params": {
+    "interval_s": {
+      "type": "integer",
+      "description": "采样间隔（秒）；不写则继承 sample_config.cycle_sample.interval_s"
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "统计项文件名"
+    }
+  }
+}

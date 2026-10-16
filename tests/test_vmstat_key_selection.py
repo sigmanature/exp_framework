@@ -15,9 +15,8 @@ from unittest import mock
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
-from exp_framework.order0_fragment_sampler import (  # noqa: E402
+from exp_framework.tools.order0_fragment_sampler import (  # noqa: E402
     _parse_vmstat_patterns,
-    flatten_vmstat_keys,
     select_vmstat_keys,
     write_selected_csv,
     collect,
@@ -100,13 +99,11 @@ class VmstatKeySelectionTests(unittest.TestCase):
             self.assertNotIn("pgmigrate_success", selected)
             self.assertNotIn("nr_free_pages", selected)
 
-    def test_regression_equivalent_to_flatten_vmstat_keys(self) -> None:
-        """No patterns => select_vmstat_keys must equal legacy flatten per-key."""
-        legacy = flatten_vmstat_keys(FAKE_VMSTAT)
-        new_default = select_vmstat_keys(FAKE_VMSTAT, [], "append")
-        self.assertEqual(new_default, legacy)
-        self.assertEqual(new_default, sorted(set(legacy)))
-        self.assertEqual(legacy, DEFAULT_HIT)
+    def test_no_patterns_selects_exactly_the_builtin_whitelist(self) -> None:
+        """No patterns => only the built-in whitelist, sorted and unique (fixed expectation, no old impl kept)."""
+        selected = select_vmstat_keys(FAKE_VMSTAT, [], "append")
+        self.assertEqual(selected, sorted(set(selected)))
+        self.assertEqual(selected, DEFAULT_HIT)
 
     def test_parse_vmstat_patterns_comma_and_repeat(self) -> None:
         self.assertEqual(
@@ -207,9 +204,9 @@ class CollectIntegrationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             stderr = io.StringIO()
             with mock.patch.dict(os.environ, {"VMSTAT_KEY_PATTERNS": "pgdemote_*"}):
-                with mock.patch("exp_framework.order0_fragment_sampler.sample_once", fake_sample_once):
-                    with mock.patch("exp_framework.order0_fragment_sampler.SamplerState", state_factory):
-                        with mock.patch("exp_framework.order0_fragment_sampler.signal.signal", lambda *a: None):
+                with mock.patch("exp_framework.tools.order0_fragment_sampler.sample_once", fake_sample_once):
+                    with mock.patch("exp_framework.tools.order0_fragment_sampler.SamplerState", state_factory):
+                        with mock.patch("exp_framework.tools.order0_fragment_sampler.signal.signal", lambda *a: None):
                             with contextlib.redirect_stderr(stderr):
                                 collect(_collect_args(tmpdir))
             log = stderr.getvalue()

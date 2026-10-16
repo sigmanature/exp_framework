@@ -52,25 +52,56 @@
    vmstat 尾快照、能耗差分、指标推导）。**位于 finally 中，无论 run 正常
    结束、被打断还是异常，都保证执行**。
 
-## 4. 目录结构
+## 4. 目录结构与边界
 
 ```
-scripts/
-├── experiment/              # 前端框架（通用，与具体实验无关）
-│   ├── experiment.py        # Experiment 基类 + 注册表（REGISTRY/register）
-│   ├── config.py            # 配置加载/解析、采样配置默认值、运行时清单写入
-│   ├── sample.py            # sample_start / sample_end（观测设施启停）
-│   └── runner.py            # CLI 入口与流程编排、信号处理、设备清理
-├── experiments/             # 实验后端（每个实验一个模块）
-│   └── memstress.py         # class Memstress(Experiment)：app 冷启动压力
-├── config/                  # 输入配置模板（用户复制修改）
-│   ├── baseline_4k_config.json            # baseline 全 4K 实验（99 包，120 轮）
-│   ├── kfragd_config.json                 # kfragd 100ms 实验（含 kswapd/kcompactd/kcompressd tasktime）
-│   ├── default_memstress_config.json      # 通用 memstress 模板（100 包）
-│   └── compact_daemon_precond_config.json # compact daemon 预碎片化实验（50 轮）
-├── run_memstress_and_collect_logs.py  # 旧入口兼容薄壳（原 CLI 不变）
-└── utils/                   # adb/采样/trace 等底层工具（与框架无关）
+.
+├── src/exp_framework/
+│   ├── cli.py  modes.py  scheduler.py  queue_control.py   # 核心入口：expf 命令、调度器、队列
+│   ├── experiment/            # 框架核心：runner（流程编排）、config、validation、manifest（清单）、
+│   │   │                      #   sampler（采样器契约）、platform（平台契约）、declared（params/outputs 声明）、
+│   │   │                      #   pyplugins（单文件 Python 插件加载）、artifacts（产物索引）、monitor、session
+│   │   └── samplers/          # 内置采样器（Python 类）
+│   ├── transport/             # 传输层：怎么到达设备侧。adb.py / ssh.py / local.py + 契约与注册表（__init__）
+│   ├── backend/               # 内置后端（memstress、madvise_pagout、frag_ab、idle…）+ packaged（外部脚本后端）
+│   ├── platform/              # 平台插件，**每个平台一个目录，平台专有代码全在里面**
+│   │   ├── pixel/             #   Pixel 6：冷却/锁频（prep.py）、热模型、重打包刷 vendor_boot（boot.py、vendor_boot.py）
+│   │   ├── cvd/        #   虚拟设备 CVD：拉起/停止、guest 准备、装 synthetic APK
+│   │   └── linux.py           #   Linux 主机/虚拟机（ssh 或本机）：什么都不替你做，见 spec/transport.md §8
+│   ├── utils/                 # 跨平台通用工具：adb、exec_proc（进程生命周期）、android_device（通用设备动作）、
+│   │                          #   preferences（共享偏好 ~/.config/expf/preferences.json）、
+│   │                          #   采样/解析辅助、kernel_boot_utils（通用的 boot 参数读回比较）、exp_lock（队列）
+│   ├── tools/                 # 独立分析/构建/采集脚本（见下），核心不 import 它们
+│   └── ui/                    # expf ui（Qt 看板）；target_logic.py（测试目标的纯逻辑，无 Qt）/ target_panel.py（传输卡片与选项对话框）
+├── samplers/  backends/  platforms/   # 外部插件：目录 + 清单（docs/spec/manifest.md）或单个 .py（docs/spec/plugins.md），
+│                              #   仓库根、~/.config/expf/、$EXPF_PLUGIN_DIRS 三处都认；与内置同一契约
+├── config/                    # 实验配置模板（config_version: 2）
+├── scripts/                   # 命令入口：与 tools/ 同名的薄壳、迁移/清理/生成脚本
+├── tests/  docs/  references/
 ```
+
+边界规则（一句话）：**核心不认识任何具体设备。** 凡是“这台设备怎么拉起、怎么刷、怎么冷却”的代码和它的配置字段，
+放进该平台自己的目录（`platform/<名>/`）；`utils/` 里只放对所有平台都成立的东西。判断办法：
+这段代码换一种设备还能原样跑吗？不能 → 属于某个平台。
+
+**插件的统一契约**（采样器、后端、平台三种一视同仁，不管是内置 Python 类、清单型包还是单文件 Python 插件）：
+
+- **`params`**：声明自己在 config 里接受哪些键（类型/默认值/枚举/说明/必填，与清单同一套词汇）。声明了就严格校验、
+  默认值由框架合并、UI 出提示；没声明就原样透传。→ `docs/spec/manifest.md` §3、§10
+- **传输**：设备侧的命令执行与传文件只经 `exp_framework.transport`，平台声明支持哪些传输、默认哪个，用户在
+  `config.transport` 里按“名字加参数”选。核心不再认识 adb。→ `docs/spec/transport.md`
+- **`outputs`**：声明自己往运行目录写哪些文件、各是什么角色；运行结束时框架据此写 `artifacts.json`
+  （没声明者的文件照列，标 `other` 并提示）。→ `docs/spec/artifacts.md`
+- **出错不静默**：Python 插件加载失败整文件回滚、重名不覆盖，原因在 stderr、校验报错和 `expf manifest check` 里都能看到。
+  → `docs/spec/plugins.md`
+
+共享偏好（编辑器命令等）在 `~/.config/expf/preferences.json`，expf CLI / UI / log_view 同读一份，分层与来源见 `docs/spec/preferences.md`。
+
+三类东西不要混：
+- **核心**（`experiment/`、`cli.py`、`scheduler.py`…）：定义契约，不知道具体平台/具体采样器。
+- **插件**（`platform/*`、`backend/*`、`experiment/samplers/*`、外部包）：实现契约，自包含；字段由自己声明（`params`）。
+- **工具**（`tools/*`）：一次性/按需运行的分析、构建、采集脚本。想让某个能力成为框架的一等公民，请做成采样器/后端包，
+  而不是让核心去 import 工具。`python3 scripts/<名>.py` 是同名薄壳入口。
 
 ## 5. 后端接口契约
 
@@ -97,29 +128,60 @@ class Experiment(ABC):
 约束只有一条：**run() 必须能在 stop_event 置位后尽快退出**（轮询型天然满足；
 阻塞型需自行分片或设超时）。
 
-## 6. 设备权限（root / su 自动选择）
+### 采样器契约
 
-框架不再要求配置或传参指定 `use_su`。`utils/adb_utils.ensure_privilege()` 在
-runner 启动时探测一次权限模式，并把模块级函数对象 `adb_shell_root` 绑定为
-具体实现：
+采样层的每个功能是一个自包含的 `Sampler`：自己拥有配置读取、状态、启停、设备端清理与残留检查。
+框架（`experiment/sample.py`）只持有注册表（`@register_sampler`）并按契约循环调用，不知道任何采样器的内部细节。
+采样器有两种形态，**在 config 里写法完全一致**：
 
-1. `adb shell id` 已是 uid=0 → **直接模式**（adbd 以 root 运行，零前缀）
-2. `adb root`（adbd 重启后验证 uid=0）→ **直接模式**
-3. `su -c id` 可用 → **su 模式**（`adb shell su -c ...`，写 sysfs 时自动
-   使用交互 TTY 兼容部分设备）
-4. 全部失败 → 抛错拒绝启动实验（早停，避免各处隐性失败）
+- **内置**：`experiment/samplers/` 下的 Python 类（tasktime / trace / simpleperf / lock_stat / vmstat 起止快照 / power /
+  周期引擎 / logcat），处理复杂时序。
+- **包**：目录 + 清单（`samplers/<名>/sampler.json`，也可放 `~/.config/expf/samplers/` 或 `EXPF_PLUGIN_DIRS`）。
+  `source` 型是声明式的“读文件/跑命令 → CSV”（counters / vmstat / buddyinfo / pagetypeinfo / thermal / cpufreq / migref /
+  patch_hits / drop_caches / fragmem 都是这种）；`entry` 型是运行一个程序（SIGINT 停止，产物回收）。
+  规范见 [spec/manifest.md](spec/manifest.md)。包与内置同名是错误，不会静默覆盖。
 
-调用方统一使用 `adb_utils.adb_shell_root(...)`（模块属性引用，绑定生效）；
-未探测即调用会显式报错。普通命令（am/pm/dumpsys/input，shell 身份即可）
-仍走 `adb_shell(...)`，不受影响。
+**开关语义：键存在才启用，不写就是关闭**（`enabled: false` 可显式关掉一个已列出的）。默认层
+`config/default_sample_config.json` 只放参数默认值、从不含 `enabled`；参数默认值的优先级是
+采样器自己的声明 ＜ 默认层 ＜ 实验 config。合并结果对每个采样器显式写出 `enabled`，进 `run_manifest.json`。
+唯一例外：`logcat`/crash 检测是“后端有目标包就开”（它会让实验在目标包 crash 时停止，属于实验正确性），
+启用状态写进 manifest 的 `crash_detection`；实际启动的采样器清单写进 `samplers`。
 
-## 7. 输入配置示例
+类属性：`order`（启动顺序，小的先；内置 tasktime 10 → trace 20 → simpleperf 30 → lock_stat 40 → entry 型包 35 →
+vmstat 起止快照 50 → power 60 → 周期源包 70 → 周期引擎 80 → logcat 90）、`config_key`（对应 `sample_config` 的键）、
+`periodic`（周期源：只提供 probe，由周期引擎统一采样）、`required`（`False` = 启动失败只记录、不中止实验）。
+
+| 方法 | 谁实现 | 出错语义 |
+|---|---|---|
+| `applies()` | 采样器（读自己的配置段） | — |
+| `start()` | 采样器 | 可以直接抛 = 中止实验，框架先**倒序 stop 已启动的**再上抛；`required = False` 的只记录、不中止 |
+| `stop()` | 采样器 | 可以直接抛，框架 `safe_call` 隔离，错误进 `sess.errors` → 回合摘要 `errors` |
+| `finalize()`（可选） | 采样器 | 所有采样器 stop 之后的主机端后处理（慢操作放这里，不拉长其他采样器的采集窗口） |
+| `cleanup_remote(serial)` / `residuals(serial)`（类方法，可选） | 采样器 | 设备端残留清理/检查，不依赖实例，信号路径也会调；逐个隔离 |
+
+停止顺序 = 启动顺序的逆序；`finalize` 在全部 stop 之后按启动顺序执行。作者不需要写任何
+防御性 try/except——契约是"你可以直接抛，框架负责隔离"。
+
+新增一个采样器 = 新增一个模块并 `@register_sampler`，不需要改框架文件。
+
+## 6. 设备权限（root / su / sudo 自动选择）
+
+框架不要求配置或传参指定 `use_su`。每种传输在 runner 启动时（`transport.ensure_privilege(serial)`）探测一次特权模式并记在
+该设备的传输实例上；之后 `transport.shell_root(serial, cmd)` 按探测结果执行。**没探测就调用会显式报错**，不会悄悄降级。
+
+- **adb**：① `adb shell id` 已是 uid=0 → 直接；② `adb root`（等设备重连后验证 uid=0）→ 直接；③ `su -c id` 可用 → su 模式
+  （`adb shell su -c ...`，写 sysfs 时自动使用交互 TTY 兼容部分设备）；④ 全部失败 → 抛错拒绝启动实验（早停）。
+- **ssh / local**：uid 0 → 直接；否则 `sudo -n`；ssh 还可以用 `password_file` 的密码经标准输入交给 `sudo -S`。
+
+普通命令（am/pm/dumpsys/input，shell 身份即可）走 `transport.shell(...)`，不受影响。传输的细节见 [spec/transport.md](spec/transport.md)。
+
+## 7. 输入配置示例（config_version 2）
 
 ```json
 {
+  "config_version": 2,
   "config": {
-    "interval_s": 60,
-    "counters": ["anon_fault_alloc", "swpin", "swpout"],
+    "exp_ctx": {"exp_name": "my_exp", "platform": "pixel"},
     "backend": {
       "name": "memstress",
       "config": {
@@ -129,38 +191,57 @@ runner 启动时探测一次权限模式，并把模块级函数对象 `adb_shel
         "hold_ms": 15,
         "seed": 20260617
       }
-    }
+    },
+    "platform": {"cooldown": false},
+    "sysctl_nodes": [
+      {"param": "swappiness", "path": "/proc/sys/vm/swappiness", "expected": "60"}
+    ]
   },
   "sample_config": {
-    "vmstat": {"keys": null, "interval_s": 60,
-               "buddyinfo": {"enabled": false, "interval_s": 5}},
+    "cycle_sample": {"interval_s": 60},
+    "vmstat": {"keys": ["anon_fault_alloc", "swpin", "swpout"]},
+    "buddyinfo": {"interval_s": 5},
     "trace": {"captures": [{"name": "main", "buffer_kb": 16384,
                             "events": ["vmscan:mm_vmscan_reclaim_pages"]}]},
     "tasktime": {"procs": ["kswapd0"]},
-    "lock_stat": {"enabled": false},
-    "power": {"odpm": false}
+    "power": {}
   }
 }
 ```
 
+要点：
+
+- `config_version: 2` 必填；`exp_ctx.platform` 是**平台身份的唯一来源**（必填，已注册的平台名），
+  `config.platform` 只放该平台自身的扁平设置。旧字段（`exp_ctx.domain`、`platform: {name, config}`、
+  `cycle_sample.probes`、没有 `config_version`）一律报错并提示 `scripts/migrate_sample_config.py`，不保留兼容代码。
+- `sample_config` 里**只列要开的**；没列的（这里的 simpleperf、lock_stat、cpufreq、thermal…）就是关闭。
+  列出但没写参数的（`"power": {}`）取默认。未知键、拼写错误、参数类型不对都在入队前被 `validate_config` 拒绝。
+- 不跑实验就能核对：`expf validate`（离线，打印它实际会做什么）、`expf check`（设备只读）。
+
 ## 8. 如何新增一个实验后端
 
-以 madvise pagout micro bench 为例：
+**不想写 Python（只是要跑一个脚本）**：做一个包 `backends/<名>/`，放一个 `run.sh` 加空的 `backend.json`，
+config 里写 `"backend": {"name": "<名>"}` 即可；退出码非 0 = 实验失败，Ctrl-C 发 SIGINT，产物写进 `$EXPF_OUT`
+自动回收。可选 `prepare` / `cleanup` 钩子与 `params`。规范见 [spec/manifest.md](spec/manifest.md) §6，
+检查用 `expf manifest check`。
+
+**需要 Python（复杂业务逻辑）**——以 madvise pagout micro bench 为例：
 
 1. **新建 `experiments/madvise_pagout.py`**：
 
 ```python
-from experiment.experiment import Experiment, register
+from exp_framework.experiment.experiment import Experiment, register
 
 @register("madvise_pagout")
 class MadvisePagout(Experiment):
 
     def prepare(self):
-        # 设备准备（唤醒/解锁/锁频/冷却）+ bench 构建/推送/参数校验
-        from utils.device_prep import ensure_awake_unlocked_and_stay_awake
-        ensure_awake_unlocked_and_stay_awake(self.serial, out_dir=self.out_dir,
-                                             retries=3, retry_sleep_s=2,
-                                             stop_event=self.stop_event)
+        # 设备准备（唤醒/解锁）+ bench 构建/推送/参数校验。冷却/锁频是 Pixel 平台的事
+        # （platform/pixel/prep.py，由 config.platform 开关），后端不直接碰。
+        from exp_framework.utils.android_device import unlock_and_stay_awake
+        unlock_and_stay_awake(self.serial, retries=3, retry_sleep_s=2,
+                              stop_event=self.stop_event)
+        return {}
 
     def run(self):
         rounds = 0
@@ -171,13 +252,13 @@ class MadvisePagout(Experiment):
 ```
 
 2. **新建 `config/madvise_pagout_config.json`**：定义 `backend.config` 参数
-   与需要的 `sample_config` 采样项（模板可复制 baseline_4k_config.json）。
+   与需要的 `sample_config` 采样项（模板可复制 baseline_4k_config.json）；别忘了 `config_version: 2` 与
+   `exp_ctx.platform`。
 
 3. **运行**：
 
 ```bash
-python3 -m experiment.runner --serial <serial> \
-    --from-config config/madvise_pagout_config.json
+expf enqueue --config config/madvise_pagout_config.json --serial <serial>
 ```
 
 采样、设备准备、Ctrl-C 打断、清理、归档全部自动获得。新后端需要关心的
@@ -189,19 +270,22 @@ python3 -m experiment.runner --serial <serial> \
 - **Ctrl-C / SIGTERM**：置位 stop_event，同时启动设备清理线程（trace probe
   停止、tasktime 终止）。`backend.run()` 检测到 stop_event 后尽快返回；
   `sample_end` 在 finally 中必然执行，最后进程以退出码 130 结束。
-- **`--stop`**（另一进程请求）：对设备侧发送停止信号，运行中的宿主进程
-  自行完成收尾。
+- **`expf cancel <exp_id>`**（另一进程请求）：对运行中的 runner 发 SIGTERM，
+  走与 Ctrl-C 完全相同的收尾路径。
 - **异常路径**：run 中途抛异常时，`sample_end` 依然执行（采样产物不丢），
-  随后设备清理，异常继续上抛。
+  随后先停设备端遗留、再统一收尾放锁，异常继续上抛。
 
-## 10. 兼容层
+### 出错语义：按"是否已申请资源"划分
 
-`run_memstress_and_collect_logs.py` 是旧入口的薄壳：原 CLI 参数全部保留
-（`--package/--burst-size/--seed/--from-manifest/...`），内部组装成新格式
-配置后调用统一前端。`launch_baseline_4k.sh` 等外部脚本无需改动（其
-MANIFEST 默认值已指向新配置模板 `scripts/config/baseline_4k_config.json`）。
+runner 生命周期分两段（见 `experiment/runner.py` 模块文档）：
 
-## 11. 术语对照
+- **无锁阶段**（peek 队首 → 读配置 → 形状校验）：没有申请任何资源，出错就
+  快速返回。配置类错误拒绝该队列项（`config_invalid`），不占设备。同一份
+  校验（`experiment/validation.py`）也在入队时执行，非法配置不入队。
+- **认领锁之后**：认领与 `try` 之间只有不会抛的赋值，之后的任何出错都落在同一个
+  try/finally，`_close_session` 是锁的唯一出口，保证一定放锁。
+
+## 10. 术语对照
 
 | 旧叫法（已弃用） | 新叫法 | 含义 |
 |---|---|---|
@@ -210,7 +294,7 @@ MANIFEST 默认值已指向新配置模板 `scripts/config/baseline_4k_config.js
 | backend | **experiment 后端 / Experiment** | 描述"跑什么"的类 |
 | sample_config | **sample_config** | 采样项配置（含义不变） |
 
-## 12. 队列与调度（v2）
+## 11. 队列与调度（v2）
 
 实验不直接启动，而是入队后由调度器按设备串行执行：
 

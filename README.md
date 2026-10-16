@@ -11,122 +11,83 @@ The main output is `summary.md`, which reports:
 
 ## What you need
 
-- An Android device connected via adb
-- A rooted device (the script wraps root commands with `su -c` by default; if you already ran `adb root`, use `--no-use-su` instead)
+- An Android device connected via adb, **with root** (`adb root`-able or `su`; the framework probes this itself — see [docs/architecture.md](docs/architecture.md) §6 — and refuses to start if neither works)
 - Python 3.10 or newer
 - A kernel that exposes both of these paths:
   - `/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled`
-- `/sys/kernel/mm/transparent_hugepage/hugepages-16kB/stats`
+  - `/sys/kernel/mm/transparent_hugepage/hugepages-16kB/stats`
 - Some apps installed on the device that you want to test
 
 ## Python environment
 
-Install the Python environment with:
-
 ```bash
-python3 -m pip install -r requirements.txt
+python3 -m pip install -e .      # installs the `expf` command (src layout)
+# or: python3 -m pip install -r requirements.txt  and prefix commands with PYTHONPATH=src
 ```
 
 ## Reproduction Commands
 
-Replace `<YOUR_DEVICE_SERIAL>` with your device's adb serial from `adb devices`.
+Replace `<SERIAL>` with your device's adb serial from `adb devices`. Experiments go through a
+per-device queue (one run per device at a time); `expf enqueue` adds one and makes sure the scheduler is running.
 
-### 1) 4 KB baseline (16KB THP disabled)
-
-The main script never touches the THP mode; it is your job to set it before the run. For the baseline run, set `hugepages-16kB/enabled` to `none` first.
-
-```bash
-adb -s <YOUR_DEVICE_SERIAL> shell "su -c 'echo none > /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'"
-python3 scripts/run_memstress_and_collect_logs.py \
-  --serial <YOUR_DEVICE_SERIAL> \
-  --from-manifest config/default_memstress_manifest.json \
-  --out ./output                # base：实际运行目录 = <base>/<exp_id>，自动按时间排布
-
-adb -s <YOUR_DEVICE_SERIAL> shell "su -c 'cat /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'"
-```
-
-The final `cat` should still show `[none]` for `hugepages-16kB/enabled`.
-
-### 2) 16 KB THP run (16KB THP enabled)
+Check what a config will do **before** touching the device — both are safe:
 
 ```bash
-adb -s <YOUR_DEVICE_SERIAL> shell "su -c 'echo always > /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'"
-adb -s <YOUR_DEVICE_SERIAL> shell "su -c 'echo always > /sys/kernel/mm/transparent_hugepage/defrag'"
-python3 scripts/run_memstress_and_collect_logs.py \
-  --serial <YOUR_DEVICE_SERIAL> \
-  --from-manifest config/default_memstress_manifest.json \
-  --out ./output
-
-adb -s <YOUR_DEVICE_SERIAL> shell "su -c 'cat /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'"
+expf validate config/default_memstress_manifest.json                    # offline: what this config will do
+expf check    config/default_memstress_manifest.json --serial <SERIAL>  # device, read-only
 ```
-**It's not suggested to change the random seed in default_memstress_manifest.json.**
+
+### 1) 4 KB baseline (16KB THP disabled) and 2) 16 KB THP run
+
+The THP mode is part of the config (`sysctl_nodes` / `boot_params`), applied and read back by the framework
+at the start of every run — you no longer set it by hand. Use the matching pair of templates, one run each (do not interleave):
+
+```bash
+expf enqueue --serial <SERIAL> --config config/baseline_4k_nokcompressd.json  --out-base ./output
+expf enqueue --serial <SERIAL> --config config/baseline_16k_nokcompressd.json --out-base ./output
+expf list --serial <SERIAL>          # queue state
+```
+
+`expf apply <config> --serial <SERIAL>` sets the same `sysctl_nodes` without running anything (refused while an
+experiment is running there). **It's not suggested to change the random seed** in the memstress config.
+
 ## How to adapt it to your own device
 
 ### Replace the package list
-
-If you want run the experiment with your own apps,a quick way to get installed package names:
 
 ```bash
 adb shell pm list packages | sed 's/package://' > my_packages.txt
 ```
 
-Then edit the `packages` field in `config/default_memstress_manifest.json`, or create a new manifest file.
+Then edit `config.backend.config.packages` in a copy of `config/default_memstress_manifest.json`.
 
+### Change a parameter
 
-### If you are using adb root
+Copy a template from `config/`, edit it, run `expf validate` on it, then `expf enqueue`. Configs use
+`config_version: 2` (see "配置格式" below); an old-format config must be migrated first with
+`python3 scripts/migrate_sample_config.py <path> --write`.
 
-If you already ran `adb root`, add `--no-use-su` to skip the `su -c` wrapper:
+### Memstress parameters (`config.backend.config`)
 
-```bash
-python3 scripts/run_memstress_and_collect_logs.py \
-  --serial <YOUR_DEVICE_SERIAL> \
-  --from-manifest config/default_memstress_manifest.json \
-  --out ./output \
-  --no-use-su
-```
-
-### Change a single parameter
-
-For example, to use a different output directory:
-
-```bash
-python3 scripts/run_memstress_and_collect_logs.py \
-  --serial <YOUR_DEVICE_SERIAL> \
-  --from-manifest config/default_memstress_manifest.json \
-  --out ./output
-```
-
-### Manifest parameters explained
-
-`config/default_memstress_manifest.json` is the default configuration file. You normally do not need to change it, but if you want to tune the experiment, these are the fields you can edit:
+Defaults are what the backend uses when a key is absent (see `backend/memstress.py`).
 
 | Field | Meaning |
 |---|---|
-| `serial` | The adb serial of the target device. The command-line `--serial` overrides this value. |
-| `config.counters` | The kernel THP stats counters to sample. The default set is `anon_fault_alloc`, `anon_fault_fallback`, `anon_fault_fallback_charge`, `split`, `swpin`, `swpout`, `zswpout`. |
-| `config.interval_s` | How often, in seconds, the script reads the THP stats. Default is 60 seconds. |
-| `config.use_su` | Whether to wrap root commands with `su -c`. Default is `true`. Set to `false` if you already ran `adb root`. |
-| `config.no_network_check` | Whether to skip the network connectivity check. Default is `true`, so the network check is skipped. |
-| `config.max_cycles` | Total number of memstress cycles. In each cycle the script launches a burst of apps. Default is 120. |
-| `config.memstress.packages` | The list of package names that the workload will launch. This is the most common field to change for your own device. |
-| `config.memstress.burst_size` | How many apps to launch in each cycle. Default is 4. |
-| `config.memstress.hold_ms` | How long, in milliseconds, each app stays in the foreground before going home. Default is 15. |
-| `config.memstress.launch_gap_ms` | Delay in milliseconds between app launches within the same cycle. Default is 15. |
-| `config.memstress.cycle_sleep_ms` | Delay in milliseconds between the end of one cycle and the start of the next. Default is 1000. |
-| `config.memstress.seed` | Random seed for shuffling the app order. Fixing this makes the experiment reproducible. Default is 20260617. |
-| `config.memstress.mode` | `launch_only` (default) launches and holds apps. `interactive` adds a touch step; you usually do not need it. |
-| `config.buddyinfo_interval_s` | How often to sample `/proc/buddyinfo`. Set to 0 to disable. Default is 0. |
-| `config.vmstat_interval_s` | How often to sample `/proc/vmstat`. Set to 0 to disable. Default is 10. |
+| `packages` | The list of package names that the workload will launch. The most common field to change for your own device. |
+| `max_cycles` | Total number of memstress cycles; each cycle launches a burst of apps. Default 50 (the shipped template sets 120). |
+| `burst_size` | How many apps to launch in each cycle. Default 4. |
+| `hold_ms` | How long, in milliseconds, each app stays in the foreground. Default 15. |
+| `launch_gap_ms` | Delay in milliseconds between app launches within the same cycle. Default 15. |
+| `cycle_sleep_ms` | Delay in milliseconds between the end of one cycle and the start of the next. Default 1000. |
+| `seed` | Random seed for shuffling the app order; fixing it makes the run reproducible. If absent/null apps launch sequentially instead. |
+| `mode` | `launch_only` (default) launches and holds apps. `interactive` adds a touch step. |
 
-Full list of command-line parameters:
-
-```bash
-python3 scripts/run_memstress_and_collect_logs.py --help
-```
+What gets sampled is chosen in `sample_config` (a sampler is on **only if its key is present**), e.g.
+`"vmstat": {"interval_s": 10}`, `"buddyinfo": {"interval_s": 5}`, `"power": {}`. `expf validate` lists what is enabled and with which parameters.
 
 ## What output you will get
 
-`--out <base>` 只指定基础目录，实际运行目录自动为 `<base>/<exp_id>`（exp_id = `[exp_name_]时间戳`，秒级唯一，可用 `--exp-name` 加可读前缀）。每次运行生成独立子目录，历史不覆盖。
+`--out-base <base>` 只指定基础目录，实际运行目录自动为 `<base>/<exp_id>`（exp_id = `<exp_name>_<时间戳>`，秒级唯一，exp_name 取配置 `exp_ctx.exp_name`，缺省用 `--exp-name`）。每次运行生成独立子目录，历史不覆盖。
 
 Each run dir will contain:
 
@@ -134,6 +95,7 @@ Each run dir will contain:
 - `derived.csv`: per-window deltas and the fallback ratio
 - `summary.md`: the final summary report
 - `run_manifest.json`: the complete parameters and runtime record of this run
+- `artifacts.json`: index of every file in the run directory (role + producer), written last; see [docs/spec/artifacts.md](docs/spec/artifacts.md)
 - `vmstat_start.json` / `vmstat_end.json`: snapshots of `/proc/vmstat` at the start and end of the experiment
 - `memstress/cycle_log.jsonl`: which apps were launched in each cycle
 
@@ -156,7 +118,7 @@ For the 4 KB baseline run, `fallback_ratio` may stay at zero or otherwise be les
 
 Cuttlefish（CVD，AOSP 的虚拟 Android 设备）复用同一套 memstress 压力（`case=memstress`），设备改由框架自动拉起（`platform=cvd`）。启动 runner 时会自动完成：launch_cvd / adb proxy / adb root / 等 boot / 预检 run_dir+userdata / insmod zram / 安装 60 个 synthetic APK，然后才开始采样。
 
-两个现成模板（cvd 的路径、端口、镜像目录已按本机填好；换机器需改 `config.platform.config`）：
+两个现成模板（cvd 的路径、端口、镜像目录已按本机填好；换机器需改 `config.platform`，它是平台自身的扁平设置，见 `config/cvd_16k_baseline.json`）：
 
 - `config/cvd_16k_baseline.json`：`kfragd_enabled=0`
 - `config/cvd_16k_aggressive.json`：`kfragd_enabled=1`
@@ -171,20 +133,65 @@ python3 -m pip install -e .        # 方式一：安装本仓库（src 布局）
 ```
 
 ```bash
-python3 -m exp_framework.experiment.runner \
-  --serial 127.0.0.1:16532 \
-  --from-config config/cvd_16k_baseline.json \
-  --out ./output
-# aggressive：把 --from-config 换成 config/cvd_16k_aggressive.json
+expf enqueue --serial 127.0.0.1:16532 \
+  --config config/cvd_16k_baseline.json \
+  --out-base ./output
+# aggressive：把 --config 换成 config/cvd_16k_aggressive.json
 ```
 
 前置条件与注意：
 
 - CVD 实例（B profile，端口 16532）可以被 launch；已经在跑则直接复用。
 - 同一个串口同时只允许一个实验：框架用设备锁（`exp_lock`）串行化，重复启动会被拒绝，不会并行互踩。
-- 默认跑完保活 CVD（`config.platform.config.stop_on_exit=false`）；要跑完自动停机就把它改成 `true`。
+- 默认跑完保活 CVD（`config.platform.stop_on_exit=false`）；要跑完自动停机就把它改成 `true`。
 - 产物与 pixel 一致（`summary.md` / `derived.csv` / `run_manifest.json`），另多出 `cvd.log`、`pre_snapshot.txt`、`state/restart_ledger.tsv`，记录设备拉起与 zram/装包证据。
 
+
+## 配置格式（config_version 2）与不跑实验的模式
+
+采样器默认**关闭**：`sample_config` 里**写了键才启用**，不写就是关闭；参数默认值来自采样器自己的声明
+（`config/default_sample_config.json` 只放参数默认值，从不决定开关）。平台身份只有 `config.exp_ctx.platform`
+这一个来源。
+
+```jsonc
+{
+  "config_version": 2,
+  "config": {
+    "exp_ctx": {"exp_name": "my_exp", "platform": "pixel"},
+    "backend": {"name": "memstress", "config": {"packages": ["com.example"]}},
+    "platform": {"cooldown": false},                   // 平台自身的扁平设置
+    "sysctl_nodes": [{"param": "swappiness", "path": "/proc/sys/vm/swappiness", "expected": "60"}]
+  },
+  "sample_config": {
+    "vmstat": {},                                      // 键存在 = 启用，参数取默认
+    "buddyinfo": {"interval_s": 5},
+    "power": {}
+  }
+}
+```
+
+旧格式配置（含 repo 之外的个人模板）必须先迁移，否则 `expf enqueue` 会拒绝并提示：
+
+```bash
+python3 scripts/migrate_sample_config.py <路径...> --write   # 内置逐文件语义等价核对，任何一个不等价则整体不写盘
+```
+
+采样器与后端是**自包含的包**（目录 + 清单），内置的是 Python 类，外部的放 `samplers/<名>/sampler.json`、
+`backends/<名>/backend.json`。写一个：见 [docs/spec/manifest.md](docs/spec/manifest.md)。
+需要写 Python 逻辑时，把单个 `.py` 丢进 `samplers/` `backends/` `platforms/`（仓库根、`~/.config/expf/` 或 `$EXPF_PLUGIN_DIRS`）
+就多一个采样器/后端/平台，`params` 声明与清单同一套词汇：见 [docs/spec/plugins.md](docs/spec/plugins.md)。
+
+前台跑实验与不需要跑完整实验的几个模式（详见 [docs/cli.md](docs/cli.md)）：
+
+| 命令 | 作用 |
+|---|---|
+| `expf run CONFIG --serial S` | 入队并前台跟随一个完整实验：设备忙就排队，日志实时转到前台（同时一直保存在 `run_dir/runner.log`）；Ctrl-C：1 次提示 / 2 次取消本实验 / 3 次清空本设备 / 4 次放弃等待 |
+| `expf validate CONFIG` | 离线校验，并打印这份配置**实际会做什么**（不连设备、不入队） |
+| `expf check CONFIG --serial S` | 设备**只读**检查：回读 sysctl_nodes / boot_params 并比较，检查采样器前置条件；绝不写、不刷机 |
+| `expf apply CONFIG --serial S [--boot-params]` | 写 sysctl 节点（含 zram）并回读，什么都不跑；设备上有 running 实验就拒绝 |
+| `expf sample CONFIG --serial S [--duration N]` | 只启动采样器（走队列 + `idle` 后端），前台跟随，Ctrl-C 停止并落盘 |
+| `expf config list/get/set/unset/test-open` | 共享偏好（编辑器命令模板等；expf UI 与 log_view 共用同一份），`--show-origin` 看每个值来自哪一层，`test-open` 测试打开 |
+| `expf manifest check [路径...]` | 校验采样器/后端包的清单与 Python 插件文件（平台/后端/采样器） |
 
 ## Local GUI dashboard (expf_ui)
 
@@ -201,6 +208,9 @@ expf ui --screenshot ui.png --select-template default_memstress_manifest.json
 python3 scripts/expf_ui_driver.py  # offscreen acceptance driver (QTest)
 ```
 
+- 测试目标 row (above the run parameters): vector cards for **ADB / SSH / 本机** (plus one per plugin transport).
+  Picking a card reshapes the device input, filters the platform list, and writes `config.transport` only when it differs
+  from the platform default; 连接选项… and 测试连接 are generated from the transport's own declaration (see docs/spec/transport.md §7).
 - Layout: five dockable panels — 模板库 / 配置 / 最终 JSON / 运行队列 / 运行审计.
   Each can be dragged, floated into its own window, closed and restored from
   the 视图 menu (视图 → 重置布局 restores the default); the layout persists.
@@ -225,26 +235,24 @@ python3 scripts/expf_ui_driver.py  # offscreen acceptance driver (QTest)
 ## Project file layout
 
 Design docs, queue state machine and the `expf` command reference live in
-[docs/](docs/README.md).
+[docs/](docs/README.md); the directory layout and the boundary rule (core vs. plugins vs. tools) are in
+[docs/architecture.md](docs/architecture.md) §4.
 
 ```text
 .
-├── README.md                           # this file
-├── pyproject.toml                      # standard Python project (src layout)
+├── README.md  SKILL.md  pyproject.toml
 ├── docs/                               # design & reference docs (index: docs/README.md)
-├── config/
-│   ├── default_memstress_manifest.json # default experiment configuration
-│   └── cvd_16k_{baseline,aggressive}.json # Cuttlefish 16K A/B templates
-├── scripts/                            # thin-shell entry points (path-compatible)
-│   ├── run_memstress_and_collect_logs.py   # main script entry
-│   ├── expf_ui.py                          # local GUI dashboard entry
-│   └── expf_ui_driver.py                   # GUI acceptance driver (offscreen)
-└── src/exp_framework/                  # core library
-    ├── run_memstress_and_collect_logs.py   # main script implementation
-    ├── derive_metrics.py                   # generates derived.csv and summary.md
-    ├── backend/                            # case axis: memstress, madvise_pagout, frag_ab
-    ├── platform/                           # platform axis: pixel, cvd
-    ├── experiment/                         # framework: runner / sample / config
-    ├── ui/                                 # expf_ui: Qt dashboard (model/queue/audit)
-    └── utils/                              # modules required by the main script
+├── config/                             # experiment templates (config_version: 2)
+├── samplers/  backends/  platforms/  transports/   # external plugins (dir + manifest, or one .py file), same contract as built-ins
+├── scripts/                            # command entry points: thin shells for tools/, migrate/clean/gen scripts
+└── src/exp_framework/
+    ├── cli.py  modes.py  scheduler.py  queue_control.py   # core entry points
+    ├── experiment/                     # framework core: runner / config / validation / manifest / sampler & platform contracts,
+    │                                   #   declared (params/outputs), pyplugins (single-file plugins), artifacts (run index)
+    ├── backend/                        # built-in backends + packaged (external script) backend
+    ├── platform/                       # one dir per platform; platform-specific code lives inside: pixel/, cvd/
+    ├── transport/                      # how to reach the device side: adb / ssh / local (+ plugin transports)
+    ├── utils/                          # cross-platform helpers (exec_proc, android_device, preferences, ...)
+    ├── tools/                          # standalone analysis/build/capture scripts (core never imports them)
+    └── ui/                             # expf ui (Qt dashboard)
 ```

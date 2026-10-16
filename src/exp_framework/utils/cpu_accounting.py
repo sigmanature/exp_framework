@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Dict
 
-from . import adb_utils
+from exp_framework import transport
 
 
 # ============ schedstat ============
@@ -19,23 +19,18 @@ def read_schedstat(serial: str) -> Dict[str, Dict[str, int]]:
         "kswapd": {"on_cpu_ns": ..., "wait_ns": ..., "timeslices": ..., "pid": ...},
     }
     """
-    import subprocess
     result = {}
     
     for name in ["kcompactd", "kswapd"]:
         # Find pid
-        cp = subprocess.run(
-            ["adb", "-s", serial, "shell", f"ps -A | grep {name} | head -1"],
-            capture_output=True, text=True, timeout=15)
+        cp = transport.run(serial, f"ps -A | grep {name} | head -1", timeout_s=15)
         parts = cp.stdout.split()
         if len(parts) < 2:
             continue
         pid = parts[1]
         
         # Read schedstat (world-readable, no su needed)
-        cp = subprocess.run(
-            ["adb", "-s", serial, "shell", f"cat /proc/{pid}/schedstat"],
-            capture_output=True, text=True, timeout=10)
+        cp = transport.run(serial, f"cat /proc/{pid}/schedstat", timeout_s=10)
         vals = cp.stdout.strip().split()
         if len(vals) >= 3:
             result[name] = {
@@ -67,8 +62,7 @@ FTRACE_EVENTS = [
 
 def _su_cmd(serial: str, cmd: str, timeout_s: int = 10):
     """Run a single su command via adb without extra sh -c wrapping."""
-    import subprocess
-    adb_utils.adb_shell_root(serial, cmd, timeout_s=timeout_s, check=False)
+    transport.shell_root(serial, cmd, timeout_s=timeout_s, check=False)
 
 
 def setup_ftrace_mm_instance(serial: str, buffer_kb: int = 16384) -> bool:
@@ -89,10 +83,7 @@ def setup_ftrace_mm_instance(serial: str, buffer_kb: int = 16384) -> bool:
         _su_cmd(serial, cmd)
     
     # Verify
-    import subprocess
-    cp = subprocess.run(
-        ["adb", "-s", serial, "shell", f"cat {base}/tracing_on"],
-        capture_output=True, text=True, timeout=5)
+    cp = transport.run(serial, f"cat {base}/tracing_on", timeout_s=5)
     return cp.stdout.strip() == "1"
 
 
@@ -104,13 +95,11 @@ def stop_ftrace_mm_instance(serial: str):
 
 def pull_ftrace_mm_trace(serial: str, out_path: Path) -> int:
     """Pull trace data and save to file. Returns number of lines."""
-    import subprocess
     base = f"/sys/kernel/tracing/instances/{FTRACE_INSTANCE}"
-    from exp_framework.utils import adb_utils
-    out = adb_utils.adb_shell_root(serial, f"cat {base}/trace",
+    out = transport.shell_root(serial, f"cat {base}/trace",
                                    timeout_s=120, check=False)
-    out_path.write_text(cp.stdout, encoding="utf-8")
-    return len(cp.stdout.splitlines())
+    out_path.write_text(out, encoding="utf-8")
+    return len(out.splitlines())
 
 
 def cleanup_ftrace_mm_instance(serial: str):
@@ -196,7 +185,6 @@ def parse_direct_reclaim_time(trace_path: Path) -> Dict[str, float]:
         max_depth = 0
         covered_start = None
         total_covered_s = 0.0
-        last_end_ts = events[0][0]  # track last -1 event timestamp
 
         for ts, delta in events:
             depth += delta
@@ -209,8 +197,6 @@ def parse_direct_reclaim_time(trace_path: Path) -> Dict[str, float]:
                 if covered_start is not None:
                     total_covered_s += ts - covered_start
                     covered_start = None
-            if delta < 0:
-                last_end_ts = ts
 
         # Do NOT count unclosed coverage (unmatched begins at trace end)
         # covered_start is still set means depth never went back to 0

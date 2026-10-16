@@ -1,0 +1,19 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "/proc/buddyinfo 周期采样（各 zone 各阶空闲块数）",
+  "source": {
+    "read": "/proc/buddyinfo",
+    "format": "rows",
+    "labels": [
+      "zone"
+    ],
+    "output": "buddyinfo_samples.csv"
+  },
+  "params": {
+    "interval_s": {
+      "type": "integer",
+      "description": "采样间隔（秒）；不写则继承 sample_config.cycle_sample.interval_s"
+    }
+  }
+}

@@ -19,7 +19,6 @@ import json
 import os
 import re
 import signal
-import shlex
 import subprocess
 import sys
 import threading
@@ -40,17 +39,15 @@ from exp_framework.ui.audit_panel import AuditPanel
 from exp_framework.ui.config_panel import ConfigPanel
 from exp_framework.ui.preview_panel import PreviewPanel
 from exp_framework.ui.queue_panel import QueuePanel
-from exp_framework.ui.registry import (backend_registry,  # noqa: F401
-                                       platform_registry,
-                                       validate_case_platform)
+from exp_framework.ui import target_logic as tl
+from exp_framework.ui.target_panel import (ConnectionOptionsDialog, TargetStrip, bridge,
+                                           run_connection_test)
+from exp_framework.ui.registry import validate_case_platform
 from exp_framework.ui.template_panel import TemplatePanel
 from exp_framework.ui.theme import apply_theme
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-LAYOUT_VERSION = 1  # 面板集合/objectName 变化时 +1，旧布局自动作废
-
-_validate_case_platform = validate_case_platform  # 旧名兼容
-
+LAYOUT_VERSION = 2  # 面板集合/objectName 变化时 +1，旧布局自动作废（2：新增 toolbar_target 工具栏）
 
 def sanitize_name(s: str, fallback: str = "run") -> str:
     s = re.sub(r"[^A-Za-z0-9_-]", "", str(s))[:48]
@@ -58,15 +55,16 @@ def sanitize_name(s: str, fallback: str = "run") -> str:
 
 
 class SettingsDialog(QDialog):
-    """首选项：编辑器命令 / 模板目录 / 默认输出目录（QSettings 持久化）。"""
+    """首选项。编辑器命令存在**共享偏好文件**（~/.config/expf/preferences.json，expf CLI 与 log_view 共用，
+    校验/来源/占位符都来自 utils/preferences.SCHEMA）；模板目录/默认输出目录是本界面私有的，存 QSettings。"""
 
     def __init__(self, parent, settings):
         super().__init__(parent)
         self.setWindowTitle("expf ui 首选项")
         self.settings = settings
+        self.setMinimumWidth(720)
         form = QFormLayout(self)
-        self.editor_edit = QLineEdit(settings.value("editor_cmd", "code"))
-        form.addRow("编辑器命令(可带参数)", self.editor_edit)
+        self._build_editor_rows(form)
         self.tpl_edit = QLineEdit(settings.value(
             "template_dir", str(REPO_ROOT / "config")))
         form.addRow("模板目录", self.tpl_edit)
@@ -83,6 +81,98 @@ class SettingsDialog(QDialog):
         btns.rejected.connect(self.reject)
         form.addRow(btns)
 
+    # ---- 编辑器（共享偏好）----
+
+    EDITOR_KEYS = (("editor.command", "editor_edit", "打开文件的命令"),
+                   ("editor.dir_command", "dir_edit", "打开目录的命令"))
+
+    def _build_editor_rows(self, form) -> None:
+        from exp_framework.utils import preferences as P
+        self.P = P
+        try:
+            self._user = dict(P.load_user())
+            self._load_error = ""
+        except P.PreferencesError as exc:            # 偏好文件坏了：说出来，不假装一切正常
+            self._user, self._load_error = {}, str(exc)
+        if self._load_error:
+            err = QLabel(self._load_error)
+            err.setStyleSheet("color:#b00020")
+            err.setWordWrap(True)
+            form.addRow(err)
+        hint = QLabel("占位符 {file} 文件、{line} 行号、{dir} 所在目录；不经 shell。例: code --goto {file}:{line}。"
+                      "留空 = 不设置，回退 $VISUAL → $EDITOR → code。同一份文件 expf CLI 与 log_view 也在用。")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        for key, attr, label in self.EDITOR_KEYS:
+            edit = QLineEdit(str(self._user.get(key, "")))
+            setattr(self, attr, edit)
+            effective, status, btn = QLabel(), QLabel(), QPushButton("测试打开")
+            effective.setWordWrap(True)
+            status.setWordWrap(True)
+            setattr(self, attr.replace("_edit", "_effective"), effective)
+            setattr(self, attr.replace("_edit", "_status"), status)
+            setattr(self, attr.replace("_edit", "_test_btn"), btn)
+            row = QHBoxLayout()
+            row.addWidget(edit, 1)
+            row.addWidget(btn)
+            form.addRow(label, row)
+            form.addRow("", effective)
+            form.addRow("", status)
+            edit.textChanged.connect(self._refresh_editor_preview)
+            btn.clicked.connect(lambda _=False, k=key: self._test_open(k))
+        self._refresh_editor_preview()
+
+    def _preview_user(self) -> dict:
+        """按对话框里当前输入拼出“如果现在保存”的用户层（空 = 不设置）。"""
+        user = dict(self._user)
+        for key, attr, _ in self.EDITOR_KEYS:
+            text = getattr(self, attr).text().strip()
+            if text:
+                user[key] = text
+            else:
+                user.pop(key, None)
+        return user
+
+    def _refresh_editor_preview(self) -> None:
+        P = self.P
+        for key, attr, _ in self.EDITOR_KEYS:
+            text = getattr(self, attr).text().strip()
+            eff_lbl = getattr(self, attr.replace("_edit", "_effective"))
+            problem = P.template_problem(text) if text else None
+            if problem:
+                eff_lbl.setText(f"✗ {problem}")
+                eff_lbl.setStyleSheet("color:#b00020")
+                continue
+            try:
+                vals = P.resolve(user=self._preview_user())
+                ec = P.effective_dir_editor(vals) if key == "editor.dir_command" else P.effective_editor(vals)
+                msg = f"保存后实际使用: {ec.template}    ← {ec.origin}"
+                v = vals[key]
+                if text and v.origin in ("env", "cli"):
+                    msg += f"\n⚠ 这个值会被 {v.where()} 覆盖，保存了也不会生效"
+                eff_lbl.setText(msg)
+                eff_lbl.setStyleSheet("color:#555")
+            except P.PreferencesError as exc:
+                eff_lbl.setText(f"✗ {exc}")
+                eff_lbl.setStyleSheet("color:#b00020")
+
+    def _test_open(self, key: str) -> None:
+        """测试打开：用**对话框里当前输入**（未保存也行）打开一个测试文件/目录，把运行的命令和结果写在下面。"""
+        P = self.P
+        attr = dict((k, a) for k, a, _ in self.EDITOR_KEYS)[key]
+        status = getattr(self, attr.replace("_edit", "_status"))
+        text = getattr(self, attr).text().strip()
+        problem = P.template_problem(text) if text else None
+        if problem:
+            status.setText(f"✗ {problem}")
+            status.setStyleSheet("color:#b00020")
+            return
+        target, line = P.open_test_target(directory=(key == "editor.dir_command"))
+        vals = P.resolve(user=self._preview_user())
+        res = P.open_target(str(target), line, wait_s=2.0, prefs=vals)
+        status.setText(res.describe())
+        status.setStyleSheet("color:#1b7f3b" if res.ok else "color:#b00020")
+
     def _browse(self):
         d = QFileDialog.getExistingDirectory(self, "输出基础目录",
                                              self.out_edit.text())
@@ -90,7 +180,23 @@ class SettingsDialog(QDialog):
             self.out_edit.setText(d)
 
     def accept(self):
-        self.settings.setValue("editor_cmd", self.editor_edit.text().strip())
+        P = self.P
+        for key, attr, label in self.EDITOR_KEYS:           # 先校验再写，任何一项不合法都不关窗、不写盘
+            text = getattr(self, attr).text().strip()
+            problem = P.template_problem(text) if text else None
+            if problem:
+                QMessageBox.critical(self, "首选项", f"{label}: {problem}")
+                return
+        try:
+            for key, attr, _ in self.EDITOR_KEYS:
+                text = getattr(self, attr).text().strip()
+                if text:
+                    P.set_user(key, text)
+                elif key in self._user:
+                    P.unset_user(key)
+        except P.PreferencesError as exc:
+            QMessageBox.critical(self, "首选项", str(exc))
+            return
         self.settings.setValue("template_dir", self.tpl_edit.text().strip())
         self.settings.setValue("out_base", self.out_edit.text().strip())
         super().accept()
@@ -106,6 +212,11 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("expf", "ui")
         self._tpl_default: Dict[str, str] = {}
         self._tpl_mtime: Optional[float] = None
+        # 测试目标（传输）：由“测试目标”区域独占，不在配置树里；提交/预览/另存为模板时注入 config.transport
+        self._transport_name = ""
+        self._transport_settings: Dict[str, Any] = {}
+        self._transport_explicit = False        # 用户点过卡片或设过选项；否则传输跟着平台的默认走
+        self._test_token: object = object()
 
         # ---- 面板 ----
         self.template_panel = TemplatePanel()
@@ -125,6 +236,11 @@ class MainWindow(QMainWindow):
         self.preview_timer.setSingleShot(True)
         self.preview_timer.setInterval(200)
         self.preview_timer.timeout.connect(self._refresh_preview)
+        # 平台下拉启动时就显示着第一项（pixel）。把它记作“用户没动过的默认”：否则第一个模板的 exp_ctx.platform 永远
+        # 比不过任何东西、被当成“用户改过”而忽略（打开 cvd / linux 模板仍停在 pixel，导出时工具栏还会覆盖模板的平台）
+        self._tpl_default = {"platform": self.platform_combo.currentText(), "exp_name": ""}
+        # 还没载入任何模板时也要有一个选中的传输（跟着当前平台的默认），否则卡片全灰、设备输入没提示
+        self._set_transport(tl.default_transport(self.platform_combo.currentText().strip()) or "adb", {}, explicit=False)
 
         self.template_panel.set_directory(self._template_dir())
 
@@ -145,6 +261,14 @@ class MainWindow(QMainWindow):
     # ---------------- 构建 ----------------
 
     def _build_toolbar(self) -> None:
+        tbt = QToolBar("测试目标")
+        tbt.setObjectName("toolbar_target")
+        tbt.setMovable(False)
+        self.target_strip = TargetStrip()
+        tbt.addWidget(self.target_strip)
+        self.addToolBar(tbt)
+        self.addToolBarBreak()               # 卡片一整排，运行参数在它下面一排
+
         tb = QToolBar("运行参数")
         tb.setObjectName("toolbar_main")
         tb.setMovable(False)
@@ -157,9 +281,9 @@ class MainWindow(QMainWindow):
         tb.addWidget(self.serial_combo)
         refresh_btn = QToolButton()
         refresh_btn.setText("⟳")
-        refresh_btn.setToolTip("刷新 adb devices -l")
+        refresh_btn.setToolTip("刷新 adb devices")
         refresh_btn.clicked.connect(self._refresh_devices)
-        tb.addWidget(refresh_btn)
+        self._refresh_action = tb.addWidget(refresh_btn)         # 只有 adb 能枚举设备，其它传输隐藏它
 
         tb.addWidget(QLabel("平台"))
         self.platform_combo = QComboBox()
@@ -206,7 +330,7 @@ class MainWindow(QMainWindow):
 
         self.platform_label = QLabel("平台: -")
         self.platform_label.setToolTip(
-            "当前模板的 platform 驱动轴；无 platform 块时为 pixel(shim)")
+            "当前选择的平台（exp_ctx.platform）：队列键与平台驱动都由它决定")
         self.statusBar().addPermanentWidget(self.platform_label)
 
     def _make_dock(self, title: str, name: str, widget: QWidget) -> QDockWidget:
@@ -322,6 +446,11 @@ class MainWindow(QMainWindow):
         self.out_edit.editingFinished.connect(lambda: self.settings.setValue(
             "out_base", self.out_edit.text().strip()))
         self.devices_ready.connect(self._on_devices)
+        self.target_strip.transport_chosen.connect(self._on_transport_chosen)
+        self.target_strip.options_requested.connect(self._open_connection_options)
+        self.target_strip.test_requested.connect(self._test_connection)
+        self.platform_combo.currentTextChanged.connect(self._on_platform_changed)
+        bridge().done.connect(self._on_connection_result)
 
     # ---------------- 布局持久化 ----------------
 
@@ -364,19 +493,25 @@ class MainWindow(QMainWindow):
         if not isinstance(data, dict):
             QMessageBox.critical(self, "模板读取失败", f"{path}\n顶层不是对象")
             return
+        data, t_name, t_settings = tl.split_template_transport(data)    # config.transport 归“测试目标”区域，不进配置树
         self.config_panel.load(data, path, keep_checks=keep_checks)
         try:
             self._tpl_mtime = os.path.getmtime(path)
         except OSError:
             self._tpl_mtime = None
         self._apply_template_defaults(data)
+        if t_name:
+            self._set_transport(t_name, t_settings, explicit=True)
+        else:                                                           # 模板没写：跟着平台默认走
+            self._set_transport(tl.default_transport(self.platform_combo.currentText().strip()) or "adb", {},
+                                explicit=False)
         self._toolbar_changed()
         self.statusBar().showMessage(f"已载入模板: {Path(path).name}", 4000)
 
     def _apply_template_defaults(self, data: Dict[str, Any]) -> None:
         """工具栏默认值 = 模板 exp_ctx；用户改过则不覆盖。"""
         ec = (data.get("config") or {}).get("exp_ctx") or {}
-        new_platform = str(ec.get("platform") or ec.get("domain") or "pixel")
+        new_platform = str(ec.get("platform") or "")        # 仅作工具栏初始选中；导出时由工具栏显式写入 exp_ctx.platform
         new_name = str(ec.get("exp_name") or "")
         if self.platform_combo.currentText() in (
                 "", self._tpl_default.get("platform", "")):
@@ -425,6 +560,9 @@ class MainWindow(QMainWindow):
                 f"{path.name} 已存在，覆盖？") != QMessageBox.Yes:
             return
         data = self.model.prune_to_config(strip_underscore=False)
+        block = self._transport_block(self.platform_combo.currentText().strip())
+        if block:
+            data.setdefault("config", {})["transport"] = block
         try:
             path.write_text(json.dumps(data, ensure_ascii=False, indent=2)
                             + "\n", encoding="utf-8")
@@ -447,22 +585,27 @@ class MainWindow(QMainWindow):
     def _refresh_preview(self) -> None:
         cfg = self.build_submit_config()
         self.config_panel.set_field_count(self.preview_panel.show_config(cfg))
-        pl = (cfg.get("config") or {}).get("platform")
-        pname = (pl or {}).get("name") if pl is not None else ""
-        self.platform_label.setText(f"平台驱动: {pname or 'pixel(shim)'}")
+        pname = ((cfg.get("config") or {}).get("exp_ctx") or {}).get("platform") or "-"
+        self.platform_label.setText(f"平台驱动: {pname}")
 
     def build_submit_config(self) -> Dict[str, Any]:
-        """修剪树 + 注入运行参数（serial/exp_ctx）。预览与提交共用。"""
+        """修剪树 + 注入运行参数（exp_ctx.serial/platform/exp_name）。预览与提交共用。
+
+        平台身份必填，没选就**不写**（校验会报“缺 exp_ctx.platform”），而不是默默当成 pixel——
+        否则一份 cvd 的配置会被悄悄提交进 pixel 队列。"""
         cfg = self.model.prune_to_config()
         serial = self.serial_combo.currentText().strip()
-        platform_key = self.platform_combo.currentText().strip() or "pixel"
+        platform_key = self.platform_combo.currentText().strip()
         exp_name = self.exp_name_edit.text().strip()
-        cfg["serial"] = serial
         ec = cfg.setdefault("config", {}).setdefault("exp_ctx", {})
-        ec["platform"] = platform_key
+        if platform_key:
+            ec["platform"] = platform_key
         ec["serial"] = serial
         if exp_name:
             ec["exp_name"] = exp_name
+        block = self._transport_block(platform_key)
+        if block:
+            cfg["config"]["transport"] = block
         return cfg
 
     def _enqueue(self) -> None:
@@ -479,7 +622,10 @@ class MainWindow(QMainWindow):
         if err:
             QMessageBox.critical(self, "无法入队", err)
             return
-        platform_key = self.platform_combo.currentText().strip() or "pixel"
+        platform_key = self.platform_combo.currentText().strip()
+        if not platform_key:
+            QMessageBox.critical(self, "无法入队", "平台为空：请在工具栏选择平台（pixel / cvd）")
+            return
         from exp_framework.cli import _write_spec  # 复用 CLI 的 spec 落盘
         exp_id = (f"{sanitize_name(self.exp_name_edit.text().strip())}_"
                   f"{time.strftime('%Y%m%d_%H%M%S')}")
@@ -570,11 +716,6 @@ class MainWindow(QMainWindow):
 
     # ---------------- 编辑器 / 杂项 ----------------
 
-    def _editor_cmd(self) -> str:
-        return str(self.settings.value("editor_cmd", "")
-                   or os.environ.get("VISUAL") or os.environ.get("EDITOR")
-                   or "code")
-
     def _open_editor(self) -> None:
         if not self.current_template_path:
             QMessageBox.information(self, "用编辑器打开", "请先选择一个模板")
@@ -582,17 +723,15 @@ class MainWindow(QMainWindow):
         self._open_editor_path(self.current_template_path)
 
     def _open_editor_path(self, path: str) -> None:
+        """用共享偏好里的编辑器命令打开（模板不经 shell；失败把命令和原因说清楚）。"""
+        from exp_framework.utils import preferences as P
         try:
-            parts = shlex.split(self._editor_cmd())
-        except ValueError:
-            parts = [self._editor_cmd()]
-        if not parts:
-            QMessageBox.critical(self, "用编辑器打开", "编辑器命令为空（设置）")
+            res = P.open_target(str(path))
+        except P.PreferencesError as exc:                  # 偏好文件坏了
+            QMessageBox.critical(self, "用编辑器打开", str(exc))
             return
-        try:
-            subprocess.Popen(parts + [str(path)])
-        except OSError as e:
-            QMessageBox.critical(self, "用编辑器打开", f"{self._editor_cmd()}: {e}")
+        if not res.ok:
+            QMessageBox.critical(self, "用编辑器打开", res.describe())
 
     def _browse_out(self) -> None:
         d = QFileDialog.getExistingDirectory(
@@ -606,16 +745,98 @@ class MainWindow(QMainWindow):
             self.template_panel.set_directory(self._template_dir())
             self.out_edit.setText(str(self.settings.value("out_base", "")))
 
+    # ---------------- 测试目标（传输） ----------------
+
+    def _transport_block(self, platform: str) -> Optional[Dict[str, Any]]:
+        if not self._transport_name:
+            return None
+        return tl.transport_block(self._transport_name, self._transport_settings, platform)
+
+    def _set_transport(self, name: str, settings: Optional[Dict[str, Any]] = None, explicit: bool = False) -> None:
+        """选定传输：更新卡片选中态、设备输入的形态、平台列表（只在用户明确选了传输时才过滤）。"""
+        self._transport_name = name
+        self._transport_settings = dict(settings or {})
+        self._transport_explicit = explicit
+        self.target_strip.set_transport(name)
+        fields = tl.option_fields(name)
+        self.target_strip.set_options_enabled(bool(fields), "" if fields else "这种传输没有可调的选项")
+        self.target_strip.show_result(None, "")
+        hint = tl.device_hint(name)
+        self.serial_combo.lineEdit().setPlaceholderText(hint.placeholder)
+        self.serial_combo.setToolTip(hint.tooltip)
+        self._refresh_action.setVisible(hint.show_refresh)
+        if hint.fixed:
+            self.serial_combo.setCurrentText(hint.fixed)
+            self.serial_combo.setEnabled(False)
+        else:
+            if not self.serial_combo.isEnabled() and self.serial_combo.currentText() == "local":
+                self.serial_combo.setCurrentText("")                     # 离开“本机”时别把固定的 local 带走
+            self.serial_combo.setEnabled(True)
+        self._filter_platforms()
+        self.preview_timer.start()
+
+    def _filter_platforms(self) -> None:
+        """用户明确选了传输 → 平台列表只列支持它的平台；当前平台不支持就换成第一个并说明（不静默）。
+        还没明确选（传输跟着平台走）→ 列出全部平台。"""
+        all_platforms = list(tl._registries()[0])
+        names = tl.platforms_supporting(self._transport_name) if self._transport_explicit else all_platforms
+        cur = self.platform_combo.currentText().strip()
+        self.platform_combo.blockSignals(True)
+        self.platform_combo.clear()
+        self.platform_combo.addItems(names or all_platforms)
+        self.platform_combo.setCurrentText(cur)
+        self.platform_combo.blockSignals(False)
+        if self._transport_explicit and names and cur not in names:
+            self.platform_combo.setCurrentText(names[0])                 # 触发 _toolbar_changed / _on_platform_changed
+            self.statusBar().showMessage(
+                f"平台已换成 {names[0]}：{cur or '原平台'} 不支持 {self._transport_name} 传输（支持它的平台: {', '.join(names)}）", 8000)
+        elif self._transport_explicit and not names:
+            self.statusBar().showMessage(
+                f"没有已注册的平台支持 {self._transport_name} 传输：需要一个声明了它的平台（见 docs/spec/transport.md）", 10000)
+
+    def _on_transport_chosen(self, name: str) -> None:
+        """用户点了卡片。"""
+        if name == self._transport_name and self._transport_explicit:
+            return
+        keep = self._transport_settings if name == self._transport_name else {}      # 换传输 = 换一套选项
+        self._set_transport(name, keep, explicit=True)
+
+    def _on_platform_changed(self, platform: str) -> None:
+        """平台变了；传输还没被用户明确选过时，传输跟着新平台的默认走。"""
+        if self._transport_explicit:
+            return
+        dt = tl.default_transport(platform.strip())
+        if dt and dt != self._transport_name:
+            self._set_transport(dt, {}, explicit=False)
+
+    def _open_connection_options(self) -> None:
+        dlg = ConnectionOptionsDialog(self, self._transport_name, self._transport_settings,
+                                      lambda: self.serial_combo.currentText().strip())
+        if dlg.exec():
+            self._transport_settings = dlg.settings()
+            self._transport_explicit = True
+            self._filter_platforms()
+            self.preview_timer.start()
+
+    def _test_connection(self) -> None:
+        self._test_token = object()
+        self.target_strip.show_result(None, "测试中…")
+        run_connection_test(self._test_token, self._transport_name, self._transport_settings,
+                            self.serial_combo.currentText().strip())
+
+    def _on_connection_result(self, token: object, ok: bool, text: str) -> None:
+        if token is self._test_token:
+            self.target_strip.show_result(ok, ("✓ " if ok else "✗ ") + text)
+
     def _refresh_devices(self) -> None:
+        settings = dict(self._transport_settings) if self._transport_name == "adb" else {}
+
         def work():
             try:
-                out = subprocess.run(["adb", "devices", "-l"],
-                                     capture_output=True, text=True,
-                                     timeout=10).stdout
+                from exp_framework.transport import create_transport
+                serials = create_transport("adb", settings).devices()        # 尊重 adb_bin 设置
             except Exception:
-                out = ""
-            serials = [ln.split()[0] for ln in out.splitlines()[1:]
-                       if len(ln.split()) >= 2 and ln.split()[1] == "device"]
+                serials = []
             self.devices_ready.emit(serials)
 
         threading.Thread(target=work, daemon=True).start()

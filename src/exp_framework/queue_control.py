@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import signal
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 from exp_framework.utils.exp_lock import (exp_lock_cancel, exp_lock_iter_runs,
                                           exp_lock_start_now)
@@ -59,11 +59,23 @@ def find_runs(exp_id: str) -> List[Dict]:
     return [r for r in exp_lock_iter_runs() if r.get("exp_id") == exp_id]
 
 
+def _not_found(exp_id: str) -> str:
+    """找不到 ≠ 不存在：终态项超过每设备 20 个后会被调度器滚动归档出 cursor。
+    只有这时才说“已归档”；历史读不出来（文件坏）就如实说读不出，不能默默当成“没有”。"""
+    from exp_framework.utils.exp_lock import CursorFormatError, read_history
+    try:
+        if any(item.get("exp_id") == exp_id for item in read_history().get("archived", [])):
+            return "error:already-finished-and-archived(终态项不能再操作；`expf list --archived` 查看)"
+    except CursorFormatError as exc:
+        return f"error:not-found(且归档历史读取失败: {exc})"
+    return "error:not-found"
+
+
 def cancel(exp_id: str) -> str:
     """按 exp_id 停止一个项（queued 撤销 / running 发信号）。"""
     rows = find_runs(exp_id)
     if not rows:
-        return "error:not-found"
+        return _not_found(exp_id)
     return stop_item(rows[0])
 
 
@@ -71,7 +83,7 @@ def start_now(exp_id: str) -> str:
     """取消延时项的等待：'started' / 'not-delayed' / 'error:<原因>'。"""
     rows = find_runs(exp_id)
     if not rows:
-        return "error:not-found"
+        return _not_found(exp_id)
     r = rows[0]
     res = exp_lock_start_now(r["platform"], r["device"], exp_id)
     if res == "ok:started":
@@ -82,18 +94,25 @@ def start_now(exp_id: str) -> str:
 
 
 def clear(platform: Optional[str] = None,
-          device: Optional[str] = None) -> List[Dict]:
+          device: Optional[str] = None,
+          skip_stopping: Sequence[str] = ()) -> List[Dict]:
     """全杀光：范围内所有 queued 撤销 + running 发停止信号。
 
     先撤 queued 再停 running：否则 running 一收尾，调度器下一拍就会把
     下一个 queued 拉起来。返回 [{exp_id, platform, device, state, action}]。
+
+    skip_stopping：已经发过停止信号、正在收尾的 exp_id。不再重发——runner 每收到一次信号就多起一个
+    设备清理线程，在它收尾的同时再来一遍没有好处（前台 Ctrl-C 阶梯的第三下就是这个场景）。
     """
     rows = exp_lock_iter_runs(platform=platform, device=device,
                               states=("queued", "running"))
     rows.sort(key=lambda r: 0 if r.get("state") == "queued" else 1)
+    skip = set(skip_stopping)
     out = []
     for r in rows:
+        action = ("skip:already-stopping" if r["exp_id"] in skip and r.get("state") == "running"
+                  else stop_item(r))
         out.append({"exp_id": r["exp_id"], "platform": r["platform"],
                     "device": r["device"], "state": r["state"],
-                    "action": stop_item(r)})
+                    "action": action})
     return out

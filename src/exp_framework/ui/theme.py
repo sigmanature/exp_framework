@@ -35,6 +35,20 @@ QToolBar QToolButton#primary {{
 }}
 QToolBar QToolButton#primary:hover {{ background: {ACCENT_HOVER}; }}
 
+/* ---- 测试目标：传输卡片（参照 Perfetto 的 Record 页）---- */
+QFrame#transportCard {{
+    background: #ffffff; border: 1px solid {BORDER}; border-radius: 8px;
+}}
+QFrame#transportCard:hover, QFrame#transportCard:focus {{ border-color: {ACCENT}; }}
+QFrame#transportCard[selected="true"] {{ border: 2px solid {ACCENT}; background: #f3f6fb; }}
+QFrame#transportCard QLabel {{ padding-left: 0; background: transparent; }}
+QLabel#cardTitle {{ color: {TEXT}; font-weight: 700; font-size: 14px; }}
+QLabel#cardCaption {{ color: {MUTED}; font-size: 11px; }}
+QLabel#cardNote {{ color: #b45309; font-size: 11px; }}
+QLabel#testResult {{ color: {MUTED}; padding-left: 2px; }}
+QLabel#testResult[state="ok"] {{ color: #1b7f3b; }}
+QLabel#testResult[state="fail"] {{ color: #b00020; }}
+
 /* ---- 停靠面板标题 ---- */
 QDockWidget::title {{
     background: #ffffff; padding: 6px 10px; border-bottom: 1px solid {BORDER};

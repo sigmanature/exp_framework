@@ -49,3 +49,32 @@ def verify(config: Dict[str, Any]) -> List[Dict[str, Any]]:
         results.append({"param": n["param"], "expected": expected,
                         "actual": actual, "ok": ok})
     return results
+
+
+def check(config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """**只读**：回读每个节点并与期望比较（永不写设备）。逐项打印，成功项也打印。
+
+    输入约定同 verify。每项返回 {"param","expected","actual","ok"}。
+    """
+    serial = config.get("exp_ctx", {}).get("serial")
+    results: List[Dict[str, Any]] = []
+    for n in config.get("sysctl_nodes", []):
+        actual = device_nodes.read_node(serial, n["path"])
+        ok = _match(actual, n["expected"])
+        print(f"  {n['param']:<28s} = {actual!r:<38s} "
+              f"[{'OK' if ok else 'DIFF(期望=' + n['expected'] + ')'}]", flush=True)
+        results.append({"param": n["param"], "expected": n["expected"],
+                        "actual": actual, "ok": ok})
+    return results
+
+
+def apply(config: Dict[str, Any], platform=None) -> List[Dict[str, Any]]:
+    """写节点 + 回读（= verify），然后交给平台做收尾（`platform.after_nodes_applied(nodes)`，如安卓确保 zram swap 启用）。
+
+    runner 的每轮 sysctl 自检与 `expf apply` 共用这一个入口，行为完全一致。核心不认识具体系统：
+    zram 的设备路径、swapon 方式由平台决定。
+    """
+    results = verify(config)
+    if platform is not None:
+        platform.after_nodes_applied(config.get("sysctl_nodes", []))
+    return results

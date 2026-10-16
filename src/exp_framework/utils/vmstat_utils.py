@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 import csv
-import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence
 
-from . import adb_utils
-from .signal_utils import sleep_interruptible
+from exp_framework import transport
 
 
 def read_vmstat(serial: str, *, keys: Optional[Sequence[str]] = None) -> Dict[str, int]:
-    """Read /proc/vmstat filtered to `keys`（keys=None 时读全部数值行）。"""
+    """Read /proc/vmstat filtered to `keys`（keys=None 时读全部数值行）。
+
+    **读失败抛 RuntimeError，不返回 {}**：此前吞掉所有异常返回空字典，起止快照会静默写出
+    `vmstat_start.json = {}`，实验照跑，derive_metrics 拿空快照算出全 0 的指标，没人知道。
+    读到但没有任何数值行（输出为空/被截断）同样视为失败；只有“读到了、但没有所请求的 key”才返回缺 key 的字典。"""
     wanted = list(keys) if keys else None
     try:
-        out = adb_utils.adb_shell_root(serial, "cat /proc/vmstat", timeout_s=15, tty=True, check=True)
-    except Exception:
-        return {}
+        out = transport.shell_root(serial, "cat /proc/vmstat", timeout_s=15, tty=True, check=True)
+    except Exception as exc:
+        raise RuntimeError(f"读取 /proc/vmstat 失败（{serial}）: {type(exc).__name__}: {exc}") from exc
     result: Dict[str, int] = {}
     for line in out.splitlines():
         parts = line.split()
@@ -26,57 +28,10 @@ def read_vmstat(serial: str, *, keys: Optional[Sequence[str]] = None) -> Dict[st
                 result[parts[0]] = int(parts[1])
             except ValueError:
                 pass
+    if not any(len(ln.split()) == 2 for ln in out.splitlines()):
+        raise RuntimeError(f"读取 /proc/vmstat 失败（{serial}）：命令成功但没有任何 `key value` 行"
+                           f"（输出 {out[:80]!r}），通常是权限被拒或输出被截断")
     return result
-
-
-def vmstat_sample_loop(
-    *,
-    serial: str,
-    out_csv: Path,
-    interval_s: int,
-    stop_event: Optional[object] = None,
-    keys: Optional[Sequence[str]] = None,
-) -> Tuple[int, int]:
-    keys = list(dict.fromkeys(keys or []))
-    fieldnames = ["host_ts"] + keys
-    out_csv.parent.mkdir(parents=True, exist_ok=True)
-    num = 0
-    num_err = 0
-
-    with out_csv.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        w.writeheader()
-
-        next_t = time.time()
-
-        while True:
-            if stop_event is not None and hasattr(stop_event, "is_set") and stop_event.is_set():
-                break
-
-            now = time.time()
-            if now < next_t:
-                sleep_interruptible(stop_event, min(next_t - now, 1.0))
-                continue
-
-            values = read_vmstat(serial, keys=keys)
-            row = {"host_ts": int(time.time())}
-            err = False
-            for k in keys:
-                v = values.get(k)
-                if v is not None:
-                    row[k] = v
-                else:
-                    row[k] = 0
-                    err = True
-            w.writerow(row)
-            f.flush()
-            num += 1
-            if err:
-                num_err += 1
-
-            next_t += max(1, interval_s)
-
-    return num, num_err
 
 
 def derive_vmstat_csv(raw_csv: Path, out_csv: Path) -> int:
@@ -114,13 +69,18 @@ def verify(config: dict) -> list:
     config 约定：config["sample_config"]["vmstat"]["keys"]，
     config["exp_ctx"] = {"serial"}。
     """
-    from typing import Any, Dict, List
     ctx = config.get("exp_ctx", {})
     serial = ctx.get("serial")
     keys = (config.get("sample_config") or {}).get("vmstat", {}).get("keys") or []
     if not keys:
         return []
-    values = read_vmstat(serial, keys=keys)
+    try:
+        values = read_vmstat(serial, keys=keys)
+    except RuntimeError as exc:
+        # 读失败 ≠ key 全缺失：误报成后者会把权限/连接问题伪装成“设备没有这些计数器”
+        print(f"  {'vmstat_keys':<28s} = 无法读取 /proc/vmstat [READ_FAILED: {exc}]", flush=True)
+        return [{"param": "vmstat_keys", "expected": f"{len(keys)} 个键存在",
+                 "actual": f"读取失败: {exc}", "ok": False}]
     missing = [k for k in keys if k not in values]
     print(f"  {'vmstat_keys':<28s} = {len(keys) - len(missing)}/{len(keys)} 存在 "
           f"[{'OK' if not missing else 'MISMATCH(缺 ' + str(missing) + ')'}]",

@@ -13,9 +13,10 @@
 """
 from __future__ import annotations
 
+import sys
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from exp_framework.experiment.session import RunSession
 
@@ -102,6 +103,8 @@ class RunMonitor:
             return None
         try:
             r = fn()
+            if r is None:
+                return None      # 后端没有进展上报（如打包后端）：只保活，不判停滞
             return int(r[0]), str(r[1])
         except Exception as exc:
             # 探针抛错 = 监控链路的故障，要可见；且本轮不算“进展推进”

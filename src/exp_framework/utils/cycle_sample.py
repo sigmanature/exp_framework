@@ -22,25 +22,40 @@ from __future__ import annotations
 
 import csv
 import re
-import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from exp_framework.utils import adb_utils
+from exp_framework import transport
 
-PROBE_DIR = "/data/local/tmp/cycle_probe"
-PROBE_SCRIPT = f"{PROBE_DIR}/sampler.sh"
-STOP_FILE = f"{PROBE_DIR}/stop"
-PID_FILE = f"{PROBE_DIR}/sampler.pid"
-HB_FILE = f"{PROBE_DIR}/heartbeat"
+
+
+def probe_dir(serial: str) -> str:
+    """设备侧放采样脚本/原始数据的目录：传输的暂存目录下的 cycle_probe/。"""
+    return f"{transport.scratch_dir(serial)}/cycle_probe"
+
+
+def _probe_script(serial: str) -> str:
+    return f"{probe_dir(serial)}/sampler.sh"
+
+
+def _stop_file(serial: str) -> str:
+    return f"{probe_dir(serial)}/stop"
+
+
+def _pid_file(serial: str) -> str:
+    return f"{probe_dir(serial)}/sampler.pid"
+
+
+def _hb_file(serial: str) -> str:
+    return f"{probe_dir(serial)}/heartbeat"
 HEARTBEAT_INTERVAL_S = 25
 HEARTBEAT_TTL_S = 90
 DEFAULT_INTERVAL_S = 60
 
 def _adb(serial: str, cmd: str, timeout_s: int = 30) -> str:
-    return str(adb_utils.adb_shell_root(serial, cmd, timeout_s=timeout_s,
+    return str(transport.shell_root(serial, cmd, timeout_s=timeout_s,
                                         check=False))
 
 
@@ -118,13 +133,11 @@ def visible_probes(cycle_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def vmstat_probe_keys(sample_cfg: Dict[str, Any]) -> List[str]:
-    """从合并后的 sample_config 取 vmstat probe 的 keys（未启用/缺省为空）。"""
-    for p in (sample_cfg.get("cycle_sample") or {}).get("probes") or []:
-        if isinstance(p, dict) and p.get("name") == "vmstat":
-            if not p.get("enabled", False):
-                return []
-            return list(p.get("keys") or [])
-    return []
+    """从合并后的 sample_config 取 vmstat 的 keys（未启用/缺省为空）。"""
+    v = sample_cfg.get("vmstat") or {}
+    if not v.get("enabled", False):
+        return []
+    return list(v.get("keys") or [])
 
 
 # ---------------------------------------------------------------- 设备脚本生成
@@ -153,7 +166,7 @@ def _probe_read_block(p: Dict[str, Any]) -> str:
     return "\n    ".join(lines)
 
 
-def build_probe_script(probes: List[Dict[str, Any]]) -> str:
+def build_probe_script(probes: List[Dict[str, Any]], serial: str) -> str:
     """生成设备端统一采样循环脚本（mksh）；每秒 tick，per-probe 到点采样。"""
     blocks: List[str] = []
     for p in probes:
@@ -163,12 +176,12 @@ def build_probe_script(probes: List[Dict[str, Any]]) -> str:
         blocks.append(
             f'  if [ $(($ticks % {p["interval_s"]})) -eq 0 ]; then\n'
             f'    {{ echo "TS $ts";\n    {read_block}\n'
-            f'    }} >> {PROBE_DIR}/raw/{p["name"]}.log\n'
+            f'    }} >> {probe_dir(serial)}/raw/{p["name"]}.log\n'
             f'  fi')
     intervals = "\n\n".join(blocks)
     return f"""#!/system/bin/sh
 # generated unified probe sampler (cycle_sample)
-DIR={PROBE_DIR}
+DIR={probe_dir(serial)}
 STOP=$DIR/stop
 HB=$DIR/heartbeat
 PID=$DIR/sampler.pid
@@ -195,34 +208,33 @@ exit 0
 # ---------------------------------------------------------------- 启动/停止
 
 def _start_device_sampler(serial: str, script_text: str) -> None:
-    _adb(serial, f"mkdir -p {PROBE_DIR}/raw; chmod 777 {PROBE_DIR}")
+    _adb(serial, f"mkdir -p {probe_dir(serial)}/raw; chmod 777 {probe_dir(serial)}")
     local = Path("/tmp/opencode/cycle_probe_sampler.sh")
     local.write_text(script_text, encoding="utf-8")
-    cp = subprocess.run(["adb", "-s", serial, "push", str(local), PROBE_SCRIPT],
-                        capture_output=True, text=True, timeout=60)
+    cp = transport.push(serial, local, _probe_script(serial), timeout_s=60)
     if cp.returncode != 0:
         raise RuntimeError(f"probe sampler push failed: {cp.stderr}")
-    _adb(serial, f"chmod 755 {PROBE_SCRIPT}")
-    _adb(serial, f"(setsid sh {PROBE_SCRIPT} </dev/null >/dev/null 2>&1 &)")
+    _adb(serial, f"chmod 755 {_probe_script(serial)}")
+    _adb(serial, f"(setsid sh {_probe_script(serial)} </dev/null >/dev/null 2>&1 &)")
 
 
 def _start_stream_probe(serial: str, p: Dict[str, Any]) -> None:
     """整轮后台 cat（阻塞流）；pid 文件记录 exec 后的 cat 进程，stop 时 kill。"""
     name = p["name"]
-    _adb(serial, f"mkdir -p {PROBE_DIR}/raw")
-    _adb(serial, f"rm -f {PROBE_DIR}/raw/{name}.txt {PROBE_DIR}/raw/{name}.pid")
+    _adb(serial, f"mkdir -p {probe_dir(serial)}/raw")
+    _adb(serial, f"rm -f {probe_dir(serial)}/raw/{name}.txt {probe_dir(serial)}/raw/{name}.pid")
     _adb(serial,
-         f"setsid sh -c 'echo $$ > {PROBE_DIR}/raw/{name}.pid; "
-         f"exec cat {p['path']} > {PROBE_DIR}/raw/{name}.txt 2>/dev/null' "
+         f"setsid sh -c 'echo $$ > {probe_dir(serial)}/raw/{name}.pid; "
+         f"exec cat {p['path']} > {probe_dir(serial)}/raw/{name}.txt 2>/dev/null' "
          f"</dev/null >/dev/null 2>&1 &")
 
 
 def _stop_stream_probe(serial: str, p: Dict[str, Any], out_dir: Path) -> int:
     name = p["name"]
-    pid = _adb(serial, f"cat {PROBE_DIR}/raw/{name}.pid 2>/dev/null").strip()
+    pid = _adb(serial, f"cat {probe_dir(serial)}/raw/{name}.pid 2>/dev/null").strip()
     if pid.isdigit():
         _adb(serial, f"kill {pid} 2>/dev/null; true")
-    text = _adb(serial, f"cat {PROBE_DIR}/raw/{name}.txt 2>/dev/null",
+    text = _adb(serial, f"cat {probe_dir(serial)}/raw/{name}.txt 2>/dev/null",
                 timeout_s=120)
     (out_dir / p["out"]).write_text(text, encoding="utf-8")
     return len(text.splitlines())
@@ -250,7 +262,7 @@ def start_cycle_probes(serial: str, out_dir: Path, cycle_cfg: Dict[str, Any],
     for p in probes:
         if p["kind"] == "stream":
             _start_stream_probe(serial, p)
-    script = build_probe_script(probes)
+    script = build_probe_script(probes, serial)
     _start_device_sampler(serial, script)
     script_local = out_dir / "cycle_probe_sampler.sh"
     script_local.write_text(script, encoding="utf-8")
@@ -262,9 +274,12 @@ def start_cycle_probes(serial: str, out_dir: Path, cycle_cfg: Dict[str, Any],
         pass
 
     def _hb():
-        while not heartbeat_stop.is_set():
-            _adb(serial, f"touch {HB_FILE}", timeout_s=15)
-            heartbeat_stop.wait(HEARTBEAT_INTERVAL_S)
+        # 看 stop_event 本身（会话的 combined_stop = 全局 stop ∪ 本会话 local_stop），而不只看私有的 heartbeat_stop：
+        # CycleSample.stop() 只置位 local_stop（不能置位 combined_stop，那会让 manifest 记成 stopped），
+        # 以前心跳线程因此不退出，stop() 里的 join(timeout=10) 每次白等满 10 秒。
+        while not (heartbeat_stop.is_set() or stop_event.is_set()):
+            _adb(serial, f"touch {_hb_file(serial)}", timeout_s=15)
+            stop_event.wait(HEARTBEAT_INTERVAL_S)
 
     hb = threading.Thread(target=_hb, name=f"cycle_hb_{serial}", daemon=True)
     hb.start()
@@ -274,7 +289,7 @@ def start_cycle_probes(serial: str, out_dir: Path, cycle_cfg: Dict[str, Any],
 def _wait_stopped(serial: str, timeout_s: float = 20) -> None:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        pid = _adb(serial, f"cat {PID_FILE} 2>/dev/null").strip()
+        pid = _adb(serial, f"cat {_pid_file(serial)} 2>/dev/null").strip()
         if not pid or not pid.isdigit():
             return
         alive = _adb(serial, f"kill -0 {pid} 2>/dev/null && echo yes").strip()
@@ -283,17 +298,19 @@ def _wait_stopped(serial: str, timeout_s: float = 20) -> None:
         time.sleep(1)
 
 
-def stop_cycle_probes(serial: str, out_dir: Path,
-                      cycle_cfg: Dict[str, Any]) -> Dict[str, int]:
+def stop_cycle_probes(serial: str, out_dir: Path, cycle_cfg: Dict[str, Any],
+                      warnings: Optional[List[str]] = None) -> Dict[str, int]:
     """停设备端采样，pull raw 日志并解析成 <name>_samples.csv。
 
     返回 {probe_name: 样本行数}；未启用的 probe 不在结果里。
+    warnings：给了就把“读不到/无数据”的采样源写进去（不静默——权限被拒的源
+    否则只会留下一个空单元格 CSV，用户看不出数据是废的）。
     """
     probes = visible_probes(cycle_cfg)
     result: Dict[str, int] = {}
     if not probes:
         return result
-    _adb(serial, f"touch {STOP_FILE}")
+    _adb(serial, f"touch {_stop_file(serial)}")
     _wait_stopped(serial)
     for p in probes:
         if p["kind"] == "cmd" and p.get("stage") == "stop":
@@ -304,11 +321,11 @@ def stop_cycle_probes(serial: str, out_dir: Path,
     for p in probes:
         if p["kind"] in ("stream", "cmd"):
             continue
-        raw_text = _adb(serial, f"cat {PROBE_DIR}/raw/{p['name']}.log 2>/dev/null",
+        raw_text = _adb(serial, f"cat {probe_dir(serial)}/raw/{p['name']}.log 2>/dev/null",
                         timeout_s=30)
-        n = _parse_raw_to_csv(raw_text, p, out_dir / p["out"])
+        n = _parse_raw_to_csv(raw_text, p, out_dir / p["out"], warnings)
         result[p["name"]] = n
-    _adb(serial, f"rm -f {STOP_FILE} {PID_FILE}")
+    _adb(serial, f"rm -f {_stop_file(serial)} {_pid_file(serial)}")
     return result
 
 
@@ -395,8 +412,10 @@ def _row_values(p: Dict[str, Any], lines: List[str]) -> Dict[str, Any]:
         kv = _kv_of(lines)
         keys = p["keys"] or list(kv.keys())
         for i, k in enumerate(keys):
-            col = p["cols"][i] if p["cols"] and i < len(p["cols"]) else k
-            cols[col] = _to_int(kv.get(k, ""))
+            # _kv_of 的键一律是字符串；keys 可能是整数（cpufreq 的 cpu 编号 0..7）。
+            # 不转成字符串就永远取不到：cpufreq 的 CSV 曾因此从来都是空的（真机 1A 上暴露）。
+            col = p["cols"][i] if p["cols"] and i < len(p["cols"]) else str(k)
+            cols[col] = _to_int(kv.get(str(k), ""))
 
     else:  # rows: 标签对… + 尾部整数序列（buddyinfo/pagetypeinfo 同引擎）
         cols.update(_rows_of(lines, p.get("label_keys") or []))
@@ -404,23 +423,40 @@ def _row_values(p: Dict[str, Any], lines: List[str]) -> Dict[str, Any]:
     return cols
 
 
-def _parse_raw_to_csv(raw_text: str, p: Dict[str, Any], out_csv: Path) -> int:
-    """raw log → <name>_samples.csv；返回样本行数。"""
+def _parse_raw_to_csv(raw_text: str, p: Dict[str, Any], out_csv: Path,
+                      warnings: Optional[List[str]] = None) -> int:
+    """raw log → <name>_samples.csv；返回样本行数。
+
+    列 = 所有样本列名按首次出现顺序的并集（首个样本读失败不能让列丢光）。
+    没有样本 / 部分样本整块无有效数据 → 写进 warnings（调用方决定怎么呈现）。
+    """
     blocks = _split_blocks(raw_text)
+    name = p.get("name", "?")
     if not blocks:
         try:
             out_csv.unlink(missing_ok=True)
         except Exception:
             pass
+        if warnings is not None:
+            warnings.append(f"采样源 {name}: 设备端没有产生任何样本"
+                            f"（读取失败/无权限/路径不存在/运行时间过短？），未生成 {out_csv.name}")
         return 0
 
-    first = _row_values(p, blocks[0][1])
-    keys = list(first.keys())
+    parsed = [(ts, _row_values(p, lines)) for ts, lines in blocks]
+    keys: List[str] = []
+    for _, vals in parsed:
+        for k in vals:
+            if k not in keys:
+                keys.append(k)
     header = ["host_ts"] + keys
+    empty = sum(1 for _, vals in parsed
+                if not any(v not in (None, "") for v in vals.values()))
+    if empty and warnings is not None:
+        warnings.append(f"采样源 {name}: {empty}/{len(parsed)} 个样本没有任何有效数据"
+                        f"（读取被拒/节点不存在？），{out_csv.name} 中对应行为空")
 
     rows: List[Dict[str, Any]] = []
-    for ts, lines in blocks:
-        vals = _row_values(p, lines)
+    for ts, vals in parsed:
         row: Dict[str, Any] = {"host_ts": ts}
         for k in keys:
             row[k] = vals.get(k, "")

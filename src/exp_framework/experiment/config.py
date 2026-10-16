@@ -5,8 +5,9 @@
   run_manifest.json  运行时清单（框架生成的结果档案，输出到实验目录）
 
 组装模型（Kustomize 式分层合成）：
-  ① 框架默认层  config/default_sample_config.json（采样默认值，含 cycle_sample 各域）
-  ② 实验差异层  manifest 的 sample_config（只写差异，deep_merge 合成）
+  ① 默认层      采样器自己声明的参数默认值 + config/default_sample_config.json
+                （只放参数默认值，**不含任何开关**）
+  ② 实验层      manifest 的 sample_config（列出的采样器才启用，deep_merge 合成）
   ③ CLI 覆盖    现有 argparse 覆盖（config 层，见 runner._global_overrides）
   ④ 运行时清单  run_manifest.json（产物：合成后完整配置）
 
@@ -19,21 +20,18 @@ config 顶层结构：
     "backend": {"name": "memstress", "config": { ...后端私有参数... }}
   },
   "sample_config": {
-    "cycle_sample": {
-      "counters":  {...}, "vmstat": {...}, "buddyinfo": {...},
-      "thermal":   {...}, "cpufreq": {...}
-    },
-    "tasktime": {...}, "trace": {...}, "lock_stat": {...}, "power": {...}
+    "vmstat": {...}, "counters": {...}, "buddyinfo": {...},   # 周期采样源（具名包）
+    "tasktime": {...}, "trace": {...}, "lock_stat": {...}, "power": {}
   }
 }
 
-cycle_sample = 周期采样统一抽象：任何按固定间隔周期采集的样本都是一个子域，
-每个子域独立 enabled/interval_s/字段/输出文件，见 utils/cycle_sample.py。
+采样器 = 具名单元（内置 Python 类或 samplers/<名>/sampler.json 包），键存在即启用。
+周期采样源由 cycle_sample 引擎统一采样，见 utils/cycle_sample.py。
 """
 import json
 import re
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple
 
 from exp_framework.utils.config_utils import deep_merge
 
@@ -46,48 +44,60 @@ def load_default_sample_config() -> Dict[str, Any]:
     return json.loads(_DEFAULT_SAMPLE_CONFIG_PATH.read_text(encoding="utf-8"))
 
 
-def _merge_probe_lists(tpl_probes: List[Dict[str, Any]],
-                       cfg_probes: List[Dict[str, Any]],
-                       cfg_global_iv: Optional[int] = None) -> List[Dict[str, Any]]:
-    """cycle_sample.probes 按 name 合并：配置项与模板同名项深合并，新项追加。
-
-    interval_s 优先级：probe 显式 > cycle_sample.interval_s(全局) > 模板缺省。
-    当配置提供了全局 interval 且该 probe 未写 interval_s 时，用全局值
-    覆盖模板里的 cadence（"只设全局，其他默认跟全局"）。
-    """
-    by_name: Dict[str, List[Dict[str, Any]]] = {}
-    for p in tpl_probes or []:
-        if isinstance(p, dict) and p.get("name"):
-            by_name.setdefault(str(p["name"]), []).append(p)
-    for p in cfg_probes or []:
-        if not isinstance(p, dict) or not p.get("name"):
-            continue
-        name = str(p["name"])
-        merged = dict(p)
-        if "interval_s" not in merged and cfg_global_iv:
-            merged["interval_s"] = cfg_global_iv
-        if name in by_name:
-            by_name[name] = [deep_merge(by_name[name][-1], merged)]
-        else:
-            by_name[name] = [merged]
-    out: List[Dict[str, Any]] = []
-    for lst in by_name.values():
-        out.extend(lst)
+def sampler_config_keys() -> Dict[str, list]:
+    """sample_config 里属于采样器的键 → 使用该键的采样器类列表（按启动顺序）。"""
+    from exp_framework.experiment import samplers  # noqa: F401  (注册副作用)
+    from exp_framework.experiment.sampler import ordered_samplers
+    out: Dict[str, list] = {}
+    for cls in ordered_samplers():
+        # cycle_sample 是周期采样引擎的参数段（引擎级默认间隔），不是可选采样器
+        if cls.config_key and cls.config_key != "cycle_sample":
+            out.setdefault(cls.config_key, []).append(cls)
     return out
 
 
 def resolve_sample_config(sample_cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """①默认模板 + ②manifest 差异 深合并；probes 按 name 二次合并。"""
-    tpl = load_default_sample_config()
-    merged = deep_merge(tpl, dict(sample_cfg or {}))
-    cfg_cs = dict(sample_cfg or {}).get("cycle_sample") or {}
-    tpl_cs = tpl.get("cycle_sample") or {}
-    if (isinstance(tpl_cs.get("probes"), list)
-            and isinstance(merged.get("cycle_sample", {}).get("probes"), list)
-            and isinstance(cfg_cs.get("probes"), list)):
-        cfg_global = int(cfg_cs.get("interval_s", 0) or 0) or None
-        merged["cycle_sample"]["probes"] = _merge_probe_lists(
-            tpl_cs["probes"], cfg_cs["probes"], cfg_global)
+    """合并实验的 sample_config，得到"有效采样配置"。
+
+    采样器是否启用**只看实验 config 里有没有列出它**：键存在即启用，写
+    `enabled: false` 关闭，不写就是关闭。默认层从不决定开关，只提供参数默认值。
+    合并结果对每个采样器都显式写出 enabled，进 run_manifest.json，事后可审计。
+
+    参数三层（后者覆盖前者）：采样器自己声明的默认值 < default_sample_config.json
+    < 实验 config。周期源的采样间隔沿用旧语义：用户显式写的 > 用户设的
+    cycle_sample.interval_s > 默认层 > 引擎默认。
+    """
+    user = dict(sample_cfg or {})
+    tpl = {k: v for k, v in load_default_sample_config().items()
+           if not str(k).startswith("_")}
+    cyc_user = user.get("cycle_sample") or {}
+    user_global = int(cyc_user.get("interval_s", 0) or 0) or None
+
+    merged: Dict[str, Any] = {"enabled": bool(user.get("enabled", True)),
+                              "cycle_sample": deep_merge(tpl.get("cycle_sample", {}),
+                                                         cyc_user)}
+    keys = sampler_config_keys()
+    # 实验里列出的键按用户顺序放前面（cmd/stream 型源的相对顺序有语义），其余随后
+    ordered = [k for k in user if k in keys] + [k for k in keys if k not in user]
+    for key in ordered:
+        classes = keys[key]
+        section: Dict[str, Any] = {}
+        for cls in classes:
+            section = deep_merge(section, cls.param_defaults())
+        section = deep_merge(section, tpl.get(key) or {})
+        listed = key in user
+        u = user.get(key) if isinstance(user.get(key), dict) else {}
+        section = deep_merge(section, u)
+        section["enabled"] = bool(listed and u.get("enabled", True))
+        if (listed and user_global and "interval_s" not in u
+                and any(c.periodic and "interval_s" in c.param_names()
+                        for c in classes)):
+            section["interval_s"] = user_global
+        merged[key] = section
+    # 未识别的键原样保留（validate_config 负责报错，这里不静默丢弃）
+    for key, val in user.items():
+        if key not in merged:
+            merged[key] = val
     return merged
 
 
@@ -127,16 +137,13 @@ DEFAULT_ROUNDS = 1
 PRECONDITION_MODES = ("once", "per_round")
 
 
-def resolve_rounds(global_cfg: Dict[str, Any], cli_value: Any = None) -> int:
-    """轮次：config["config"]["rounds"]，CLI 显式传入时以 CLI 为准；未指定默认1。
+def resolve_rounds(global_cfg: Dict[str, Any]) -> int:
+    """轮次：config["config"]["rounds"]；未指定默认1（只能写在配置里，没有 CLI 覆盖）。
 
     rounds=1 保持旧行为（单一实验目录，无 round_* 子目录）。
     rounds < 1 或非整数值 -> ValueError（不静默钳位，防止配置错误被掩盖）。
     """
-    if cli_value is not None:
-        value = cli_value
-    else:
-        value = global_cfg.get("rounds", DEFAULT_ROUNDS)
+    value = global_cfg.get("rounds", DEFAULT_ROUNDS)
     if value is None or isinstance(value, bool):
         raise ValueError(f"config.config.rounds must be an int >= 1, got {value!r}")
     if isinstance(value, float) and not value.is_integer():
@@ -150,17 +157,13 @@ def resolve_rounds(global_cfg: Dict[str, Any], cli_value: Any = None) -> int:
     return rounds
 
 
-def resolve_precondition_mode(global_cfg: Dict[str, Any],
-                              cli_value: Any = None) -> Optional[str]:
+def resolve_precondition_mode(global_cfg: Dict[str, Any]) -> Optional[str]:
     """precondition 调度模式：config["config"]["precondition"]["mode"]。
 
-    返回 None 表示不启用 precondition（无 precondition 块、mode 为 "none"，
-    或 CLI 显式传 none）。块存在且未写 mode 时默认 "once"（所有轮次只打碎一次）。
+    返回 None 表示不启用 precondition（无 precondition 块或 mode 为 "none"）。
+    块存在且未写 mode 时默认 "once"（所有轮次只打碎一次）。
     想禁用 precondition 时删除整个块即可（mode: null 视为未写）。
     """
-    if cli_value is not None:
-        mode = str(cli_value)
-        return None if mode == "none" else _validate_mode(mode)
     if "precondition" not in global_cfg:
         return None
     block = global_cfg["precondition"]
@@ -180,52 +183,35 @@ def _validate_mode(mode: str) -> str:
     return mode
 
 
-# ---- platform 解析（case x platform 两轴）----
-
-# 老 schema（无 platform 块）按 case 名的行为保真映射：memstress 原有
-# 冷却+锁频（prepare_cooldown_and_lock）与收尾解频+start lmkd；其它
-# case（madvise_pagout/frag_ab/未知）原本不冷却、收尾无解频/lmkd。
-_LEGACY_PLATFORM_CFG_BY_CASE = {
-    "memstress": {"cooldown": True, "lock_freq": True},
-}
-
+# ---- platform / backend 解析（case x platform 两轴）----
 
 def platform_from_config(config: Dict[str, Any]) -> Tuple[str, dict]:
     """从 config 解析 (platform_name, platform_cfg)。
 
-    新 schema：直接取 config["config"]["platform"] 的 name/config。
-    老 schema（无 platform 块）：shim 合成——platform 身份取
-    exp_ctx.platform（默认 "pixel"），platform_cfg 按 case 行为保真映射
-    （memstress -> cooldown+lock_freq；其它 -> 两者 false）。
+    平台身份**只有一个来源**：config.exp_ctx.platform（同时也是队列分片键）。
+    config.platform 是该平台自己的设置（扁平对象，如 cooldown/lock_freq/CVD 参数），
+    不再含 name；缺省为空设置——不替用户补任何隐式行为（旧版会按后端名悄悄给
+    memstress 打开冷却+锁频，已移除，需要就显式写）。
     """
     cfg = config.get("config", {})
-    platform = cfg.get("platform")
-    if platform is not None:
-        name = platform.get("name") or "pixel"
-        platform_cfg = platform.get("config", {}) or {}
-        return name, platform_cfg
-    ctx = cfg.get("exp_ctx", {}) or {}
-    name = ctx.get("platform") or "pixel"
-    backend_name = (cfg.get("backend", {}) or {}).get("name") or "memstress"
-    platform_cfg = dict(
-        _LEGACY_PLATFORM_CFG_BY_CASE.get(backend_name,
-                                         {"cooldown": False,
-                                          "lock_freq": False}))
-    return name, platform_cfg
+    name = (cfg.get("exp_ctx") or {}).get("platform")
+    if not name:
+        raise ValueError("config.exp_ctx.platform 缺失（平台身份的唯一来源）")
+    return name, dict(cfg.get("platform") or {})
 
 
 def backend_from_config(config: Dict[str, Any]) -> Tuple[str, dict, dict]:
     """从 config 解析 (backend_name, backend_config, global_config)。
 
-    global_config = config["config"] 去掉 "backend"/"platform" 后的
-    全局/采样参数（platform 块由 platform 轴消费，不属全局参数）。
+    global_config = config["config"] 去掉 "backend"/"platform"/"transport" 后的
+    全局/采样参数（platform、transport 块由各自的轴消费，不属全局参数）。
     """
     cfg = config.get("config", {})
-    backend = cfg.get("backend", {})
-    name = backend.get("name", "memstress")
+    backend = cfg.get("backend") or {}
+    name = backend.get("name")
     backend_cfg = backend.get("config", {}) or {}
     global_cfg = {k: v for k, v in cfg.items()
-                  if k not in ("backend", "platform")}
+                  if k not in ("backend", "platform", "transport")}
     return name, backend_cfg, global_cfg
 
 

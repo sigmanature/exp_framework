@@ -11,15 +11,14 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List
 
 from exp_framework.experiment.experiment import Experiment, register
-from exp_framework.fragmem_host import FRAGMEM_BINARY, push_fragmem
-from exp_framework.prefrag import set_network
-from exp_framework.utils import adb_utils
+from exp_framework.utils.fragmem_host import FRAGMEM_BINARY, push_fragmem
+from exp_framework.utils.prefrag import set_network
+from exp_framework import transport
 from exp_framework.utils.signal_utils import sleep_interruptible
 
 DOUYIN = "com.ss.android.ugc.aweme"
@@ -47,6 +46,7 @@ def _fragmem_binary() -> Path:
 
 @register("frag_ab")
 class FragAb(Experiment):
+    requires_os = ("android",)
 
     def _cfg(self, key: str, default=None):
         return self.backend_config.get(key, default)
@@ -68,7 +68,7 @@ class FragAb(Experiment):
             self.fragmem_bin = _fragmem_binary()
             push_fragmem(self.serial, self.fragmem_bin)
         else:
-            out = adb_utils.adb_shell(self.serial,
+            out = transport.shell(self.serial,
                                       f"pm list packages {DOUYIN}",
                                       timeout_s=20, check=False)
             if DOUYIN not in str(out):
@@ -107,29 +107,28 @@ rm -f "$PID"
 """
         local = Path("/tmp/opencode/proact_keep.sh")
         local.write_text(script, encoding="utf-8")
-        subprocess.run(["adb", "-s", self.serial, "push", str(local),
-                        self._PROACT_SH], capture_output=True, timeout=30)
-        adb_utils.adb_shell_root(self.serial, f"chmod 755 {self._PROACT_SH}",
+        transport.push(self.serial, local, self._PROACT_SH, timeout_s=30)
+        transport.shell_root(self.serial, f"chmod 755 {self._PROACT_SH}",
                                  timeout_s=15, check=False)
-        adb_utils.adb_shell_root(
+        transport.shell_root(
             self.serial,
             f"(setsid sh {self._PROACT_SH} </dev/null >/dev/null 2>&1 &)",
             timeout_s=15, check=False)
 
     def _stop_proact_keeper(self) -> None:
-        adb_utils.adb_shell_root(self.serial, f"touch {self._PROACT_STOP}",
+        transport.shell_root(self.serial, f"touch {self._PROACT_STOP}",
                                  timeout_s=15, check=False)
         deadline = time.time() + 15
         while time.time() < deadline:
-            alive = adb_utils.adb_shell_root(
+            alive = transport.shell_root(
                 self.serial,
-                f"pid=$(cat /data/local/tmp/proact_keep_pid 2>/dev/null); "
-                f"[ -n \"$pid\" ] && kill -0 $pid 2>/dev/null && echo ALIVE",
+                "pid=$(cat /data/local/tmp/proact_keep_pid 2>/dev/null); "
+                "[ -n \"$pid\" ] && kill -0 $pid 2>/dev/null && echo ALIVE",
                 timeout_s=15, check=False).strip()
             if "ALIVE" not in alive:
                 break
             sleep_interruptible(self.stop_event, 1)
-        adb_utils.adb_shell_root(
+        transport.shell_root(
             self.serial, f"rm -f {self._PROACT_STOP} "
                          f"/data/local/tmp/proact_keep_pid",
             timeout_s=15, check=False)
@@ -138,7 +137,7 @@ rm -f "$PID"
         """唯一压力模式：每 spawn_interval_s 起一个 fragmem，一直起、不 kill。"""
         print(f"[frag_ab] fragmem spawn loop start "
               f"(interval={self.spawn_interval_s}s)", flush=True)
-        adb_utils.adb_shell_root(
+        transport.shell_root(
             self.serial,
             "pid=$(cat /data/local/tmp/fragmem_loop_pid 2>/dev/null); "
             "[ -n \"$pid\" ] && kill $pid 2>/dev/null; "
@@ -170,11 +169,10 @@ rm -f "$PID"
 """
         local = Path("/tmp/opencode/fragmem_loop.sh")
         local.write_text(script, encoding="utf-8")
-        subprocess.run(["adb", "-s", self.serial, "push", str(local),
-                        self._LOOP_SH], capture_output=True, timeout=30)
-        adb_utils.adb_shell_root(self.serial, f"chmod 755 {self._LOOP_SH}",
+        transport.push(self.serial, local, self._LOOP_SH, timeout_s=30)
+        transport.shell_root(self.serial, f"chmod 755 {self._LOOP_SH}",
                                  timeout_s=15, check=False)
-        adb_utils.adb_shell_root(
+        transport.shell_root(
             self.serial,
             f"(setsid sh {self._LOOP_SH} </dev/null >/dev/null 2>&1 &)",
             timeout_s=15, check=False)
@@ -182,7 +180,7 @@ rm -f "$PID"
     def _pull_hold_log(self) -> None:
         """把设备端 hold liveness/相位日志拉回 run 目录（审计用）。"""
         try:
-            out = adb_utils.adb_shell_root(
+            out = transport.shell_root(
                 self.serial, "cat /data/local/tmp/fragmem_hold.log",
                 timeout_s=30, check=False) or ""
             if out:
@@ -198,35 +196,35 @@ rm -f "$PID"
         残留无法确认时抛 RuntimeError（走 cleanup_failed 路径，gate 可见）。
         """
         problems: List[str] = []
-        adb_utils.adb_shell_root(self.serial, f"touch {self._LOOP_STOP}",
+        transport.shell_root(self.serial, f"touch {self._LOOP_STOP}",
                                  timeout_s=15, check=False)
         deadline = time.time() + 25
         loop_gone = False
         while time.time() < deadline:
-            alive = adb_utils.adb_shell_root(
+            alive = transport.shell_root(
                 self.serial,
-                f"pid=$(cat /data/local/tmp/fragmem_loop_pid 2>/dev/null); "
-                f"[ -n \"$pid\" ] && kill -0 $pid 2>/dev/null && echo ALIVE",
+                "pid=$(cat /data/local/tmp/fragmem_loop_pid 2>/dev/null); "
+                "[ -n \"$pid\" ] && kill -0 $pid 2>/dev/null && echo ALIVE",
                 timeout_s=15, check=False).strip()
             if "ALIVE" not in alive:
                 loop_gone = True
                 break
             sleep_interruptible(self.stop_event, 1)
-        out = adb_utils.adb_shell_root(
+        out = transport.shell_root(
             self.serial, f"cat {self._LOOP_CYC} 2>/dev/null",
             timeout_s=15, check=False)
         cycles = int(str(out).strip()) if str(out).strip().isdigit() else -1
-        adb_utils.adb_shell_root(self.serial, f"killall fragmem 2>/dev/null",
+        transport.shell_root(self.serial, "killall fragmem 2>/dev/null",
                                  timeout_s=15, check=False)
         sleep_interruptible(self.stop_event, 1)
         frag_deadline = time.time() + 10
         while time.time() < frag_deadline:
-            left = adb_utils.adb_shell_root(
+            left = transport.shell_root(
                 self.serial, "pidof fragmem", timeout_s=15,
                 check=False).strip()
             if not left:
                 break
-            adb_utils.adb_shell_root(self.serial,
+            transport.shell_root(self.serial,
                                      "killall -9 fragmem 2>/dev/null",
                                      timeout_s=15, check=False)
             sleep_interruptible(self.stop_event, 1)
@@ -236,7 +234,7 @@ rm -f "$PID"
             problems.append("fragmem_loop.sh 残留（STOP 确认超时）")
         if problems:
             raise RuntimeError("frag_ab stop 残留: " + "; ".join(problems))
-        adb_utils.adb_shell_root(
+        transport.shell_root(
             self.serial,
             f"rm -f {self._LOOP_STOP} {self._LOOP_CYC} "
             f"/data/local/tmp/fragmem_loop_pid",
@@ -245,14 +243,14 @@ rm -f "$PID"
 
     def _douyin_start(self) -> None:
         set_network(self.serial, enabled=True)
-        adb_utils.adb_shell_root(self.serial, f"am force-stop {DOUYIN}",
+        transport.shell_root(self.serial, f"am force-stop {DOUYIN}",
                                  timeout_s=15, check=False)
-        adb_utils.adb_shell_root(self.serial, f"am start -n {DOUYIN_ACT}",
+        transport.shell_root(self.serial, f"am start -n {DOUYIN_ACT}",
                                  timeout_s=30, check=False)
         sleep_interruptible(self.stop_event, 4.0)
 
     def _douyin_foreground(self) -> bool:
-        out = adb_utils.adb_shell_root(
+        out = transport.shell_root(
             self.serial,
             "dumpsys activity activities | grep -m1 topResumedActivity",
             timeout_s=20, check=False)
@@ -268,7 +266,7 @@ rm -f "$PID"
             if self.source == "fragmem":
                 self._stop_fragmem_loop()
             else:
-                adb_utils.adb_shell_root(self.serial,
+                transport.shell_root(self.serial,
                                          f"am force-stop {DOUYIN}",
                                          timeout_s=15, check=False)
                 set_network(self.serial, enabled=False)
@@ -329,21 +327,21 @@ rm -f "$PID"
                                "/data/local/tmp/fragmem_loop_pid"),
                               ("proact_keep.sh",
                                "/data/local/tmp/proact_keep_pid")):
-            out = adb_utils.adb_shell_root(
+            out = transport.shell_root(
                 serial,
                 f"pid=$(cat {pidfile} 2>/dev/null); "
                 f"[ -n \"$pid\" ] && kill -0 $pid 2>/dev/null && echo RESIDUAL",
                 timeout_s=15, check=False).strip()
             if "RESIDUAL" in out:
                 problems.append(f"{name} 残留(pidfile 存活)")
-        frag = adb_utils.adb_shell_root(serial, "pidof fragmem",
+        frag = transport.shell_root(serial, "pidof fragmem",
                                         timeout_s=15, check=False).strip()
         if frag:
             problems.append(f"fragmem 残留: {frag[:60]}")
         for f in (self._LOOP_STOP, self._LOOP_CYC, self._PROACT_STOP,
                   "/data/local/tmp/fragmem_loop_pid",
                   "/data/local/tmp/proact_keep_pid"):
-            if adb_utils.adb_shell_root(serial, f"test -e {f} && echo Y",
+            if transport.shell_root(serial, f"test -e {f} && echo Y",
                                         timeout_s=15,
                                         check=False).strip():
                 problems.append(f"状态文件残留: {f}")
@@ -353,7 +351,7 @@ rm -f "$PID"
         # 兜底：循环/子进程残留一律清掉（含信号中止路径）。
         # 注意：禁止裸 pkill -f（会自匹配误杀包装 shell）；用 pidfile/括号模式。
         try:
-            adb_utils.adb_shell_root(
+            transport.shell_root(
                 self.serial,
                 f"for p in $(cat /data/local/tmp/fragmem_loop_pid 2>/dev/null) "
                 f"$(cat /data/local/tmp/proact_keep_pid 2>/dev/null); do "

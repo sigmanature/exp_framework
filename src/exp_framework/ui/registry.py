@@ -34,26 +34,15 @@ def platform_registry() -> Dict[str, Any]:
 
 
 def validate_case_platform(cfg: Dict[str, Any]) -> Optional[str]:
-    """入队前两轴注册表校验：None 放行，否则返回错误文案（纯函数，可单测）。
+    """入队前校验：None 放行，否则返回错误文案（纯函数，可单测）。
 
-    - case 轴：config.backend.name 必须存在且已注册。
-    - platform 轴：仅当配置显式带 config.platform 块时校验其 name；
-      老 backend-only 模板无 platform 块时放行（runner 的 shim 补 pixel）。
+    委托 experiment.validation.validate_config（CLI 入队与 runner 认领前
+    共用同一份），UI 只负责把 ConfigError 转成文案。
     """
-    conf = cfg.get("config") or {}
-    name = (conf.get("backend") or {}).get("name")
-    reg = backend_registry()
-    if not name:
-        return "最终配置缺少 config.backend.name（检查 backend 是否被勾选）"
-    if name not in reg:
-        return f"后端 {name!r} 未注册。已注册: {sorted(reg) or '(注册失败)'}"
-    platform = conf.get("platform")
-    if platform is not None:
-        pname = (platform or {}).get("name")
-        preg = platform_registry()
-        if not pname:
-            return "最终配置缺少 config.platform.name（检查 platform 块）"
-        if pname not in preg:
-            return (f"平台 {pname!r} 未注册。已注册: "
-                    f"{sorted(preg) or '(注册失败)'}")
+    from exp_framework.experiment.validation import (ConfigError,
+                                                     validate_config)
+    try:
+        validate_config(cfg)
+    except ConfigError as exc:
+        return str(exc)
     return None

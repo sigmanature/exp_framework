@@ -38,7 +38,7 @@ class DouyinSwipeTest(unittest.TestCase):
 
     def _prepare(self, cfg, installed_douyin="package:com.ss.android.ugc.aweme"):
         self.exp.backend_config = cfg
-        with mock.patch.object(ds.adb_utils, "adb_shell",
+        with mock.patch.object(ds.transport, "shell",
                                return_value=installed_douyin):
             return self.exp.prepare()
 
@@ -82,9 +82,9 @@ class DouyinSwipeTest(unittest.TestCase):
             if swipe_effect:
                 swipe_effect()
 
-        with mock.patch.object(ds.adb_utils, "adb_shell",
+        with mock.patch.object(ds.transport, "shell",
                                return_value="package:com.ss.android.ugc.aweme"), \
-                mock.patch.object(ds.adb_utils, "adb_shell_root",
+                mock.patch.object(ds.transport, "shell_root",
                                   side_effect=fake_root), \
                 mock.patch.object(ds, "set_network",
                                   side_effect=lambda s, enabled: network_calls.append(enabled)), \
@@ -128,7 +128,7 @@ class DouyinSwipeTest(unittest.TestCase):
         meta_file = self.tmp / "douyin_swipe" / "douyin_swipe_meta.json"
         self.assertTrue(meta_file.exists())
         self.assertIn("swipes", json.loads(meta_file.read_text()))
-        with mock.patch.object(ds.adb_utils, "adb_shell_root",
+        with mock.patch.object(ds.transport, "shell_root",
                                return_value="1234\n"):
             problems = self.exp.device_residuals("S")
         self.assertTrue(any("残留" in p for p in problems))

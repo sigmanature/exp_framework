@@ -1,4 +1,4 @@
-"""exp_lock v2 单测：runs[] 状态机 / 严格 FIFO / 原子性 / 迁移 / v1 垫片。
+"""exp_lock v2 单测：runs[] 状态机 / 严格 FIFO / 原子性 / 旧形态显式报错。
 
 隔离测试环境：CURSOR_FILE 指向临时目录，测试后清理（沿用旧约定：
 直接 patch 模块级文件路径常量）。
@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -215,69 +214,59 @@ class ExpLockV2TestCase(unittest.TestCase):
             lockmod.exp_lock_release(DOMAIN, DEVICE, queued[0], "done")
             queued = queued[1:]
 
-    def test_v1_writer_merging_into_v2_file(self):
-        """旧进程在 v2 文件上混写 v1 顶层字段 → 读取时合并回 runs 项。"""
-        # 构造带 runs 的 v2 文件 + 顶层残留 v1 字段（模拟旧进程写入）
-        d = {"version": 2, "entries": {
-            f"{DOMAIN}:{DEVICE}": {
-                "domain": DOMAIN, "device": DEVICE,
-                "runs": [{
-                    "exp_id": "old-exp", "state": "queued",
-                    "out_base": "", "run_dir": "/run/old",
-                    "config_path": None, "session_id": "",
-                    "agent_tool": "", "tmux_session": "",
-                    "pid": None, "claimed_at": None, "heartbeat_ts": None,
-                    "progress_ts": None, "progress_detail": "",
-                    "launch_pid": None, "launch_ts": None,
-                    "submitted_at": "2026-01-01T00:00:00+00:00",
-                    "finished_at": None, "outcome": None}]}}}
-        lockmod.CURSOR_FILE.write_text(json.dumps(d) + "\n",
-                                       encoding="utf-8")
-        # 模拟旧进程写入：直接改文件顶层字段为 v1 形状（不经 API）
-        raw = json.loads(lockmod.CURSOR_FILE.read_text(encoding="utf-8"))
-        e = raw["entries"][f"{DOMAIN}:{DEVICE}"]
-        e["exp_id"] = "old-exp"
-        e["state"] = "running"
-        e["pid"] = 777
-        e["heartbeat_ts"] = "2026-02-02T00:00:00+00:00"
-        lockmod.CURSOR_FILE.write_text(json.dumps(raw) + "\n",
-                                       encoding="utf-8")
+    # ---------- 旧形态：不兼容，显式报错 ----------
+
+    def _write_raw(self, obj):
+        lockmod.CURSOR_FILE.write_text(json.dumps(obj) + "\n", encoding="utf-8")
+
+    def test_v1_top_level_fields_are_rejected_not_merged(self):
+        """旧进程混写 v1 顶层字段：以前静默合并进 runs，现在显式报错（有旧进程在写旧格式是要人知道的事）。"""
+        self._write_raw({"version": 2, "entries": {f"{DOMAIN}:{DEVICE}": {
+            "platform": DOMAIN, "device": DEVICE, "runs": [],
+            "exp_id": "old-exp", "state": "running", "pid": 777}}})
+        with self.assertRaisesRegex(lockmod.CursorFormatError, "旧形态.*exp_id.*pid.*state"):
+            lockmod.exp_lock_get(DOMAIN, DEVICE)
+
+    def test_v1_file_without_runs_is_rejected(self):
+        self._write_raw({"entries": {f"{DOMAIN}:{DEVICE}": {
+            "platform": DOMAIN, "device": DEVICE, "state": "running", "exp_id": "old",
+            "queue": [{"exp_id": "q"}]}}})
+        with self.assertRaisesRegex(lockmod.CursorFormatError, "version"):
+            lockmod.exp_lock_get(DOMAIN, DEVICE)
+
+    def test_old_field_name_domain_is_rejected(self):
+        self._write_raw({"version": 2, "entries": {f"{DOMAIN}:{DEVICE}": {
+            "domain": DOMAIN, "device": DEVICE, "runs": []}}})
+        with self.assertRaisesRegex(lockmod.CursorFormatError, "domain"):
+            lockmod.exp_lock_get(DOMAIN, DEVICE)
+
+    def test_legacy_queue_key_is_rejected_even_when_empty(self):
+        self._write_raw({"version": 2, "entries": {f"{DOMAIN}:{DEVICE}": {
+            "platform": DOMAIN, "device": DEVICE, "runs": [], "queue": []}}})
+        with self.assertRaisesRegex(lockmod.CursorFormatError, "queue"):
+            lockmod.exp_lock_get(DOMAIN, DEVICE)
+
+    def test_unreadable_json_is_an_error_not_an_empty_queue(self):
+        """损坏的 cursor 以前被当成空队列，下一次写入会把整个队列历史覆盖成空。"""
+        lockmod.CURSOR_FILE.write_text("{ not json", encoding="utf-8")
+        with self.assertRaisesRegex(lockmod.CursorFormatError, "无法读取或不是合法 JSON"):
+            lockmod.exp_lock_get(DOMAIN, DEVICE)
+        with self.assertRaises(lockmod.CursorFormatError):
+            lockmod.exp_lock_enqueue(DOMAIN, DEVICE, {"exp_id": "x", "out_base": "/o",
+                                                       "run_dir": "/o/x", "config_path": "/c"})
+        self.assertEqual(lockmod.CURSOR_FILE.read_text(encoding="utf-8"), "{ not json",
+                         "报错时不能动文件")
+
+    def test_missing_file_is_still_a_valid_empty_queue(self):
+        if lockmod.CURSOR_FILE.exists():
+            lockmod.CURSOR_FILE.unlink()
+        self.assertIsNone(lockmod.exp_lock_get(DOMAIN, DEVICE))
+
+    def test_valid_v2_file_round_trips(self):
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, {"exp_id": "ok1", "out_base": "/o",
+                                                  "run_dir": "/o/ok1", "config_path": "/c"})
         entry = lockmod.exp_lock_get(DOMAIN, DEVICE)
-        r = entry["runs"][0]
-        self.assertEqual(r["state"], "running")
-        self.assertEqual(r["pid"], 777)
-        self.assertEqual(r["heartbeat_ts"], "2026-02-02T00:00:00+00:00")
-
-    # ---------- v1 迁移 ----------
-
-    def test_migrate_v1_file_to_v2(self):
-        v1 = {"entries": {
-            f"{DOMAIN}:{DEVICE}": {
-                "domain": DOMAIN, "device": DEVICE, "state": "running",
-                "exp_id": "old-exp", "run_dir": "/run/old",
-                "tmux_session": "sess-1", "session_id": "s",
-                "agent_tool": "bash", "pid": 123,
-                "heartbeat_ts": "2026-01-01T00:00:00+00:00",
-                "claimed_at": "2026-01-01T00:00:00+00:00",
-                "queue": [{"exp_id": "old-q", "run_dir": "/run/q",
-                           "enqueued_at": "2026-01-01T00:01:00+00:00"}]}}}
-        lockmod.CURSOR_FILE.write_text(
-            json.dumps(v1, ensure_ascii=False, indent=1) + "\n",
-            encoding="utf-8")
-        d = lockmod.migrate_v1_to_v2()
-        entry = d["entries"][f"{DOMAIN}:{DEVICE}"]
-        runs = entry["runs"]
-        self.assertEqual(runs[0]["exp_id"], "old-exp")
-        self.assertEqual(runs[0]["state"], "running")
-        self.assertEqual(runs[0]["tmux_session"], "sess-1")
-        self.assertEqual(runs[0]["pid"], 123)
-        self.assertEqual(runs[1]["exp_id"], "old-q")
-        self.assertEqual(runs[1]["state"], "queued")
-        # 读侧也归一化
-        entry2 = lockmod.exp_lock_get(DOMAIN, DEVICE)
-        self.assertEqual(entry2["runs"][0]["exp_id"], "old-exp")
-
-    # ---------- v1 垫片（旧 runner 过渡期） ----------
+        self.assertEqual([r["exp_id"] for r in entry["runs"]], ["ok1"])
 
 
 if __name__ == "__main__":

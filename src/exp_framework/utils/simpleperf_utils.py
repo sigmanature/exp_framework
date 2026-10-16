@@ -22,13 +22,11 @@
 """
 from __future__ import annotations
 
-import os
-import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from exp_framework.utils import adb_utils
+from exp_framework import transport
 
 DEV_DIR = "/data/local/tmp"
 SCRIPT = f"{DEV_DIR}/simpleperf_probe.sh"
@@ -47,12 +45,12 @@ def _root(serial: str, cmd: str, timeout_s: int = 30, retries: int = 2) -> str:
     尝试 `adb root`，放在轮询热路径里既慢又可能重启 adbd）。
     """
     if serial not in _PRIV_DONE:
-        adb_utils.ensure_privilege(serial)
+        transport.ensure_privilege(serial)
         _PRIV_DONE.add(serial)
     last = ""
     for attempt in range(max(1, retries)):
         try:
-            out = adb_utils.adb_shell_root(serial, cmd, timeout_s=timeout_s,
+            out = transport.shell_root(serial, cmd, timeout_s=timeout_s,
                                            check=False)
         except Exception as error:  # noqa: BLE001
             last = str(error)
@@ -119,8 +117,7 @@ def start(serial: str, cfg: Dict[str, Any]) -> None:
         return
     _root(serial, f"mkdir -p {DEV_DIR}; rm -f {PIDF} {LOGF} {dev_out(cfg)}; true")
     Path(_SCRIPT_STAGE).write_text(_build_script(cfg), encoding="utf-8")
-    cp = subprocess.run(["adb", "-s", serial, "push", _SCRIPT_STAGE, SCRIPT],
-                        capture_output=True, text=True, timeout=60)
+    cp = transport.push(serial, _SCRIPT_STAGE, SCRIPT, timeout_s=60)
     if cp.returncode != 0:
         raise RuntimeError(f"simpleperf probe push failed: {cp.stderr.strip()}")
     _root(serial, f"chmod 755 {SCRIPT}")
@@ -141,7 +138,6 @@ def stop(serial: str, cfg: Dict[str, Any], out_dir: Path,
     """停采集、等 data 落盘、pull 到 out_dir/<out>。返回本地路径（失败 None）。"""
     if not is_enabled(cfg):
         return None
-    duration = int(cfg.get("duration_s") or 0)
     pid = _pid(serial)
     if pid.isdigit():
         # duration_s==0 时进程仍在跑，SIGINT 让它收尾写文件；>0 时通常已自行退出
@@ -160,8 +156,7 @@ def stop(serial: str, cfg: Dict[str, Any], out_dir: Path,
         last_size = size_i
         time.sleep(1)
     local = Path(out_dir) / _out_name(cfg)
-    cp = subprocess.run(["adb", "-s", serial, "pull", remote, str(local)],
-                        capture_output=True, text=True, timeout=120)
+    cp = transport.pull(serial, remote, local, timeout_s=120)
     # 设备端日志随数据一起取回：失败时这是唯一能说明 simpleperf 自身原因的证据
     log = _root(serial, f"cat {LOGF} 2>/dev/null")
     (Path(out_dir) / "simpleperf.log").write_text(log, encoding="utf-8")

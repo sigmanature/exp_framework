@@ -19,8 +19,10 @@ class TestResolveRounds(unittest.TestCase):
     def test_config_value(self):
         self.assertEqual(resolve_rounds({"rounds": 3}), 3)
 
-    def test_cli_wins(self):
-        self.assertEqual(resolve_rounds({"rounds": 3}, cli_value=5), 5)
+    def test_there_is_no_cli_override(self):
+        """CLI 覆盖已删（参数只能写在配置里）；入口不能被悄悄加回来。"""
+        with self.assertRaises(TypeError):
+            resolve_rounds({"rounds": 3}, cli_value=5)
 
     def test_invalid_raises(self):
         for bad in (0, -1, "x", None, True, False, 2.5):
@@ -48,12 +50,9 @@ class TestResolvePreconditionMode(unittest.TestCase):
         self.assertIsNone(resolve_precondition_mode(
             {"precondition": {"mode": "none"}}))
 
-    def test_cli_wins(self):
-        self.assertEqual(resolve_precondition_mode(
-            {"precondition": {"mode": "per_round"}},
-            cli_value="once"), "once")
-        self.assertIsNone(resolve_precondition_mode(
-            {"precondition": {"mode": "per_round"}}, cli_value="none"))
+    def test_there_is_no_cli_override(self):
+        with self.assertRaises(TypeError):
+            resolve_precondition_mode({"precondition": {"mode": "per_round"}}, cli_value="once")
 
     def test_invalid_mode_raises(self):
         with self.assertRaises(ValueError):

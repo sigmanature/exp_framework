@@ -107,6 +107,23 @@ class QueueControlTest(unittest.TestCase):
         self.assertEqual(lockmod.exp_lock_peek(P, D1), None)
         self.assertEqual(lockmod.exp_lock_peek(P, D2)["exp_id"], "other")
 
+    def test_clear_skip_stopping_does_not_resignal_a_runner_that_is_already_winding_down(self):
+        """前台 Ctrl-C 阶梯：第二下已取消本实验，第三下清设备时不能再给它发一次 SIGTERM
+        （runner 每收一次信号就多起一个设备清理线程）。"""
+        runner = self._fake_runner()
+        self._make_running(D1, "mine", runner.pid)
+        lockmod.exp_lock_enqueue(P, D1, _spec("other-q"))
+        got = {r["exp_id"]: r["action"] for r in qc.clear(P, D1, skip_stopping=["mine"])}
+        self.assertEqual(got["mine"], "skip:already-stopping")
+        self.assertEqual(got["other-q"], "cancelled", "跳过只针对已在收尾的 running 项，其余照清")
+        time.sleep(0.2)
+        self.assertIsNone(runner.poll(), "被跳过的 runner 不应收到信号")
+
+    def test_clear_skip_only_applies_to_running_items(self):
+        lockmod.exp_lock_enqueue(P, D1, _spec("q1"))
+        got = {r["exp_id"]: r["action"] for r in qc.clear(P, D1, skip_stopping=["q1"])}
+        self.assertEqual(got["q1"], "cancelled", "排队中的项即使被列入也要撤销（它没有在收尾）")
+
     def test_clear_all(self):
         lockmod.exp_lock_enqueue(P, D1, _spec("a"))
         lockmod.exp_lock_enqueue(P, D2, _spec("b"))

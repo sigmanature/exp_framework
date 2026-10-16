@@ -1,11 +1,12 @@
-"""Phase 1 platform 轴组合测试（全 mock adb，不碰真实设备）。
+"""platform 轴组合测试（全 mock adb，不碰真实设备）。
 
-验证核心契约（与 Phase 0 行为保真，零行为变化）：
-- 老 schema case=memstress（无 platform 块）→ shim 合成 cooldown+lock_freq →
-  Pixel.prepare_device 调用 prepare_cooldown_and_lock；teardown 解频 + start lmkd。
-- 老 schema case=madvise_pagout（无 platform 块）→ 不冷却；teardown 无解频/lmkd。
-- 新 schema 显式 platform 块 → 按块配置生效（cooldown=true → 冷却被调用）。
+契约：
+- 平台身份**只有一个来源** config.exp_ctx.platform；config.platform 是该平台自己的
+  设置（扁平）。没有 platform 块 = 空设置——不再按后端名悄悄给 memstress 打开
+  冷却+锁频（旧 shim 已移除，需要就显式写）。
+- Pixel：cooldown/lock_freq 任一为真 → 每轮 prepare 冷却锁频，teardown 解频 + start lmkd。
 - 组合顺序：每轮 platform.prepare_device() 先于 backend.prepare()。
+- boot_params：每个平台自己决定怎么处理；基类默认只读，Pixel 才会刷机，cvd 只读 cmdline。
 """
 from __future__ import annotations
 
@@ -18,115 +19,101 @@ from unittest import mock
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
-from exp_framework.experiment.config import platform_from_config  # noqa: E402
-from exp_framework.experiment.platform import create_platform  # noqa: E402
-from exp_framework.utils.device_prep import LOCK_FREQ_UNLOCK_CMD  # noqa: E402
+import exp_framework.platform  # noqa: E402,F401  (注册 pixel/cvd)
+from exp_framework.experiment.config import (backend_from_config,  # noqa: E402
+                                             platform_from_config)
+from exp_framework.experiment.platform import Platform, create_platform  # noqa: E402
+from exp_framework.platform.pixel.prep import LOCK_FREQ_UNLOCK_CMD  # noqa: E402
 
 SERIAL = "SERIAL"
 
 
-def _old_schema(backend_name="memstress", platform_ctx="pixel"):
-    """老 schema：无 config.config.platform 块，只有 backend + exp_ctx。"""
-    return {
-        "config": {
-            "exp_ctx": {"exp_name": "t", "domain": "pixel",
-                        "platform": platform_ctx},
-            "backend": {"name": backend_name, "config": {"packages": []}},
-        },
-        "sample_config": {},
-    }
+def _cfg(platform_settings=None, platform_name="pixel", backend="memstress", **ctx):
+    conf = {"exp_ctx": {"exp_name": "t", "platform": platform_name, **ctx},
+            "backend": {"name": backend, "config": {}}}
+    if platform_settings is not None:
+        conf["platform"] = platform_settings
+    return {"config": conf, "sample_config": {}}
 
 
-def _new_schema(platform_cfg):
-    """新 schema：显式 config.config.platform 块。"""
-    return {
-        "config": {
-            "backend": {"name": "memstress", "config": {}},
-            "platform": {"name": "pixel", "config": platform_cfg},
-            "rounds": 1,
-        },
-        "sample_config": {},
-    }
-
-
-def _make_pixel(config):
+def _make(config, global_cfg=None):
     name, platform_cfg = platform_from_config(config)
-    return create_platform(name, platform_cfg, {}, SERIAL,
+    return create_platform(name, platform_cfg, global_cfg or {}, SERIAL,
                            Path("/tmp/expf_compose"), threading.Event())
 
 
-class TestPlatformCompose(unittest.TestCase):
+class TestPlatformIdentity(unittest.TestCase):
+    def test_identity_comes_only_from_exp_ctx_platform(self):
+        self.assertEqual(platform_from_config(_cfg(platform_name="cvd"))[0],
+                         "cvd")
 
-    def test_old_schema_memstress_shim_and_commands(self):
-        """用例 A：老 schema memstress → 冷却+锁频被调用；teardown 解频+lmkd。"""
-        name, pcfg = platform_from_config(_old_schema("memstress"))
-        self.assertEqual((name, pcfg), ("pixel",
-                                        {"cooldown": True, "lock_freq": True}))
-        with mock.patch(
-                "exp_framework.utils.device_prep.prepare_cooldown_and_lock") \
-                as m_prep, \
-             mock.patch("exp_framework.utils.adb_utils.adb_shell_root") \
-                as m_shell:
-            pixel = _make_pixel(_old_schema("memstress"))
+    def test_missing_exp_ctx_platform_is_an_error_not_a_default(self):
+        cfg = {"config": {"exp_ctx": {"exp_name": "t"},
+                          "backend": {"name": "memstress"}}}
+        with self.assertRaisesRegex(ValueError, "exp_ctx.platform"):
+            platform_from_config(cfg)
+        with self.assertRaisesRegex(ValueError, "exp_ctx.platform"):
+            platform_from_config({"config": {"backend": {"name": "memstress"}}})
+
+    def test_platform_block_is_the_flat_settings_dict(self):
+        name, settings = platform_from_config(_cfg({"cooldown": True, "port": 1}))
+        self.assertEqual((name, settings), ("pixel", {"cooldown": True, "port": 1}))
+
+    def test_no_platform_block_means_empty_settings_for_every_backend(self):
+        """旧 shim 会给 memstress 悄悄打开冷却+锁频；现在一律空设置。"""
+        for backend in ("memstress", "madvise_pagout", "frag_ab"):
+            self.assertEqual(platform_from_config(_cfg(backend=backend))[1], {}, backend)
+
+    def test_backend_name_has_no_implicit_default(self):
+        name, backend_cfg, glob = backend_from_config({"config": {"exp_ctx": {}}})
+        self.assertIsNone(name)
+
+    def test_platform_block_not_part_of_global_cfg(self):
+        _, _, glob = backend_from_config(_cfg({"cooldown": True}))
+        self.assertNotIn("platform", glob)
+        self.assertNotIn("backend", glob)
+        self.assertIn("exp_ctx", glob)
+
+
+class TestPlatformCompose(unittest.TestCase):
+    def test_explicit_cooldown_and_lock_freq_run_and_teardown_unlocks(self):
+        with mock.patch("exp_framework.platform.pixel.prep.prepare_cooldown_and_lock") as m_prep, \
+             mock.patch("exp_framework.transport.shell_root") as m_shell:
+            pixel = _make(_cfg({"cooldown": True, "lock_freq": True}))
             self.assertEqual(pixel.prepare_device(), {})
             m_prep.assert_called_once_with(
                 SERIAL, out_dir=pixel.out_dir, retries=3, retry_sleep_s=2,
                 stop_event=pixel.stop_event)
             pixel.teardown()
-            m_shell.assert_any_call(SERIAL, LOCK_FREQ_UNLOCK_CMD,
-                                    timeout_s=10, check=False)
-            m_shell.assert_any_call(SERIAL, "start lmkd",
-                                    timeout_s=10, check=False)
+            m_shell.assert_any_call(SERIAL, LOCK_FREQ_UNLOCK_CMD, timeout_s=10, check=False)
+            m_shell.assert_any_call(SERIAL, "start lmkd", timeout_s=10, check=False)
             self.assertEqual(m_shell.call_count, 2)
 
-    def test_old_schema_madvise_no_cooldown(self):
-        """用例 B：老 schema madvise_pagout → 不冷却、teardown 无解频/lmkd。"""
-        name, pcfg = platform_from_config(_old_schema("madvise_pagout"))
-        self.assertEqual((name, pcfg), ("pixel",
-                                        {"cooldown": False, "lock_freq": False}))
-        with mock.patch(
-                "exp_framework.utils.device_prep.prepare_cooldown_and_lock") \
-                as m_prep, \
-             mock.patch("exp_framework.utils.adb_utils.adb_shell_root") \
-                as m_shell:
-            pixel = _make_pixel(_old_schema("madvise_pagout"))
+    def test_either_flag_alone_triggers_the_bundle(self):
+        for settings in ({"cooldown": True}, {"lock_freq": True}):
+            with self.subTest(settings=settings), \
+                 mock.patch("exp_framework.platform.pixel.prep.prepare_cooldown_and_lock") as m_prep, \
+                 mock.patch("exp_framework.transport.shell_root"):
+                _make(_cfg(settings)).prepare_device()
+                m_prep.assert_called_once()
+
+    def test_no_settings_means_no_cooldown_and_no_teardown_commands(self):
+        with mock.patch("exp_framework.platform.pixel.prep.prepare_cooldown_and_lock") as m_prep, \
+             mock.patch("exp_framework.transport.shell_root") as m_shell:
+            pixel = _make(_cfg())
             self.assertEqual(pixel.prepare_device(), {})
             m_prep.assert_not_called()
             pixel.teardown()
             m_shell.assert_not_called()
 
-    def test_new_schema_explicit_cooldown(self):
-        """用例 C：新 schema 显式 cooldown+lock_freq=true → 冷却被调用。"""
-        with mock.patch(
-                "exp_framework.utils.device_prep.prepare_cooldown_and_lock") \
-                as m_prep, \
-             mock.patch("exp_framework.utils.adb_utils.adb_shell_root") \
-                as m_shell:
-            pixel = _make_pixel(_new_schema({"cooldown": True,
-                                             "lock_freq": True}))
-            self.assertEqual(pixel.prepare_device(), {})
-            m_prep.assert_called_once()
+    def test_explicit_false_flags_do_nothing(self):
+        with mock.patch("exp_framework.platform.pixel.prep.prepare_cooldown_and_lock") as m_prep, \
+             mock.patch("exp_framework.transport.shell_root") as m_shell:
+            pixel = _make(_cfg({"cooldown": False, "lock_freq": False}))
+            pixel.prepare_device()
             pixel.teardown()
-            self.assertEqual(m_shell.call_count, 2)
-
-    def test_new_schema_explicit_no_cooldown(self):
-        """新 schema 显式全 false → 不冷却、teardown 无命令。"""
-        with mock.patch(
-                "exp_framework.utils.device_prep.prepare_cooldown_and_lock") \
-                as m_prep, \
-             mock.patch("exp_framework.utils.adb_utils.adb_shell_root") \
-                as m_shell:
-            pixel = _make_pixel(_new_schema({"cooldown": False,
-                                             "lock_freq": False}))
-            self.assertEqual(pixel.prepare_device(), {})
             m_prep.assert_not_called()
-            pixel.teardown()
             m_shell.assert_not_called()
-
-    def test_legacy_platform_default(self):
-        """老 schema 无 exp_ctx.platform → 默认 pixel。"""
-        cfg = {"config": {"backend": {"name": "memstress", "config": {}}}}
-        self.assertEqual(platform_from_config(cfg)[0], "pixel")
 
     def test_runner_compose_order_prepare_before_case(self):
         """组合流程：每轮 platform.prepare_device() 先于 backend.prepare()。"""
@@ -148,13 +135,11 @@ class TestPlatformCompose(unittest.TestCase):
                 order.append("platform.prepare_device")
                 return {}
 
-        args = mock.Mock(rounds=None, precondition_mode=None, counters="",
-                         interval_s=60, no_crash_detect=True,
-                         clear_logcat=False)
-
         class _Sess:
             sampling_result = {"samples": 0, "errors": 0}
             crash_event = threading.Event()
+            errors = []
+            samplers = []
 
         with mock.patch.object(runner, "create_experiment",
                                return_value=RecCase()), \
@@ -167,10 +152,94 @@ class TestPlatformCompose(unittest.TestCase):
                                return_value=[]):
             runner._run_one_round(
                 SERIAL, RecCase(), RecPlatform(), Path("/tmp/expf_order"),
-                {"config": {}, "sample_config": {}}, {}, args,
+                {"config": {}, "sample_config": {}}, {},
                 threading.Event(), round_no=1, total_rounds=1,
                 precond_mode=None)
         self.assertEqual(order, ["platform.prepare_device", "case.prepare"])
+
+
+
+class TestBootParams(unittest.TestCase):
+    """每个平台自己决定怎么处理 boot_params；基类默认只读，只有 pixel 会刷机。"""
+    PARAMS = [{"param": "thp_anon", "path": "/sys/module/kernel/parameters/thp_anon",
+               "expected": "16K:always"}]
+
+    def _node(self, value):
+        return mock.patch("exp_framework.utils.device_nodes.read_node", return_value=value)
+
+    def test_base_platform_never_flashes(self):
+        class Plain(Platform):
+            name = "plain"
+        plain = Plain({}, {}, SERIAL, Path("/tmp/x"), threading.Event())
+        with self._node("wrong"), \
+             mock.patch("exp_framework.platform.pixel.boot.flash_and_reboot") as flash, \
+             mock.patch("exp_framework.platform.pixel.boot.repackage_vendor_boot") as repack:
+            res = plain.apply_boot_params(self.PARAMS)
+        self.assertEqual([r["ok"] for r in res], [False])
+        flash.assert_not_called()
+        repack.assert_not_called()
+
+    def test_base_check_equals_apply_and_prints_every_item(self):
+        class Plain(Platform):
+            name = "plain"
+        plain = Plain({}, {}, SERIAL, Path("/tmp/x"), threading.Event())
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with self._node("16K:always"), contextlib.redirect_stdout(buf):
+            res = plain.check_boot_params(self.PARAMS)
+        self.assertTrue(res[0]["ok"])
+        self.assertIn("thp_anon", buf.getvalue())
+        self.assertIn("[OK]", buf.getvalue())
+
+    def test_pixel_apply_matching_does_not_flash(self):
+        pixel = _make(_cfg())
+        with self._node("16K:always"), \
+             mock.patch("exp_framework.platform.pixel.boot.flash_and_reboot") as flash:
+            res = pixel.apply_boot_params(self.PARAMS)
+        self.assertTrue(res[0]["ok"])
+        flash.assert_not_called()
+
+    def test_pixel_apply_mismatch_repackages_flashes_then_rereads(self):
+        # vendor_boot_* 是 Pixel 自己的设置，写在 config.platform（以前错放在通用的 exp_ctx 里）
+        pixel = _make(_cfg({"vendor_boot_dir": "/vb", "vendor_boot_dist_dir": "/dist"}))
+        reads = iter(["wrong", "16K:always"])
+        with mock.patch("exp_framework.utils.device_nodes.read_node",
+                        side_effect=lambda *a: next(reads)), \
+             mock.patch("exp_framework.platform.pixel.boot.repackage_vendor_boot",
+                        return_value="/vb/new.img") as repack, \
+             mock.patch("exp_framework.platform.pixel.boot.flash_and_reboot") as flash:
+            res = pixel.apply_boot_params(self.PARAMS)
+        repack.assert_called_once_with(SERIAL, self.PARAMS, "/vb", dist_dir="/dist")
+        flash.assert_called_once_with(SERIAL, "/vb/new.img")
+        self.assertTrue(res[0]["ok"])
+
+    def test_pixel_check_is_read_only_even_on_mismatch(self):
+        pixel = _make(_cfg())
+        with self._node("wrong"), \
+             mock.patch("exp_framework.platform.pixel.boot.flash_and_reboot") as flash, \
+             mock.patch("exp_framework.platform.pixel.boot.repackage_vendor_boot") as repack:
+            res = pixel.check_boot_params(self.PARAMS)
+        self.assertFalse(res[0]["ok"])
+        flash.assert_not_called()
+        repack.assert_not_called()
+
+    def test_cvd_reads_cmdline_only_and_is_after_prepare(self):
+        cvd = _make(_cfg(platform_name="cvd"))
+        self.assertTrue(cvd.boot_params_after_prepare)
+        self.assertFalse(create_platform("pixel", {}, {}, SERIAL, Path("/tmp/x"),
+                                         threading.Event()).boot_params_after_prepare)
+        with mock.patch("exp_framework.transport.shell",
+                        return_value="foo thp_anon=16K:always bar"), \
+             mock.patch("exp_framework.platform.pixel.boot.flash_and_reboot") as flash:
+            res = cvd.apply_boot_params([{"param": "thp_anon", "expected": "16K:always"},
+                                         {"param": "missing", "expected": "1"}])
+        self.assertEqual([r["ok"] for r in res], [True, False])
+        flash.assert_not_called()
+
+    def test_default_platform_registry_has_no_name_dispatch_left(self):
+        from exp_framework.utils import kernel_boot_utils
+        self.assertFalse(hasattr(kernel_boot_utils, "verify"))
 
 
 if __name__ == "__main__":

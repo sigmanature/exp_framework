@@ -1,0 +1,26 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "migref 调试接口：开启 → 事件流 → 结束时取 watch/status（依赖打了 migref 补丁的内核）",
+  "source": [
+    {
+      "cmd": "echo 1 > /sys/kernel/debug/migref/enabled",
+      "stage": "start",
+      "output": "migref_enable.txt"
+    },
+    {
+      "stream": "/sys/kernel/debug/migref/events",
+      "output": "migref_events.txt"
+    },
+    {
+      "cmd": "cat /sys/kernel/debug/migref/watch",
+      "stage": "stop",
+      "output": "migref_watch.txt"
+    },
+    {
+      "cmd": "cat /sys/kernel/debug/migref/status",
+      "stage": "stop",
+      "output": "migref_status.txt"
+    }
+  ]
+}

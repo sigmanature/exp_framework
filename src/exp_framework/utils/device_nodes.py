@@ -5,32 +5,20 @@
 """
 from __future__ import annotations
 
-from typing import Tuple
 
-from exp_framework.utils import adb_utils
+from exp_framework import transport
 
 
 def read_node(serial: str, path: str) -> str:
     """读节点当前值：cat <path>，去 \r 与首尾空白。"""
-    out = adb_utils.adb_shell_root(
+    out = transport.shell_root(
         serial, f"cat {path}", timeout_s=15, tty=True, check=False)
     return (out or "").replace("\r", "").strip()
 
 
 def set_node(serial: str, path: str, value) -> None:
     """写节点：echo <value> > <path>。"""
-    adb_utils.adb_shell_root(
+    transport.shell_root(
         serial, f"echo {value} > {path}", timeout_s=15, tty=True, check=False)
 
 
-def set_and_verify_node(serial: str, path: str, expected) -> Tuple[bool, str]:
-    """写期望值 → 回读 → 比较。返回 (ok, actual)。"""
-    set_node(serial, path, expected)
-    actual = read_node(serial, path)
-    return actual == str(expected).strip(), actual
-
-
-def verify_node(serial: str, path: str, expected) -> Tuple[bool, str]:
-    """只读回读 → 比较（boot 参数等不可运行时设置的节点）。返回 (ok, actual)。"""
-    actual = read_node(serial, path)
-    return actual == str(expected).strip(), actual

@@ -1,0 +1,29 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "各 CPU 当前频率周期采样（scaling_cur_freq）",
+  "source": {
+    "read": "/sys/devices/system/cpu/cpu{key}/cpufreq/scaling_cur_freq",
+    "output": "cpufreq_samples.csv"
+  },
+  "params": {
+    "interval_s": {
+      "type": "integer",
+      "description": "采样间隔（秒）；不写则继承 sample_config.cycle_sample.interval_s"
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      },
+      "description": "CPU 编号"
+    },
+    "cols": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "CSV 列名，与 keys 一一对应"
+    }
+  }
+}

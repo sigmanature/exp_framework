@@ -19,19 +19,19 @@ outcome 结构（L3 病历，release 时落 cursor 项 + run_dir/state/outcome.j
 """
 from __future__ import annotations
 
-import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from exp_framework.utils.exp_lock import (exp_lock_claim_head_stamped,
-                                          exp_lock_release,
                                           exp_lock_heartbeat,
-                                          exp_lock_progress)
+                                          exp_lock_mark_cleanup_failed,
+                                          exp_lock_progress,
+                                          exp_lock_release)
 
 REASON_CODES = ("ok", "user_stop", "launch_gate", "progress_timeout",
                 "device_lost", "crash", "signal", "cleanup_failed",
-                "sched_failed")
+                "sched_failed", "config_invalid")
 
 
 class RunSession:
@@ -46,9 +46,25 @@ class RunSession:
         self.spec = spec or {}
         # session 作用域结局（取代进程全局 _STOP_REASON）
         self.outcome: Optional[Dict[str, Any]] = None
+        # 锁是否已走到终态出口（release / mark_cleanup_failed 调用过）。
+        # runner 的最外层保护据此决定要不要兜底强制放锁。
+        self.finalized = False
         self._start_ts = time.time()
 
     # ---------------- claim / release ----------------
+
+    @classmethod
+    def from_item(cls, platform: str, device: str,
+                  item: Dict[str, Any]) -> "RunSession":
+        """由队列项构造会话（不认领、不改队列状态）。
+
+        认领成功后用它包装已认领项；runner 在认领前拒绝配置有误的项时，
+        也用它构造一个未认领会话来写 outcome 并放行。"""
+        return cls(platform, device, item["exp_id"],
+                   Path(item.get("run_dir") or ""),
+                   out_base=Path(item.get("out_base") or ""),
+                   spec={**item, "config_path": item.get("config_path"),
+                         "input_cfg_path": item.get("config_path")})
 
     @classmethod
     def claim_head_stamped(cls, platform: str, device: str,
@@ -63,12 +79,7 @@ class RunSession:
         if status != "running":
             raise RuntimeError(
                 f"claim_head_stamped failed: {status} (stamp={stamp})")
-        run_dir = Path(item.get("run_dir") or "")
-        out_base = Path(item.get("out_base") or "")
-        return cls(platform, device, item["exp_id"], run_dir,
-                   out_base=out_base,
-                   spec={**item, "config_path": item.get("config_path"),
-                         "input_cfg_path": item.get("config_path")})
+        return cls.from_item(platform, device, item)
 
     # ---------------- 心跳 / 进展 ----------------
 
@@ -118,7 +129,10 @@ class RunSession:
         return f"{base}: " + "; ".join(parts) if parts else base
 
     def make_stop_reason(self) -> Dict[str, Any]:
-        """兼容旧 stop_reason 形状（manifest/审计仍读 triggered_by/detail/ts）。"""
+        """终态原因，写进 run_manifest.json 的 stop_reason 与 state/stop_reason.json（审计面板读它）。
+
+        triggered_by/detail 与 outcome.reason_code/reason_detail 是同一信息的两种字段名（冗余）；
+        它们是已落盘产物的格式，仓库外的脚本可能在读，所以不擅自合并——要改请先确认下游。"""
         o = self.outcome or {}
         return {
             "triggered_by": o.get("reason_code", "unknown"),
@@ -129,5 +143,14 @@ class RunSession:
 
     def release(self, state: str) -> str:
         """终态释放：outcome 一并写入 cursor 项。"""
-        return exp_lock_release(self.platform, self.device, self.exp_id,
-                                state, outcome=self.outcome or None)
+        result = exp_lock_release(self.platform, self.device, self.exp_id,
+                                  state, outcome=self.outcome or None)
+        self.finalized = True
+        return result
+
+    def mark_cleanup_failed(self, reason: str) -> str:
+        """清理失败：队列保留该占用（需人工放行）。同样算走到了终态出口。"""
+        result = exp_lock_mark_cleanup_failed(self.platform, self.device,
+                                              self.exp_id, reason)
+        self.finalized = True
+        return result

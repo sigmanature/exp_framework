@@ -12,7 +12,8 @@ dependencies = []
 
 [project.optional-dependencies]
 gui = ["PySide6>=6.6"]
-dev = ["pytest>=7.0"]
+# 静态卫生 + 清单 schema 差分测试用；没装对应测试会被跳过（pip install -e ".[dev]"）。
+dev = ["pytest>=7.0", "pyflakes==3.2.0", "jsonschema==4.23.0"]
 
 [project.scripts]
 # 单一入口，子命令见 `expf --help`（队列: enqueue/status/...；GUI: expf ui）。

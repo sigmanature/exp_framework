@@ -1,0 +1,17 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "启动时后台拉起 fragmem 碎片化内存（4096MB/chunk 4KB/stride 2），结束时 killall",
+  "source": [
+    {
+      "cmd": "/data/local/tmp/fragmem --alloc-mb 4096 --chunk-kb 4 --stride 2 --quiet >/dev/null 2>&1 &",
+      "stage": "start",
+      "output": "fragmem_start.txt"
+    },
+    {
+      "cmd": "killall fragmem",
+      "stage": "stop",
+      "output": "fragmem_stop.txt"
+    }
+  ]
+}

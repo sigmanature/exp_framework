@@ -6,5 +6,10 @@ import 本包即触发各 platform 模块的 @register_platform 副作用，将 
 """
 from . import pixel       # noqa: F401  (register side effect)
 from . import cvd  # noqa: F401  (register side effect)
+from . import linux       # noqa: F401  (register side effect)
 
-__all__ = ["pixel", "cvd"]
+from exp_framework.experiment import pyplugins  # noqa: E402  (单文件 Python 插件)
+
+pyplugins.load("platform")
+
+__all__ = ["pixel", "cvd", "linux"]

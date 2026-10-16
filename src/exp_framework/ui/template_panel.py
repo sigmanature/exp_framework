@@ -131,8 +131,7 @@ class TemplatePanel(QWidget):
             meta.update(badge="✗ 非对象 JSON",
                         tip=f"顶层类型: {type(data).__name__}")
             return meta
-        # name 是权威键；_template 是改名前的旧键
-        meta["tip"] = str(data.get("name") or data.get("_template") or "")[:300]
+        meta["tip"] = str(data.get("name") or "")[:300]
         if "config" not in data:
             meta["badge"] = "片段（非独立模板）"
             return meta

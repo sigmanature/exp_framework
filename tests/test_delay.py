@@ -102,8 +102,9 @@ class DelayQueueTest(unittest.TestCase):
     def test_cli_enqueue_delay(self):
         from exp_framework import cli
         cfg = Path(self._tmp) / "c.json"
-        cfg.write_text(json.dumps({"delay": "30m", "config": {
-            "exp_ctx": {"exp_name": "t", "platform": P}}}))
+        cfg.write_text(json.dumps({"config_version": 2, "delay": "30m", "config": {
+            "exp_ctx": {"exp_name": "t", "platform": P},
+            "backend": {"name": "prepare_only", "config": {}}}}))
         with mock.patch.object(cli, "SPEC_ROOT", Path(self._tmp) / "specs"), \
                 mock.patch.object(cli, "_ensure"):
             self.assertEqual(cli.main(["enqueue", "--config", str(cfg),

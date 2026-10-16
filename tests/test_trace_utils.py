@@ -14,6 +14,7 @@ from unittest import mock
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
+from transport_helpers import bind_adb  # noqa: E402
 from exp_framework.utils import trace_utils
 
 
@@ -103,6 +104,9 @@ class TestSetEventFilter(unittest.TestCase):
 
 
 class TestStartTraceProbe(unittest.TestCase):
+    def setUp(self):
+        bind_adb("S")
+
     CAPTURES = [
         {"name": "main", "events": ["vmscan:mm_vmscan_reclaim_pages"],
          "buffer_kb": 16384},
@@ -167,6 +171,9 @@ class TestStartTraceProbe(unittest.TestCase):
 
 
 class TestStopTraceProbe(unittest.TestCase):
+    def setUp(self):
+        bind_adb("S")
+
     def test_resets_only_declared_stacktrace(self):
         fake = FakeAdb()
         caps = [{"name": "main", "events": ["vmscan:mm_vmscan_reclaim_pages"]},
@@ -176,7 +183,7 @@ class TestStopTraceProbe(unittest.TestCase):
                                   side_effect=fake), \
                 mock.patch.object(trace_utils, "_adb_ok",
                                   return_value=False), \
-                mock.patch.object(trace_utils.subprocess, "run"), \
+                mock.patch.object(trace_utils.transport, "pull"), \
                 mock.patch.object(trace_utils, "_stop_heartbeat"):
             trace_utils.stop_trace_probe("S", caps, Path(tmp))
         self.assertEqual(
@@ -195,7 +202,7 @@ class TestStopTraceProbe(unittest.TestCase):
                                   side_effect=fake), \
                 mock.patch.object(trace_utils, "_adb_ok",
                                   return_value=False), \
-                mock.patch.object(trace_utils.subprocess, "run"), \
+                mock.patch.object(trace_utils.transport, "pull"), \
                 mock.patch.object(trace_utils, "_stop_heartbeat"):
             trace_utils.stop_trace_probe("S", caps, Path(tmp))
         self.assertEqual(

@@ -13,7 +13,7 @@
 |---|---|---|
 | `~/.worklog/run_cursor.json` | 队列/状态索引（小而快） | 仅 exp_lock API |
 | `~/.worklog/run_specs/<exp_id>.json` | 运行配方（完整 input_config + out_base） | enqueue 时写一次 |
-| `~/.worklog/run_cursor_history.json` | 终态项归档（archive 滚动） | exp_lock_archive |
+| `~/.worklog/run_cursor_history.json` | 终态项归档（`{"archived": [{"key": "platform:device", …run 项}]}`，追加写；调度器每拍滚动，每设备 cursor 保留最近 20 个终态项） | scheduler → `exp_lock_archive`；读取：`exp_lock.read_history()` / `expf list --archived` |
 
 env 覆盖：`EXP_CURSOR_FILE` / `EXP_SPEC_ROOT` / `EXP_HISTORY_FILE`
 （单测/迁移干跑；默认如上）。
@@ -54,7 +54,8 @@ env 覆盖：`EXP_CURSOR_FILE` / `EXP_SPEC_ROOT` / `EXP_HISTORY_FILE`
 ```
 outcome = {
   "reason_code":  enum,   # ok|user_stop|launch_gate|progress_timeout|
-                          # device_lost|crash|signal|cleanup_failed|sched_failed
+                          # device_lost|crash|signal|cleanup_failed|sched_failed|
+                          # config_invalid
   "reason_detail": str,   # 模板：{code}: stalled {d}s at {detail}; see {path}
   "duration_s":    float?,
   "progress_last": {ts, detail},   # 停滞前最后的进展快照

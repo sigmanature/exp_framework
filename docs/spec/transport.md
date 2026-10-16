@@ -1,0 +1,196 @@
+# 传输层：框架怎么到达“设备那一侧”
+
+**传输（transport）** 回答一个问题：框架要在被测设备上执行命令、传文件的时候，*通过什么连上它*。
+它和平台、案例是三件独立的事：
+
+| 概念 | 回答的问题 | 例子 |
+|---|---|---|
+| 案例（后端/采样器的 `runs_on`） | 进程在哪一侧跑 | `host` = 跑 expf 的这台机器；`device` = 被测设备那一侧 |
+| 平台 | 设备是什么、怎么准备、默认用哪种传输 | `pixel`、`cvd`、`linux`（内置）、你自己写的 |
+| **传输** | **怎么到达设备那一侧** | `adb`、`ssh`、`local` |
+| 设备标识（`--serial`） | 在该传输里的地址 | adb 序列号或 `ip:端口`、`user@host`、任意名字 |
+
+所以“设备那一侧”由传输决定：`adb` 是那台手机，`ssh` 是远端服务器，`local` 就是这台机器本身。
+
+## 1. 三种内置传输
+
+| 名字 | 说明（UI 卡片下那行小字） | 设备标识 | 设备侧暂存目录 | 特权 |
+|---|---|---|---|---|
+| `adb` | 适用于主机控制安卓设备测试（USB 或无线 adb） | adb 序列号，或无线的 `ip:端口` | `/data/local/tmp` | adbd 已是 root → 直接；`adb root` 成功 → 直接；否则 `su -c` |
+| `ssh` | 适用于主机用 SSH 控制服务器/虚拟机测试 | `user@host`（或 `~/.ssh/config` 里的别名） | `/tmp` | uid 0 → 直接；`sudo -n`；还不行且配了 `password_file` → `sudo -S`（密码经 ssh 标准输入） |
+| `local` | 在运行 expf 的这台机器上直接测试 | 任意名字（如 `local`） | `/tmp` | uid 0 → 直接；否则 `sudo -n` |
+
+无线 adb 不是新传输：它还是 `adb`，设备标识变成 `ip:端口`（cvd 就是这样，设备标识 `127.0.0.1:16533`）。
+
+## 2. 怎么选
+
+平台声明自己支持哪些传输，**第一个是默认**（`Platform.transports`）。配置里不写就用默认，所以现有模板一个字都不用改：
+
+```json
+"config": {
+  "exp_ctx": {"platform": "host1", "serial": "test@203.0.113.10"},
+  "transport": {"name": "ssh", "password_file": "~/.config/expf/secrets/host1_pw"},
+  ...
+}
+```
+
+写法是“名字加参数”，和后端 `{"name", "config"}` 同一种思路，传输自己的参数写在同一层。参数由传输自己声明（`params`，
+与清单/平台/后端同一套词汇），拼错、类型不对、平台不支持这个传输，`expf validate` 和入队前都会报错：
+
+```
+config.transport.name: 平台 'pixel' 不支持传输 'ssh'；支持: ['adb']
+config.transport(ssh): 未知参数 'prot'（是不是 'port'？）；已声明: [...]
+```
+
+`expf validate` 会打印实际会用的传输、来源（`config.transport` 还是“平台 X 默认”）、没写由声明补上的默认值、设备侧暂存目录，
+以及平台的目标系统。
+
+### ssh 的设置
+
+| 参数 | 默认 | 含义 |
+|---|---|---|
+| `port` | 22 | SSH 端口 |
+| `identity_file` | — | 私钥文件；不写则用 ssh 默认（ssh-agent / `~/.ssh/config` / 默认私钥） |
+| `password_file` | — | 密码文件路径（**权限必须 600**）。不写 = 只用密钥登录 |
+| `connect_timeout_s` | 10 | 建立连接超时 |
+| `control_persist_s` | 300 | 连接复用：主连接空闲多久后退出 |
+| `ssh_bin` / `scp_bin` | `ssh` / `scp` | 高级：可执行文件 |
+
+**连接复用**：采样器每秒都要执行命令，每次新建 SSH 连接（握手 + 认证）约 500 ms；框架用 OpenSSH 的 ControlMaster，第一条命令
+建主连接，之后每条约 17 ms（对真实服务器实测）。主连接的控制套接字放在 `~/.cache/expf/ssh/`（目录权限 700）。
+
+**主机密钥**：`StrictHostKeyChecking=accept-new`——第一次见到的主机记进 `~/.ssh/known_hosts`，之后指纹变了就拒绝连接。不会关闭校验。
+
+### 密码是怎么处理的
+
+只有配了 `password_file` 才会用密码，且**密码永远不出现在**命令行、环境变量的值、配置、`run_manifest.json`、日志里：
+
+- 配置里只有文件**路径**（`run_manifest.json` 会记录完整配置，log_view 还会把它放到网页上，所以密码本身绝不能进配置）。
+- 认证走 OpenSSH 的 `SSH_ASKPASS` 机制（8.4+ 的 `SSH_ASKPASS_REQUIRE=force`）：框架生成一个只含 `cat "$EXPF_SSH_PASSWORD_FILE"` 的小脚本
+  （`~/.cache/expf/ssh/askpass.sh`，权限 700），ssh 需要密码时调用它。环境变量里放的是密码**文件的路径**。
+- 密码只在建立主连接时用一次。
+- `sudo` 需要密码时（`sudo -n` 不行），同一个密码经 **ssh 的标准输入**交给 `sudo -S -p ''`，不进远端命令行（远端 `ps` 看不到）。
+- 文件权限比 600 宽（组/其他人可读）、文件不存在、不是普通文件：`ensure_available` 直接报错并给出 `chmod 600 …`。
+- 不写 `password_file` 时用 `BatchMode=yes`：绝不弹密码提示，认证失败立刻报错而不是卡住等输入。
+
+创建密码文件：`install -m 600 /dev/null ~/.config/expf/secrets/host1_pw && printf '%s\n' '<密码>' > ~/.config/expf/secrets/host1_pw`。
+**密码只是临时方案**：能用密钥就用密钥（`ssh-copy-id`），然后去掉 `password_file`。
+
+## 3. 契约（写自己的传输要实现什么）
+
+必须实现 5 个原语，其余由基类用 `run()` 组合出来（`shell`、`shell_root`、`shell_cp`、`shell_retry`）：
+
+| 原语 | 语义 |
+|---|---|
+| `run(serial, cmd, *, root, tty, timeout_s, stop_event)` | 在设备侧执行**一条交给 POSIX sh 的命令字符串**，返回 `CompletedProcess`。返回码非 0 **不抛**；超时或 `stop_event` 置位抛 `subprocess.TimeoutExpired`（并杀掉整个进程树，不留孙进程攥着输出管道） |
+| `push(serial, local, remote)` / `pull(serial, remote, local)` | 语义同 `adb push/pull`：目录拷进已存在的目标目录时落在 `目标/末段名`；失败不抛，返回非 0 + stderr |
+| `is_online(serial)` | 设备现在能不能用 |
+| `ensure_privilege(serial)` | 探测并记住特权模式（`run(root=True)` 之前必须调用）；没有可用方式抛 `RuntimeError` |
+
+可选：`ensure_available()`（本机需要的工具在不在）、`devices()`（能枚举的设备）、`scratch_dir`（设备侧暂存目录，默认 `/tmp`）。
+
+所有传输都必须满足的行为（`tests/test_transport_contract.py` 对三种内置传输跑同一批用例）：命令的标准输入一律是 `/dev/null`
+（否则 `adb shell`/`ssh` 会吃掉调用者终端上的键盘输入）、超时/中断要杀整个进程树、特权命令在探测前调用是**报错**而不是悄悄降级。
+
+## 4. 写一个自己的传输
+
+丢一个文件到 `~/.config/expf/transports/`（或仓库根、`$EXPF_PLUGIN_DIRS` 下的 `transports/`），下一次任何 `expf` 进程启动就加载：
+
+```python
+# ~/.config/expf/transports/docker.py
+import subprocess
+from exp_framework.transport import Transport, register_transport
+
+@register_transport("docker")
+class DockerExec(Transport):
+    description = "测试在 Docker 容器里跑;设备标识是容器名"          # 就是 UI 卡片下那行小字
+    scratch_dir = "/tmp"
+    params = {"docker_bin": "docker"}                              # 简写：默认值 "docker"
+
+    def run(self, serial, cmd, *, root=False, tty=False, timeout_s=30, stop_event=None):
+        user = ["-u", "0"] if root else []
+        return subprocess.run([self.cfg["docker_bin"], "exec", *user, serial, "sh", "-c", cmd],
+                              capture_output=True, text=True, timeout=timeout_s, stdin=subprocess.DEVNULL)
+    def push(self, serial, local, remote, *, timeout_s=60, stop_event=None): ...   # docker cp
+    def pull(self, serial, remote, local, *, timeout_s=60, stop_event=None): ...
+    def is_online(self, serial): ...
+    def ensure_privilege(self, serial): ...
+```
+
+平台再把它列进自己的 `transports`，用户就能 `config.transport: {"name": "docker"}`。加载失败不静默（stderr、校验报错里都带原因）、
+与内置或别的插件重名报错且不覆盖、`expf manifest check --kind transport` 逐个列出——规则同其它 Python 插件，见 [plugins.md](plugins.md)。
+**信任等级**：传输会看到并执行 expf 发给设备的每一条命令，只放你自己写或看过的文件。
+
+## 5. 目标系统：采样器/后端需要什么
+
+“logcat 需要 Android”是**目标系统**的属性，不是传输的属性（经 docker 或跳板机连 Android 设备也行）。所以：
+
+- 平台声明 `target_os`（`android`、`linux`…），默认 `android`（所有现有平台都是）；
+- 采样器/后端声明 `requires_os = ("android",)`；内置的 simpleperf、power、tasktime、logcat 和 memstress、douyin_swipe、frag_ab、madvise_pagout 已标；
+- 不匹配在校验阶段就报错：`采样器 'simpleperf' 需要目标系统 ['android']，平台 'host1' 的目标系统是 'linux'`。
+  没声明 `requires_os` 的（vmstat、buddyinfo、counters、pagetypeinfo、thermal、cpufreq、drop_caches、lock_stat、trace、idle…）在任何目标上都放行。
+
+## 6. 通用代码怎么用传输
+
+通用代码（runner、sysctl 节点读写、采样引擎、exec_proc、后端）只用 `exp_framework.transport` 的顶层函数，按设备标识找到绑定的传输：
+`transport.shell(serial, cmd)`、`shell_root`、`shell_cp`、`run`、`push`、`pull`、`is_online`、`scratch_dir(serial)`。
+入口（runner、`expf check|apply|sample`）调用 `transport.setup(config, serial)` 绑定；**没绑定就直接报错**，不会悄悄退回 adb。
+设备侧的临时目录一律问 `transport.scratch_dir(serial)`，不要写死 `/data/local/tmp`。
+
+只属于 Android 的动作（logcat 流、`adb install`、fastboot 刷机、`adb reboot`）不抽象，显式用 adb（`exp_framework.transport.adb`）。
+
+`sysctl_nodes` 的设置与回读只是“经传输执行 `echo v > 节点` / `cat 节点`”，不认识具体系统；写完后交给平台的 `after_nodes_applied(nodes)`
+收尾——安卓平台在节点含 zram 时确保 zram swap 启用（路径 `/dev/block/zram0` 是 Android 的，Linux 是 `/dev/zram0`，由平台自己决定）。
+
+## 7. expf UI 里的“测试目标”
+
+配置区上方有一行“测试目标”：三张矢量图标卡片（**ADB**：手机加安卓小机器人；**SSH**：终端；**本机**：显示器），每张卡片下的小字就是传输自己的
+`description`；用户插件注册的传输自动多出一张卡（插头图标）。卡片、选项、测试都是从传输的声明里生成的，UI 里没有按名字写死的分支。
+
+- **选中某张卡**：设备栏的形态随之变化——adb 是“序列号或无线 ip:端口”并带 ⟳ 刷新按钮（只有 adb 有 `devices`）；ssh 是 `user@host`；本机固定为
+  `local` 且不可编辑。离开“本机”时不会把 `local` 带进别的传输的输入框。
+- **平台与传输互相约束**：没明确选过传输时，传输跟着平台的默认走（换平台，卡片跟着换）；一旦用户明确点了某张卡（或在“连接选项”里设置了值），
+  平台下拉就只列支持该传输的平台，当前平台不支持时自动换成第一个并在状态栏说明。没有任何平台支持该传输时，卡片上标“暂无平台支持”，
+  平台保持不变，提交时由校验给出明确原因。
+- **config.transport 怎么写**：传输是平台的默认且没有任何设置 → 不写（模板保持干净）；否则写成 `{"name": ..., ...只含非默认值的参数}`。
+  载入模板时 `config.transport` 从配置树里取走交给“测试目标”区域，提交与“另存为模板”时再写回——配置树里不会有一份会打架的拷贝。
+- **连接选项…**：按传输的 `params` 声明生成表单（整数→数字框，布尔→勾选框，其余→文本框；密码文件一栏的提示明说“填路径，不是密码本身”），只返回与默认不同的值；点确定时用
+  和 `expf validate` 同一份校验，不合法不关窗。
+- **测试连接**：调用传输的 `check_connection(serial)`，在后台线程里跑，结果显示在按钮右边（绿✓/红✗，含原因与耗时），迟到的旧结果不会覆盖新的。
+  它是只读的：adb 不会执行 `adb root`（那会重启设备上的 adbd），所以只确认设备在线并注明“未探测 root”；ssh 会登录一次并探测特权；
+  本机报告系统与特权模式。**密码永远不会出现在界面或日志里**，只有 `password_file` 的路径。
+- 第一次升级后窗口布局会重置一次（工具栏多了“测试目标”一行，旧布局会把它挤没）。
+
+## 8. 内置的 `linux` 平台
+
+ssh 和本机传输需要一个声明了它们的平台，框架内置了最小的一个：`exp_ctx.platform: "linux"`（`platform/linux.py`，不到三十行）。
+它**只做你明确配置的事**，不替你准备或重启这台机器：
+
+| | 行为 |
+|---|---|
+| 传输 | `ssh`（默认）、`local`；`adb` 会被校验拒绝 |
+| 目标系统 | `linux`：安卓专用的采样器（simpleperf / power / tasktime）和后端（memstress / douyin_swipe / frag_ab / madvise_pagout）在校验阶段就被拒绝，并说明原因 |
+| 通用采样器与后端 | vmstat / buddyinfo / counters / thermal / pagetypeinfo / cpufreq / drop_caches / lock_stat / trace …；`idle` / `prepare_only`，以及你自己的后端插件（如编译内核） |
+| `config.sysctl_nodes` | 照常写入并回读 |
+| `config.boot_params` | **只读检查**，不匹配就中止实验；框架不会改启动参数，也不会重启机器 |
+| `config.precondition.restart` | **不支持**，写了在校验阶段报错（它执行的是 `adb reboot`） |
+| `config.platform` | 没有任何设置；写任何键都会被报为拼错 |
+| 设备标识 | ssh：`user@host`（或 `~/.ssh/config` 里的别名）；local：任意名字（UI 里固定为 `local`） |
+
+起手模板：`config/linux_host_sample.json`（空等 60 秒，每 5 秒采 vmstat 和 buddyinfo，不改任何状态）。在 UI 里选这个模板，
+“测试目标”选 SSH 填 `user@host`（或选本机），入队即可。命令行：
+
+```bash
+expf validate config/linux_host_sample.json
+expf sample config/linux_host_sample.json --serial user@host --duration 120
+```
+
+需要比它多做点事（比如实验前后固定 CPU 频率、进入某个 cgroup、重启主机），就复制它的写法写一个自己的平台插件
+（`~/.config/expf/platforms/xxx.py` 或 `EXPF_PLUGIN_DIRS`），覆盖 `prepare_device` / `teardown` 等钩子即可。
+
+## 9. 已知边界
+
+- ssh / 本机要配合声明了它们的平台才能用：内置的 `linux` 平台（见 §8）就是。如果你把它摘掉或还没有平台声明某个传输，
+  那张卡片会标“暂无平台支持”。
+- cvd 平台自己的 `adb_bin` 设置只用于它的生命周期命令；通用命令走 `config.transport` 里 adb 传输的 `adb_bin`（默认 PATH 里的 `adb`）。
+- `tools/` 下的独立脚本是 Android 专用的，入口处用 `transport.use(serial, privilege=True)` 绑定 adb。

@@ -5,17 +5,15 @@
 本后端职责：锁 max 覆盖、冷却（组参数设置与自检由 runner 通用逻辑承担）、
 绑核 bench 循环、order2 采样、收尾等待（kcompressd 稳定双判据）、tsv 产物。
 
-用法：python3 -m experiment.runner --serial <s> \\
-            --from-config config/madvise_pagout_config.json --out <dir>
+用法：expf enqueue --serial <s> --config config/madvise_pagout_config.json
 """
-import json
 import os
 import subprocess
 import sys
-import time
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 
-from exp_framework.utils import adb_utils, device_nodes
+from exp_framework import transport
+from exp_framework.utils import device_nodes
 
 from exp_framework.experiment.experiment import Experiment, register
 
@@ -29,15 +27,9 @@ MP_STAT = ZRAM + "/multi_pages_stat"
 MM_STAT = ZRAM + "/mm_stat"
 
 
-def _kcd_pids(serial: str) -> List[str]:
-    out = adb_utils.adb_shell_root(
-        serial, "ps -A -o PID,NAME | grep '\\[kcompressd:' | awk '{print $1}'",
-        timeout_s=15, check=False)
-    return [ln.strip() for ln in out.splitlines() if ln.strip().isdigit()]
-
-
 @register("madvise_pagout")
 class MadvisePagout(Experiment):
+    requires_os = ("android",)
 
     def _cfg(self, key: str, default=None):
         return self.backend_config.get(key, default)
@@ -63,7 +55,7 @@ class MadvisePagout(Experiment):
         # 3) bench 编译推送
         self._build_and_push_bench()
 
-        baseline = adb_utils.adb_shell_root(
+        baseline = transport.shell_root(
             self.serial, f"cat {MP_STAT}", timeout_s=15, check=False).strip()
         print(f"[{self.serial}] group={group} rounds={self.rounds} "
               f"pin={self.pin_cpu} baseline_mp={baseline}", file=sys.stderr)
@@ -84,12 +76,12 @@ class MadvisePagout(Experiment):
                 print(f"[{self.serial}] stop requested, break at round {r}",
                       file=sys.stderr)
                 break
-            out = adb_utils.adb_shell_root(
+            out = transport.shell_root(
                 self.serial,
                 f"taskset {self.pin_cpu} {self.bench_remote} --rounds 1",
                 timeout_s=120, check=False)
             fields = self._parse_bench(out)
-            order2 = adb_utils.adb_shell_root(
+            order2 = transport.shell_root(
                 self.serial, f"awk '{{print $2}}' {MP_STAT}",
                 timeout_s=15, check=False).strip()
             if not fields or not order2:
@@ -172,9 +164,8 @@ class MadvisePagout(Experiment):
             raise RuntimeError(f"clang not found: {cc}")
         subprocess.run([cc, "-O2", "-Wall", "-Wextra", "-o", out_local, src],
                        check=True)
-        subprocess.run(["adb", "-s", self.serial, "push", out_local,
-                        self.bench_remote], check=True)
-        adb_utils.adb_shell_root(self.serial, f"chmod 755 {self.bench_remote}",
+        transport.push(self.serial, out_local, self.bench_remote, check=True)
+        transport.shell_root(self.serial, f"chmod 755 {self.bench_remote}",
                                  timeout_s=15, check=False)
 
     @staticmethod

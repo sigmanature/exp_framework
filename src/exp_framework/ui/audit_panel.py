@@ -161,9 +161,7 @@ class AuditPanel(QWidget):
                 ("claim", lock.get("claim", "-")),
                 ("session", lock.get("session_id", "-")),
                 ("agent_tool", lock.get("agent_tool", "-")),
-                # platform 是改名后的字段名；旧 manifest（改名前生成）
-                # 仍是 domain，兜底读一下不至于老审计记录显示 "-"
-                ("platform", lock.get("platform", lock.get("domain", "-"))),
+                ("platform", lock.get("platform", "-")),
             ])
 
         if stop_reason:
@@ -176,7 +174,7 @@ class AuditPanel(QWidget):
             ec = cfg.get("exp_ctx") or {}
             rows = [("backend.name", backend.get("name", "-")),
                     ("exp_ctx", f"{ec.get('exp_name', '-')} @ "
-                                f"{ec.get('platform', ec.get('domain', '-'))} "
+                                f"{ec.get('platform', '-')} "
                                 f"serial={ec.get('serial', '-')}"),
                     ("counters 数", len(cfg.get("counters") or [])),
                     ("interval_s", cfg.get("interval_s", "-")),

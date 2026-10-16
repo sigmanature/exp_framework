@@ -21,8 +21,8 @@ from typing import Any, Dict, List
 
 from exp_framework.backend.memstress import resolve_activity, validate_packages
 from exp_framework.experiment.experiment import Experiment, register
-from exp_framework.prefrag import set_network
-from exp_framework.utils import adb_utils
+from exp_framework.utils.prefrag import set_network
+from exp_framework import transport
 from exp_framework.utils.interactive import _swipe
 from exp_framework.utils.signal_utils import sleep_interruptible
 
@@ -39,6 +39,7 @@ RESIDENT_LAUNCH_WAIT_S = 1.0
 
 @register("douyin_swipe")
 class DouyinSwipe(Experiment):
+    requires_os = ("android",)
 
     def _cfg(self, key: str, default=None):
         return self.backend_config.get(key, default)
@@ -52,7 +53,7 @@ class DouyinSwipe(Experiment):
             raise RuntimeError(f"douyin_swipe: bad background_packages {pkgs!r}")
         self.background_packages = [p.strip() for p in pkgs]
 
-        out = adb_utils.adb_shell(self.serial, f"pm list packages {DOUYIN}",
+        out = transport.shell(self.serial, f"pm list packages {DOUYIN}",
                                   timeout_s=20, check=False)
         if DOUYIN not in str(out):
             raise RuntimeError(f"douyin_swipe: {DOUYIN} not installed")
@@ -88,14 +89,14 @@ class DouyinSwipe(Experiment):
     # ---------------- 设备端动作 ----------------
 
     def _douyin_start(self) -> None:
-        adb_utils.adb_shell_root(self.serial, f"am force-stop {DOUYIN}",
+        transport.shell_root(self.serial, f"am force-stop {DOUYIN}",
                                  timeout_s=15, check=False)
-        adb_utils.adb_shell_root(self.serial, f"am start -n {DOUYIN_ACT}",
+        transport.shell_root(self.serial, f"am start -n {DOUYIN_ACT}",
                                  timeout_s=30, check=False)
         sleep_interruptible(self.stop_event, DOUYIN_LAUNCH_WAIT_S)
 
     def _douyin_foreground(self) -> bool:
-        out = adb_utils.adb_shell_root(
+        out = transport.shell_root(
             self.serial,
             "dumpsys activity activities | grep -m1 topResumedActivity",
             timeout_s=20, check=False)
@@ -106,11 +107,11 @@ class DouyinSwipe(Experiment):
         for pkg, comp in self.background_components.items():
             print(f"[{self.serial}] resident start: {pkg}",
                   file=sys.stderr, flush=True)
-            adb_utils.adb_shell_root(self.serial, f"am start -n {comp}",
+            transport.shell_root(self.serial, f"am start -n {comp}",
                                      timeout_s=30, check=False)
             sleep_interruptible(self.stop_event, RESIDENT_LAUNCH_WAIT_S)
         if self.background_components:
-            adb_utils.adb_shell_root(
+            transport.shell_root(
                 self.serial, f"am start -n {DOUYIN_ACT}",
                 timeout_s=30, check=False)
             sleep_interruptible(self.stop_event, RESIDENT_LAUNCH_WAIT_S)
@@ -119,27 +120,27 @@ class DouyinSwipe(Experiment):
         """周期检查后台驻留 app 存活：掉线即重启，并把抖音切回前台。"""
         revived: List[str] = []
         for pkg in self.background_packages:
-            out = adb_utils.adb_shell_root(self.serial, f"pidof {pkg}",
+            out = transport.shell_root(self.serial, f"pidof {pkg}",
                                            timeout_s=15, check=False)
             if not str(out).strip():
-                adb_utils.adb_shell_root(
+                transport.shell_root(
                     self.serial, f"am start -n {self.background_components[pkg]}",
                     timeout_s=30, check=False)
                 revived.append(pkg)
         if revived:
             print(f"[{self.serial}] resident revived: {revived}",
                   file=sys.stderr, flush=True)
-            adb_utils.adb_shell_root(
+            transport.shell_root(
                 self.serial, f"am start -n {DOUYIN_ACT}",
                 timeout_s=30, check=False)
             sleep_interruptible(self.stop_event, RESIDENT_LAUNCH_WAIT_S)
 
     def _stop_source(self) -> None:
         try:
-            adb_utils.adb_shell_root(self.serial, f"am force-stop {DOUYIN}",
+            transport.shell_root(self.serial, f"am force-stop {DOUYIN}",
                                      timeout_s=15, check=False)
             for pkg in self.background_packages:
-                adb_utils.adb_shell_root(self.serial, f"am force-stop {pkg}",
+                transport.shell_root(self.serial, f"am force-stop {pkg}",
                                          timeout_s=15, check=False)
             set_network(self.serial, enabled=False)
         except Exception:
@@ -189,7 +190,7 @@ class DouyinSwipe(Experiment):
     def device_residuals(self, serial: str) -> List[str]:
         problems: List[str] = []
         for pkg in [DOUYIN] + list(self.background_packages):
-            out = adb_utils.adb_shell_root(serial, f"pidof {pkg}",
+            out = transport.shell_root(serial, f"pidof {pkg}",
                                            timeout_s=15, check=False)
             if str(out).strip():
                 problems.append(f"{pkg} 残留: {str(out).strip()[:60]}")

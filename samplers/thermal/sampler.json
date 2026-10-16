@@ -1,0 +1,29 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "thermal zone 温度周期采样（zone 编号是 SoC 相关的，换机型需重标定）",
+  "source": {
+    "read": "/sys/class/thermal/{key}/temp",
+    "output": "thermal_samples.csv"
+  },
+  "params": {
+    "interval_s": {
+      "type": "integer",
+      "description": "采样间隔（秒）；不写则继承 sample_config.cycle_sample.interval_s"
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "thermal zone 目录名"
+    },
+    "cols": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "CSV 列名，与 keys 一一对应"
+    }
+  }
+}
