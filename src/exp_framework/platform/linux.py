@@ -32,10 +32,10 @@ class LinuxHost(Platform):
                          "description": "重启前用 grub-reboot 选择的一次性 GRUB 条目；空=直接重启"},
         "reboot_settle_s": {"type": "integer", "default": 30,
                             "description": "重启回来后等待的秒数"},
-        "cpu_governor": {"type": "string", "default": "",
-                         "description": "非空则每轮把 cpu*/cpufreq/scaling_governor 写成它（如 performance）"},
-        "no_turbo": {"type": "string", "default": "",
-                     "description": "\"1\"/\"0\"；非空则写 intel_pstate/no_turbo（1=关 turbo）"},
+        "cpu_governor": {"type": "string", "default": "performance",
+                         "description": "每轮把 cpu*/cpufreq/scaling_governor 写成它；空串=不碰 CPU"},
+        "no_turbo": {"type": "string", "default": "1",
+                     "description": "每轮写 intel_pstate/no_turbo（1=关 turbo）；空串=不碰 CPU"},
     }
     supports_restart = True
 
