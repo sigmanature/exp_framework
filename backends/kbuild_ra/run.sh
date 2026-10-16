@@ -16,6 +16,9 @@ mods_n=0
 swap=disk; zram_mb=4096; zram_algo=zstd
 read_files=""; read_mb=0
 
+# arm64 交叉编译（硬编码：本后端只用于 arm64 构建）
+CROSS="ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --mode)       mode="$2"; shift 2;;
@@ -79,6 +82,7 @@ setup_swap() {
     echo "kernel=$(uname -r)"
     echo "mem_total_kb=$(meminfo MemTotal)"
     echo "src=$src kconfig=$kconfig target=$target out_dir_base=$obase"
+    echo "arch=arm64 cross_compile=aarch64-linux-gnu-"
     echo "mods_n=$mods_n swap=$swap zram_mb=$zram_mb zram_algo=$zram_algo"
     echo "read_files=$read_files read_mb=$read_mb"
     for k in filemap_nodr readahead_nodr readahead_enomem_continue; do
@@ -96,7 +100,7 @@ trim_config() {
     while read -r s; do
         [ -n "$s" ] && ( cd "$src" && scripts/config --file "$O/.config" --module "$s" )
     done < "$OUT/keep_modules.txt"
-    ( cd "$src" && make O="$O" olddefconfig >/dev/null 2>&1 )
+    ( cd "$src" && make $CROSS O="$O" olddefconfig >/dev/null 2>&1 )
     echo "kept_m=$(grep -c '=m' "$O/.config")"
 }
 
@@ -119,7 +123,7 @@ build)
         O="$obase-$i"
         rm -rf "$O"; mkdir -p "$O"
         cp "$kconfig" "$O/.config"
-        ( cd "$src" && make O="$O" olddefconfig >/dev/null 2>&1 )
+        ( cd "$src" && make $CROSS O="$O" olddefconfig >/dev/null 2>&1 )
         targets="$target"
         if [ "$mods_n" -gt 0 ]; then
             trim_config "$O" "$mods_n" | tee -a "$OUT/meta.txt"
@@ -138,7 +142,7 @@ build)
         asw0=$(vkey alloc_stall_wmark); asf0=$(vkey alloc_stall_fragment)
         c0=$(vkey compact_stall); cs0=$(vkey compact_success); p0=$(psi_some)
         cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_before-$i.txt" 2>/dev/null || true
-        { time make -C "$src" O="$O" -j"$jobs" $targets > "$OUT/build-$i.log" 2>&1 ; } 2> "$OUT/time-$i.txt"
+        { time make -C "$src" $CROSS O="$O" -j"$jobs" $targets > "$OUT/build-$i.log" 2>&1 ; } 2> "$OUT/time-$i.txt"
         rc=$?
         cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_after-$i.txt" 2>/dev/null || true
         a1=$(alloc_sum); n1=$(vkey allocstall_normal); m1=$(vkey allocstall_movable)
