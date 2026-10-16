@@ -1,33 +1,36 @@
-"""实验前端统一入口：prepare -> sample_start -> backend.run -> sample_end。
+"""实验前端统一入口:无锁计划 → 认领 → 持锁(bring_up → 逐轮 prepare/采样/run) → 唯一出口收尾。
 
-用法：
-  python3 -m experiment.runner --serial <s> --from-config config/baseline_4k_config.json
-  python3 -m experiment.runner --serial <s> --from-config <cfg> --stop
+生命周期契约——按"是否已申请资源"划分出错语义:
+  ① 无锁阶段(_plan):peek 队首 → 读配置 → 形状校验。还没申请任何资源,
+     出错就快速返回(配置类错误拒绝该队列项,原因码 config_invalid,不占设备)。
+  ② 认领锁之后:认领与 try 之间只有不会抛的赋值,之后所有出错都落在同一个
+     try/finally 里;finally 走 _close_session(锁的唯一出口)——先停监控与
+     设备端遗留,再 _finish_with_lock 统一收尾,最后兜底保证锁一定被放掉。
 
-信号（SIGINT/SIGTERM）：置位 stop_event + 启动设备清理线程；
-backend.run() 会尽快退出，sample_end 在 finally 中必然执行。
+调度器 spawn 时只传 --serial / --claim-key;exp_id / config / run_dir 全部取自
+认领到的队列项(配置快照是唯一输入,不再有 CLI 覆盖)。
+
+信号(SIGINT/SIGTERM):置位 stop_event + 启动设备清理线程;
+backend.run() 会尽快退出,sample_end 在 finally 中必然执行。
 """
 import argparse
 import json
 import os
-import re
 import signal
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from exp_framework.utils.adb_utils import ensure_adb_works
-from exp_framework.utils.device_prep import ensure_zram, reboot_device_and_wait
-from exp_framework.utils.exp_lock import (busy_message,
-                                          exp_lock_mark_cleanup_failed,
-                                          exp_lock_release)
+from exp_framework import transport
+from exp_framework.utils.errors import safe_call
+from exp_framework.utils.exp_lock import exp_lock_peek
 from exp_framework.experiment.session import RunSession
 from exp_framework.experiment.monitor import RunMonitor
-from exp_framework.utils.kernel_boot_utils import verify as kernel_boot_verify
-from exp_framework.utils.sysctl_util import verify as sysctl_verify
+from exp_framework.experiment.validation import ConfigError, validate_config
+from exp_framework.utils.sysctl_util import apply as sysctl_apply
 
 import exp_framework.backend  # noqa: F401  (注册后端副作用)
 import exp_framework.platform  # noqa: F401  (注册 platform 副作用)
@@ -44,113 +47,28 @@ from exp_framework.experiment.sample import (sample_cleanup_remote,
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Experiment runner (frontend)")
+    p = argparse.ArgumentParser(
+        description="Experiment runner(由调度器拉起,不手动运行)")
     p.add_argument("--serial", required=True, help="Target device serial")
-    p.add_argument("--stop", action="store_true",
-                   help="Stop a running experiment on the device")
-    p.add_argument("--out-dir", "--out", dest="out_dir", default=None,
-                   help="Output directory")
-    p.add_argument("--from-config", default=None,
-                   help="Input config JSON (see config/ for templates)")
-    p.add_argument("--claim-key", default=None,
-                   help="v2 队列语义：调度器 spawn 时传 'platform:device'；"
-                        "本进程以自身 pid 为印记认领队首项（严格 FIFO），"
-                        "并从项里读 config_path/exp_id/out_base/run_dir")
-    # ---- 全局/采样参数（后端无关；config 文件优先）----
-    p.add_argument("--counters", default="")
-    p.add_argument("--interval-s", type=int, default=60)
-    p.add_argument("--tasktime-procs", default="")
-    p.add_argument("--no-crash-detect", action="store_true")
-    p.add_argument("--clear-logcat", action="store_true")
-    p.add_argument("--post-prepare-cmd", default=None)
-    p.add_argument("--post-workload-cmd", default=None)
-    p.add_argument("--precondition", action="store_true", default=False)
-    p.add_argument("--precondition-threshold", type=int, default=2000)
-    p.add_argument("--precondition-alloc-mb", type=int, default=4000)
-    # ---- 多轮次 / precondition 编排（config 文件优先，CLI 仅显式覆盖）----
-    p.add_argument("--rounds", type=int, default=None,
-                   help="轮次数（重复整个 prepare 后实验多少次；默认取 "
-                        "config.config.rounds，缺省为 1）")
-    p.add_argument("--precondition-mode", default=None,
-                   choices=["once", "per_round", "none"],
-                   help="precondition 调度模式（覆盖 config.config.precondition.mode）："
-                        "once=所有轮次只执行一次；per_round=每轮开始前执行；"
-                        "none=禁用")
-    # ---- 后端选择（未用 --from-config 时）----
-    p.add_argument("--backend", default="memstress",
-                   help="backend name (registered in experiment.REGISTRY)")
-    p.add_argument("--backend-config", default=None,
-                   help="path to JSON file with the backend-specific config")
-    p.add_argument("--platform", default="pixel",
-                   help="platform name (registered in "
-                        "experiment.platform.PLATFORM_REGISTRY)")
+    p.add_argument("--claim-key", required=True,
+                   help="队列分片键 'platform:device'。本进程以自身 pid 为印记"
+                        "认领队首项(严格 FIFO),并从项里读 config_path/"
+                        "exp_id/run_dir")
     return p.parse_args(argv)
 
 
-def _load_input_config(args: argparse.Namespace) -> Dict[str, Any]:
-    """从 --from-config 或（--backend + --backend-config）组装输入 config。"""
-    if args.from_config:
-        return load_config(args.from_config)
-    backend_cfg = {}
-    if args.backend_config:
-        backend_cfg = load_config(args.backend_config)
-    cfg: Dict[str, Any] = {
-        "counters": args.counters,
-        "interval_s": args.interval_s,
-        "backend": {"name": args.backend, "config": backend_cfg},
-    }
-    # 仅当用户显式指定非默认 --platform 时才注入 platform 块；否则不注入，
-    # 交给 config.platform_from_config 的 shim 按 backend 名做行为保真映射
-    # （保证裸 CLI 路径下 memstress 仍冷却锁频，与 config 文件路径一致）。
-    if args.platform != "pixel":
-        cfg["platform"] = {"name": args.platform, "config": {}}
-    return {"config": cfg, "sample_config": {}}
-
-
-def _global_overrides(args: argparse.Namespace,
-                      manifest: Dict[str, Any]) -> Dict[str, Any]:
-    """CLI 显式参数覆盖 config 文件（config 文件优先，CLI 仅填空）。"""
-    cfg = manifest.get("config", {})
-    if args.counters:
-        cfg["counters"] = args.counters
-    if args.interval_s != 60:
-        cfg["interval_s"] = args.interval_s
-    if args.rounds is not None:
-        cfg["rounds"] = args.rounds
-    if args.precondition_mode is not None:
-        cfg.setdefault("precondition", {})["mode"] = args.precondition_mode
-    manifest["config"] = cfg
-    return manifest
-
-
-def _generate_exp_id(input_cfg: Dict[str, Any], args: Any) -> str:
-    """exp_id = [exp_name_]%Y%m%d_%H%M%S（秒级，机制保证唯一）。
-
-    优先级：exp_ctx.exp_name（manifest）→ --exp-name（CLI 覆盖）→ 无前缀。
-    exp_name 仅允许 [A-Za-z0-9_-]，防路径注入/特殊字符。
-    """
-    ctx = (input_cfg.get("config", {}) or {}).get("exp_ctx", {}) or {}
-    exp_name = str(ctx.get("exp_name") or "") or str(getattr(args, "exp_name", "") or "")
-    exp_name = re.sub(r"[^A-Za-z0-9_-]", "", exp_name)[:64]
-    ts = time.strftime("%Y%m%d_%H%M%S")
-    return f"{exp_name}_{ts}" if exp_name else ts
-
-
-def _apply_sysctl_verify(serial: str, global_cfg: Dict[str, Any]) -> None:
+def _apply_sysctl_verify(serial: str, global_cfg: Dict[str, Any], platform: Any = None) -> None:
     """框架级内核参数设置+自检（所有后端通用；配置未要求则 noop）。
 
     sysctl_nodes：设置+回读自检，MISMATCH 即 fail-fast。
-    zram：sysctl_nodes 含 zram 节点时确保 swap 启用。
+    之后交给平台收尾（platform.after_nodes_applied：安卓平台在含 zram 节点时确保 swap 启用）。
     """
-    sysctl_nodes = global_cfg.get("sysctl_nodes") or []
-    if not sysctl_nodes:
+    if not (global_cfg.get("sysctl_nodes") or []):
         return
-    sysctl_results = sysctl_verify(global_cfg)
+    sysctl_results = sysctl_apply(global_cfg, platform)
     bad = [r["param"] for r in sysctl_results if not r["ok"]]
     if bad:
         raise RuntimeError(f"sysctl verify failed: {bad}")
-    if any("zram" in n.get("path", "") for n in sysctl_nodes):
-        ensure_zram(serial)
 
 
 def _round_needs_precondition(precond_mode: Optional[str],
@@ -176,8 +94,7 @@ def _verify_vmstat_keys_present(serial: str,
     if not keys:
         return []
     try:
-        from exp_framework.utils import adb_utils
-        out = adb_utils.adb_shell_root(
+        out = transport.shell_root(
             serial, "cat /proc/vmstat", timeout_s=15, check=False) or ""
         dev_keys = {ln.split()[0] for ln in out.splitlines()
                     if len(ln.split()) >= 2 and ln.split()[1].lstrip("-").isdigit()}
@@ -194,7 +111,7 @@ def _verify_vmstat_keys_present(serial: str,
 
 def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
                    manifest: Dict[str, Any], global_cfg: Dict[str, Any],
-                   args: argparse.Namespace, stop_event: threading.Event,
+                   stop_event: threading.Event,
                    round_no: int, total_rounds: int,
                    precond_mode: Optional[str],
                    monitor: Optional[RunMonitor] = None,
@@ -229,13 +146,13 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
         print(f"[{serial}] round {round_no} precondition: reboot for "
               f"clean system state", file=sys.stderr)
         # 合成编排：重启 → 等上线/boot → 解锁保持亮屏 → settle45s+清理
-        reboot_device_and_wait(serial, stop_event=stop_event)
+        platform.reboot_device_and_wait(serial, stop_event=stop_event)
 
     # 2) prepare：每轮执行（platform 命令式拉起在先，case 准备在后；均幂等）
     platform_fields = platform.prepare_device() or {}
     if platform_fields:
         manifest.update(platform_fields)
-    _verify_cvd_boot_params(platform, global_cfg)
+    _apply_boot_params_after_prepare(platform, global_cfg)
     private_fields = backend.prepare() or {}
     if private_fields:
         manifest.update(private_fields)
@@ -247,14 +164,13 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
         manifest.update(pre_result)
 
     # 4) sysctl 自检：打碎会临时改 kfragd 等参数，采样前必须恢复并自检。
-    _apply_sysctl_verify(serial, global_cfg)
+    _apply_sysctl_verify(serial, global_cfg, platform)
 
     sample_cfg = resolve_sample_config(manifest.get("sample_config", {}))
     _verify_vmstat_keys_present(serial, sample_cfg)
     manifest["sample_config"] = sample_cfg
     manifest["round"] = round_no
     manifest["rounds_total"] = total_rounds
-    write_run_manifest(manifest, round_manifest_path)
     # 框架级采样主开关：sample_config.enabled=false（合并后）→ 本轮跳过全部
     # 采样，工作负载照跑；缺省/true = 原行为（老模板不受影响）。
     sampling_enabled = bool(sample_cfg.get("enabled", True))
@@ -267,11 +183,19 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
         resolved_pkgs = list((manifest.get("packages_resolved") or {}).keys())
         if sampling_enabled:
             sess = sample_start(serial, round_dir, sample_cfg,
-                                manifest["config"], args, stop_event,
+                                manifest["config"], stop_event,
                                 resolved_pkgs=resolved_pkgs)
         else:
             print(f"[{serial}] sample_config.enabled=false -> 采样关闭",
                   file=sys.stderr)
+        # 实际启动的采样器与 crash 检测状态写进 manifest（事后可审计“这轮到底采了什么”）
+        started = [x.name for x in sess.samplers] if sess is not None else []
+        manifest["samplers"] = started
+        manifest["crash_detection"] = (
+            "enabled" if "logcat" in started else
+            "disabled: sample_config.enabled=false" if not sampling_enabled else
+            "disabled: 后端没有目标包")
+        write_run_manifest(manifest, round_manifest_path)
         if monitor is not None:
             monitor.begin_workload()
         backend_result = backend.run() or {}
@@ -285,13 +209,9 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
                               (backend_result.get("launch_failures") or [])[:20]})
     finally:
         if sess is not None:
-            try:
-                sample_end(serial, round_dir, sample_cfg,
-                           manifest["config"], args, sess)
-            except Exception as exc:
-                print(f"[{serial}] round {round_no} sample_end: {exc}",
-                      file=sys.stderr)
-                final.setdefault("errors", []).append(f"sample_end: {exc}")
+            sample_end(sess)     # 不抛：各采样器停止错误已作为数据收进 sess.errors
+            if sess.errors:
+                final["errors"] = list(sess.errors)
 
     sr = getattr(sess, "sampling_result", {"samples": 0, "errors": 0}) \
         if sess is not None else {"samples": 0, "errors": 0}
@@ -303,106 +223,135 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
     return final, sess
 
 
-@contextmanager
-def _exp_lock_ctx(serial: str, out_dir: Path, input_cfg: Optional[Dict],
-                  args: argparse.Namespace):
-    """exp_lock 印记认领 + 会话生命周期（v2 队列语义）。
+@dataclass
+class _Live:
+    """进程内"当前运行中的东西"(至多一个会话)。信号 handler 与收尾都从这里取,
+    不再散落全局变量。后端/平台一创建就挂上,中途失败时也拿得到已创建的部分。"""
+    session: Optional[RunSession] = None
+    backend: Any = None
+    platform: Any = None
 
-    调度器 spawn 时只传 --claim-key（"platform:device"）；本进程以自身 pid
-    为印记认领队首项，从项里读 exp_id/config_path/out_base/run_dir——
-    不再通过 CLI 耦合 exp_id/config。认领到的 input_cfg 由 run_with_config
-    按 config_path 加载。
+    def clear(self) -> None:
+        self.session = self.backend = self.platform = None
 
-    注：这里的 "platform" 是队列分片键（原名 domain，已与驱动身份轴的
-    config.platform.name 合并为同一概念——见 exp_lock.py 顶部说明）；
-    与本函数返回值里同名的驱动实例变量（_prepare_stage 的 platform 参数）
-    是两个不同层：队列键是字符串身份，驱动实例是对象，故此处用
-    queue_platform 局部名区分，避免在调用点误用。
+
+_LIVE = _Live()
+
+
+@dataclass
+class _Plan:
+    """无锁阶段产物:纯数据,不含任何资源。"""
+    exp_id: str
+    input_cfg: Dict[str, Any]
+    backend_name: str
+    backend_cfg: Dict[str, Any]
+    platform_name: str
+    platform_cfg: Dict[str, Any]
+    global_cfg: Dict[str, Any]
+    rounds: int
+    precond_mode: Optional[str]
+
+
+def _plan(queue_platform: str, queue_device: str, serial: str) -> _Plan:
+    """无锁阶段:peek 队首 → 读配置 → 校验。
+
+    还没申请任何资源(没锁、没线程、没设备端进程),所以出错 = 快速返回。
+    配置类错误(读不到/JSON 错/形状校验不过)会拒绝该队列项,否则调度器会按
+    "launch stale"重试 RETRY_MAX×MAX_LAUNCH_AGE_S 才放弃,且原因码误导。
     """
-    claim_key = getattr(args, "claim_key", None)
-    if not claim_key:
-        raise RuntimeError(
-            "v2 队列语义：runner 必须由调度器以 --claim-key <platform:device> "
-            "启动（或手动 expf enqueue 后由调度器拉起）。")
-    queue_platform, serial = claim_key.split(":", 1)
-    stamp = os.getpid()
-    session = RunSession.claim_head_stamped(queue_platform, serial, stamp)
-    session_id = str(os.environ.get("OPENCODE_SESSION_ID", ""))
-    agent_tool = str(os.environ.get("AGENT_TOOL", ""))
-    exp_out_dir = session.run_dir
-    exp_out_dir.mkdir(parents=True, exist_ok=True)
-    yield {"platform": queue_platform, "exp_id": session.exp_id,
-           "out_dir": exp_out_dir, "claim": "running",
-           "session_id": session_id, "agent_tool": agent_tool,
-           "session": session}
+    item = exp_lock_peek(queue_platform, queue_device)
+    if item is None:
+        raise RuntimeError(f"claim: {queue_platform}:{queue_device} 队首无 queued 项")
+    try:
+        cfg_path = item.get("config_path")
+        if not cfg_path:
+            raise ConfigError("队列项缺少 config_path")
+        input_cfg = load_config(cfg_path)
+        validate_config(input_cfg)
+        # serial 以 runner 参数为准注入 exp_ctx:所有 verify 系列
+        # (sysctl/vmstat/trace/pkg/tasktime/kernel_boot)都从 exp_ctx.serial 读设备号。
+        input_cfg["config"].setdefault("exp_ctx", {})["serial"] = serial
+        # 传输：按配置（缺省取平台默认）创建、检查本机工具、绑定到 serial。不可用（没装 adb/ssh）抛 RuntimeError，
+        # 与以前 main() 里 ensure_adb_works() 的失败方式一致：还没认领，快速失败，队列项留着等调度器重试
+        transport.setup(input_cfg, serial)
+        backend_name, backend_cfg, global_cfg = backend_from_config(input_cfg)
+        platform_name, platform_cfg = platform_from_config(input_cfg)
+        return _Plan(exp_id=item["exp_id"], input_cfg=input_cfg,
+                     backend_name=backend_name, backend_cfg=backend_cfg,
+                     platform_name=platform_name, platform_cfg=platform_cfg,
+                     global_cfg=global_cfg,
+                     rounds=resolve_rounds(global_cfg),
+                     precond_mode=resolve_precondition_mode(global_cfg))
+    except (ValueError, OSError) as exc:   # ConfigError / JSON 解析错 ⊂ ValueError
+        _reject(queue_platform, queue_device, item, exc)
+        raise ConfigError(str(exc)) from exc
 
 
-def _prepare_stage(serial: str, exp_ctx: Dict[str, Any],
-                   manifest: Dict[str, Any], manifest_path: Path,
-                   input_cfg: Dict[str, Any], args: argparse.Namespace,
-                   stop_event: threading.Event) -> Tuple[Any, Any, Dict[str, Any]]:
-    """一次性准备：权限探测 → 配置解析 → 后端/platform 实例化 → boot 参数校验。
+def _reject(queue_platform: str, queue_device: str, item: Dict[str, Any],
+            exc: BaseException) -> None:
+    """认领前拒绝队列项:置 failed(config_invalid)。
 
-    backend.prepare()/platform.prepare_device() 不在这一层——prepare 是每轮
-    动作（平台拉起/冷却/锁频/包解析），由 _run_one_round 每轮调用。
-    manifest 由调用方持有（就地更新）。
-    返回 (backend, platform, global_cfg)。
+    只拒绝调度器给"本进程"盖了印记的那一项(与认领同一判据);手动误起的
+    runner 不能替别人拒绝队首。"""
+    detail = f"{type(exc).__name__}: {exc}"[:200]
+    print(f"[{queue_device}] config_invalid: {detail}", file=sys.stderr)
+    if item.get("launch_pid") != os.getpid():
+        return
+    session = RunSession.from_item(queue_platform, queue_device, item)
+    session.set_outcome("config_invalid", detail)
+    session.release("failed")
+
+
+def _bring_up(plan: _Plan, serial: str, out_dir: Path,
+              stop_event: threading.Event) -> None:
+    """持锁后一次性准备:权限探测 → 创建后端/平台 → boot 参数校验。
+
+    创建出的对象立刻挂到 _LIVE。backend.prepare()/platform.prepare_device()
+    不在这一层——prepare 是每轮动作(平台拉起/冷却/锁频/包解析),由
+    _run_one_round 每轮调用。
     """
-    name, backend_cfg, global_cfg = backend_from_config(input_cfg)
-    platform_name, platform_cfg = platform_from_config(input_cfg)
-    from exp_framework.utils import adb_utils
-    if platform_name != "cvd":
-        adb_utils.ensure_privilege(serial)
-
-    manifest["exp_lock"] = {"platform": exp_ctx["platform"], "exp_id": exp_ctx["exp_id"],
-                            "claim": exp_ctx["claim"],
-                            "session_id": exp_ctx["session_id"],
-                            "agent_tool": exp_ctx["agent_tool"]}
-    write_run_manifest(manifest, manifest_path)
-
-    global _ACTIVE_BACKEND
-    backend = create_experiment(name, backend_cfg, global_cfg, serial,
-                                exp_ctx["out_dir"], stop_event)
-    _ACTIVE_BACKEND = backend
-
-    platform = create_platform(platform_name, platform_cfg, global_cfg,
-                               serial, exp_ctx["out_dir"], stop_event)
-
-    # 框架级 boot 参数校验（boot_params 配置驱动；未配置则 noop）。
-    # pixel：回读 /sys/module/kernel/parameters/<param>，MISMATCH 时重打包
-    # vendor_boot（保留官方 bootconfig + 注入参数）→ 刷入 → 重启 → 回读。
-    # 这是实验开始前的一次性 boot 校验；每轮的设备准备由 prepare 承担。
-    boot_params = global_cfg.get("boot_params") or []
-    if boot_params and platform_name != "cvd":
-        boot_results = kernel_boot_verify(global_cfg)
-        bad = [r["param"] for r in boot_results if not r["ok"]]
-        if bad:
-            raise RuntimeError(f"boot_params verify failed: {bad}")
-    return backend, platform, global_cfg
+    if plan.platform_name != "cvd":
+        transport.ensure_privilege(serial)
+    _LIVE.backend = create_experiment(plan.backend_name, plan.backend_cfg,
+                                      plan.global_cfg, serial, out_dir,
+                                      stop_event)
+    _LIVE.platform = create_platform(plan.platform_name, plan.platform_cfg,
+                                     plan.global_cfg, serial, out_dir,
+                                     stop_event)
+    # 框架级 boot 参数处理(boot_params 配置驱动;未配置则 noop)。具体怎么做由平台
+    # 决定(platform.apply_boot_params):pixel 读回,不匹配则重打包 vendor_boot →
+    # 刷入 → 重启 → 回读;cvd 只读 cmdline。设备要等 prepare 拉起的平台
+    # (boot_params_after_prepare)推迟到每轮 prepare 之后。
+    boot_params = plan.global_cfg.get("boot_params") or []
+    if boot_params and not _LIVE.platform.boot_params_after_prepare:
+        _apply_boot_params(_LIVE.platform, boot_params)
 
 
-def _verify_cvd_boot_params(platform: Any,
-                                   global_cfg: Dict[str, Any]) -> None:
-    """CVD 启动后执行一次 boot 参数校验。"""
-    if getattr(platform, "name", "") != "cvd":
+def _apply_boot_params(platform: Any, boot_params: List[Dict[str, Any]]) -> None:
+    """让平台处理 boot_params,逐项结果已由平台打印;有不一致就中止实验。"""
+    results = platform.apply_boot_params(boot_params)
+    bad = [r["param"] for r in results if not r["ok"]]
+    if bad:
+        raise RuntimeError(f"boot_params verify failed: {bad}")
+
+
+def _apply_boot_params_after_prepare(platform: Any,
+                                     global_cfg: Dict[str, Any]) -> None:
+    """设备由 prepare_device 拉起的平台(如 cvd):启动后做一次 boot 参数处理。"""
+    if not getattr(platform, "boot_params_after_prepare", False):
         return
     if getattr(platform, "_boot_params_verified", False):
         return
     boot_params = global_cfg.get("boot_params") or []
-    if not boot_params:
-        platform._boot_params_verified = True
-        return
-    boot_results = kernel_boot_verify(global_cfg)
-    bad = [r["param"] for r in boot_results if not r["ok"]]
-    if bad:
-        raise RuntimeError(f"boot_params verify failed: {bad}")
+    if boot_params:
+        _apply_boot_params(platform, boot_params)
     platform._boot_params_verified = True
 
 
 def _run_rounds_loop(serial: str, backend: Any, platform: Any,
                      manifest: Dict[str, Any],
                      global_cfg: Dict[str, Any], out_dir: Path,
-                     manifest_path: Path, args: argparse.Namespace,
+                     manifest_path: Path,
                      stop_event: threading.Event, rounds: int,
                      precond_mode: Optional[str],
                      monitor: Optional[RunMonitor] = None) -> Any:
@@ -421,7 +370,7 @@ def _run_rounds_loop(serial: str, backend: Any, platform: Any,
             break
         round_summary, sess = _run_one_round(
             serial=serial, backend=backend, platform=platform, out_dir=out_dir,
-            manifest=manifest, global_cfg=global_cfg, args=args,
+            manifest=manifest, global_cfg=global_cfg,
             stop_event=stop_event, round_no=r, total_rounds=rounds,
             precond_mode=precond_mode, monitor=monitor)
         rounds_summary.append(round_summary)
@@ -438,98 +387,89 @@ def _run_rounds_loop(serial: str, backend: Any, platform: Any,
     return sess
 
 
-def run_with_config(serial: str, out_dir: Path,
-                    input_cfg: Optional[Dict[str, Any]],
-                    args: argparse.Namespace,
+def run_with_config(serial: str, claim_key: str,
                     stop_event: threading.Event) -> Dict[str, Any]:
-    """按输入 config 跑实验（框架主流程）。薄壳可绕过 CLI 直接调用。
+    """框架主流程。claim_key = "platform:device"(队列分片键)。
 
-    统一流程 = exp_lock 印记认领（--claim-key → stamp=自身 pid 认领队首项
-    → 从项里读 config_path 并加载 input_cfg）→ 准备阶段（权限/解析/boot
-    校验/prepare/once 打碎）→ 轮次阶段（每轮: per_round 打碎 → sysctl
-    自检 → 采样 → run → 采样收尾）→ _finish_with_lock 统一收尾。
-    input_cfg 可传 None：调度器路径由认领项加载；直传给薄壳/测试亦可。
-    out_dir 参数为 base 目录（认领项决定实际 run_dir）。
+    ① 无锁计划(出错快速返回) → ② 认领(其后零间隔进入 try/finally) →
+    ③ 持锁:bring_up → 逐轮 [precondition → 平台拉起+case prepare → sysctl 自检 →
+    采样 → run → 采样收尾] → ④ _close_session 唯一出口。
     """
-    global _ACTIVE_BACKEND
-    backend = None
-    platform = None
-    sess = None
+    queue_platform, queue_device = claim_key.split(":", 1)
+
+    plan = _plan(queue_platform, queue_device, serial)
+
+    # 认领与 try 之间只放不会抛的赋值——"申请到锁就立刻有保护"的契约。
+    session = RunSession.claim_head_stamped(queue_platform, queue_device,
+                                            os.getpid())
+    out_dir = session.run_dir
+    manifest_path = out_dir / "run_manifest.json"
+    manifest: Dict[str, Any] = {}
+    _LIVE.session = session
+    sess = monitor = None
     run_exc: Optional[BaseException] = None
-    with _exp_lock_ctx(serial, out_dir, input_cfg, args) as exp_ctx:
-        if input_cfg is None:
-            cfg_path = exp_ctx["session"].spec.get("config_path")
-            if not cfg_path:
-                raise RuntimeError("认领项缺少 config_path，无法加载运行配置")
-            load_args = argparse.Namespace(**vars(args))
-            load_args.from_config = str(cfg_path)
-            input_cfg = _load_input_config(load_args)
-        _, _, global_cfg = backend_from_config(input_cfg)
-        # serial 以 runner 参数为准注入 exp_ctx：所有 verify 系列
-        # （sysctl/vmstat/trace/pkg/tasktime/kernel_boot）都从
-        # exp_ctx.serial 读设备号，manifest 可能未声明 serial。
-        exp_ctx_cfg = (input_cfg.get("config", {})
-                       .setdefault("exp_ctx", {}) or {})
-        exp_ctx_cfg["serial"] = serial
-        rounds = resolve_rounds(global_cfg, getattr(args, "rounds", None))
-        precond_mode = resolve_precondition_mode(
-            global_cfg, getattr(args, "precondition_mode", None))
-        manifest = _global_overrides(args, new_run_manifest(serial, input_cfg))
-        manifest_path = exp_ctx["out_dir"] / "run_manifest.json"
-        # runner.log 由调度器（父进程）open 后作为 stdio 提供；runner 自身不碰。
-        monitor: Optional[RunMonitor] = None
-        try:
-            backend, platform, global_cfg = _prepare_stage(
-                serial, exp_ctx, manifest, manifest_path, input_cfg, args,
-                stop_event)
-            # 运行时监控：存活心跳（无条件）+ 进展看门狗（后端有 progress 时）
-            monitor = RunMonitor(exp_ctx["session"], backend, stop_event)
-            monitor.start()
-            _ACTIVE_SESSIONS.append(exp_ctx["session"])
-            sess = _run_rounds_loop(
-                serial, backend, platform, manifest, global_cfg,
-                exp_ctx["out_dir"], manifest_path, args, stop_event,
-                rounds, precond_mode, monitor)
-        except BaseException as exc:
-            run_exc = exc
-            raise
-        finally:
-            # _prepare_stage 中 create_experiment 之后若抛异常，局部 backend
-            # 仍是 None，但 _ACTIVE_BACKEND 已持有实例——兜底传给收尾执行 cleanup
-            final_backend = backend if backend is not None else _ACTIVE_BACKEND
-            if monitor is not None:
-                try:
-                    monitor.stop()
-                except Exception:
-                    pass
-            try:
-                _ACTIVE_SESSIONS.remove(exp_ctx["session"])
-            except ValueError:
-                pass
-            try:
-                _finish_with_lock(serial, exp_ctx["out_dir"], sess,
-                                  exp_ctx["session"], monitor,
-                                  final_backend, platform,
-                                  manifest, manifest_path,
-                                  stopped=stop_event.is_set(),
-                                  run_exc=run_exc)
-            except BaseException as exc2:
-                # 最后兜底：收尾函数自身崩溃（参数错误/内部异常）也必须释放锁，
-                # 否则游标卡 running 导致设备永久不可用（只能人工 clean）。
-                print(f"[{serial}] _finish_with_lock failed: {exc2}",
-                      file=sys.stderr)
-                try:
-                    sess2 = exp_ctx["session"]
-                    sess2.set_outcome("cleanup_failed",
-                                      f"finish_with_lock crashed: {exc2}")
-                    sess2.release("failed")
-                    print(f"[{serial}] forced session release(failed)",
-                          file=sys.stderr)
-                except Exception as exc3:
-                    print(f"[{serial}] forced release failed, "
-                          f"需人工 exp_lock_clean: {exc3}", file=sys.stderr)
-            _ACTIVE_BACKEND = None
+    try:
+        if session.exp_id != plan.exp_id:
+            raise RuntimeError(
+                f"claim: 认领到 {session.exp_id},但计划阶段读到的是 "
+                f"{plan.exp_id}(队首在 peek 与认领之间变了)")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        manifest.update(new_run_manifest(serial, plan.input_cfg))
+        manifest["exp_lock"] = {
+            "platform": queue_platform, "exp_id": session.exp_id,
+            "claim": "running",
+            "session_id": str(os.environ.get("OPENCODE_SESSION_ID", "")),
+            "agent_tool": str(os.environ.get("AGENT_TOOL", ""))}
+        write_run_manifest(manifest, manifest_path)
+        _bring_up(plan, serial, out_dir, stop_event)
+        # 运行时监控:存活心跳(无条件)+ 进展看门狗(后端有 progress 时)
+        monitor = RunMonitor(session, _LIVE.backend, stop_event)
+        monitor.start()
+        sess = _run_rounds_loop(
+            serial, _LIVE.backend, _LIVE.platform, manifest, plan.global_cfg,
+            out_dir, manifest_path, stop_event, plan.rounds,
+            plan.precond_mode, monitor)
+    except BaseException as exc:
+        run_exc = exc
+        raise
+    finally:
+        _close_session(serial, out_dir, sess, session, monitor, manifest,
+                       manifest_path, stop_event, run_exc)
     return manifest
+
+
+def _close_session(serial: str, out_dir: Path, sess: Any, session: RunSession,
+                   monitor: Optional[RunMonitor], manifest: Dict[str, Any],
+                   manifest_path: Path, stop_event: threading.Event,
+                   run_exc: Optional[BaseException]) -> None:
+    """锁的唯一出口:停监控 →(异常时)先停设备端遗留 → 统一收尾 → 兜底放锁。
+
+    runner 里唯一允许吞 BaseException 的地方:收尾函数自己崩了也必须放锁,
+    否则游标卡 running,设备只能人工 clean。设备端遗留要在残留检查之前停掉,
+    所以异常路径的 device_cleanup 在 _finish_with_lock 之前。
+    """
+    backend, platform = _LIVE.backend, _LIVE.platform
+    try:
+        if monitor is not None:
+            monitor.stop()
+        if run_exc is not None:
+            device_cleanup(serial, backend)
+        _finish_with_lock(serial, out_dir, sess, session, monitor, backend,
+                          platform, manifest, manifest_path,
+                          stopped=stop_event.is_set(), run_exc=run_exc)
+    except BaseException as exc:
+        print(f"[{serial}] 收尾函数崩溃: {exc!r}", file=sys.stderr)
+        if not session.finalized:
+            session.set_outcome("cleanup_failed", f"close_session crashed: {exc}")
+    finally:
+        if not session.finalized:
+            try:
+                session.release("failed")
+                print(f"[{serial}] forced session release(failed)", file=sys.stderr)
+            except Exception as exc2:
+                print(f"[{serial}] forced release failed, 需人工 exp_lock_clean: "
+                      f"{exc2}", file=sys.stderr)
+        _LIVE.clear()
 
 
 def _device_residual_check(serial: str, backend: Any = None,
@@ -544,28 +484,21 @@ def _device_residual_check(serial: str, backend: Any = None,
     框架不展开具体工具名——只做合并与离线还原。
     """
     problems: List[str] = []
-    try:
-        problems.extend(sample_device_residuals(serial))
-    except Exception as exc:
-        problems.append(f"sample residual check failed: {exc}")
+    checks = [("sample", lambda: sample_device_residuals(serial))]
     if backend is not None:
-        try:
-            problems.extend(backend.device_residuals(serial) or [])
-        except Exception as exc:
-            problems.append(f"backend residual check failed: {exc}")
+        checks.append(("backend", lambda: backend.device_residuals(serial)))
     if platform is not None:
-        try:
-            problems.extend(platform.device_residuals(serial) or [])
-        except Exception as exc:
-            problems.append(f"platform residual check failed: {exc}")
+        checks.append(("platform", lambda: platform.device_residuals(serial)))
+    for label, check in checks:
+        problems.extend(
+            safe_call(f"{label} residual check", check, errors=problems) or [])
     return problems
 
 
 def _device_online(serial: str) -> bool:
-    """设备在线探测：adb devices 是否列出该 serial（best effort）。"""
+    """设备在线探测：由绑定的传输判断（adb：adb devices 是否列出；ssh：能连上并执行命令；best effort）。"""
     try:
-        from exp_framework.utils import adb_utils
-        return serial in adb_utils.adb_devices()
+        return transport.is_online(serial)
     except Exception:
         return False
 
@@ -608,21 +541,19 @@ def _finish_with_lock(serial: str, out_dir: Path, sess: Any,
     - 设备在线但清理失败/残留 → cleanup_failed（锁不放，需人工确认设备干净）
     - 干净 → done | failed | stopped（按 stop/异常；reason 从 session.outcome）
     """
-    cleanup_errors: List[str] = []
+    cleanup_errors: List[str] = []   # 影响锁终态(cleanup_failed)的收尾错误
+    soft_errors: List[str] = []      # 不影响锁终态的收尾错误:只告警
     device_lost = (
         run_exc is not None and "device lost" in str(run_exc).lower())
 
+    # 收尾各步互相隔离:一步失败不跳过后面的步骤,错误作为数据收集
     if not device_lost:
         if backend is not None:
-            try:
-                backend.cleanup()
-            except Exception as e:
-                cleanup_errors.append(f"backend.cleanup: {e}")
+            safe_call("backend.cleanup", backend.cleanup,
+                      errors=cleanup_errors)
         if platform is not None:
-            try:
-                platform.teardown()
-            except Exception as e:
-                cleanup_errors.append(f"platform.teardown: {e}")
+            safe_call("platform.teardown", platform.teardown,
+                      errors=cleanup_errors)
 
     # 设备在线性探测：离线 → 直接 failed（device_lost），不叠加清理错误
     if not _device_online(serial):
@@ -634,20 +565,16 @@ def _finish_with_lock(serial: str, out_dir: Path, sess: Any,
                                                      platform))
 
     # state/exit_code（experiment_standard 状态机约定）
-    state_dir = out_dir / "state"
-    try:
-        state_dir.mkdir(parents=True, exist_ok=True)
-        if run_exc is not None:
-            exit_code = 1
-        elif stopped:
-            exit_code = 130
-        else:
-            exit_code = 0
-        (state_dir / "exit_code").write_text(str(exit_code) + "\n",
-                                             encoding="utf-8")
-    except Exception as e:
-        if not device_lost:
-            cleanup_errors.append(f"state/exit_code 写入: {e}")
+    def _write_exit_code() -> None:
+        (out_dir / "state").mkdir(parents=True, exist_ok=True)
+        code = 1 if run_exc is not None else 130 if stopped else 0
+        (out_dir / "state" / "exit_code").write_text(f"{code}\n",
+                                                     encoding="utf-8")
+
+    exit_code_errors: List[str] = []
+    safe_call("state/exit_code", _write_exit_code, errors=exit_code_errors)
+    if not device_lost:
+        cleanup_errors.extend(exit_code_errors)
 
     # 状态机更新（session 持有 outcome；游标写入失败不覆盖原异常，只告警）
     if session.outcome is None:
@@ -660,65 +587,66 @@ def _finish_with_lock(serial: str, out_dir: Path, sess: Any,
     stop_reason = session.make_stop_reason()
     if stop_reason.get("triggered_by"):
         print(f"[{serial}] stop_reason: {stop_reason}", file=sys.stderr)
-    try:
+
+    def _update_lock() -> None:
         if device_lost:
             session.set_outcome("device_lost",
                                 detail=str(run_exc or "device offline")[:200])
             print(f"[{serial}] exp_lock: release(failed, device_lost)",
                   file=sys.stderr)
-            session.release("failed", )
+            session.release("failed")
         elif cleanup_errors:
             reason = "; ".join(cleanup_errors)[:500]
             print(f"[{serial}] exp_lock: cleanup_failed -> {reason}",
                   file=sys.stderr)
-            exp_lock_mark_cleanup_failed(session.platform, serial,
-                                         session.exp_id, reason)
+            session.mark_cleanup_failed(reason)
         else:
             state = _terminal_state(run_exc, stopped, session.outcome)
             print(f"[{serial}] exp_lock: release({state})", file=sys.stderr)
             session.release(state)
-    except Exception as e:
-        print(f"[{serial}] exp_lock update failed (锁状态可能需人工检查): {e}",
-              file=sys.stderr)
 
-    # manifest 终态（status/end_host_ts/stop_reason）：终态唯一出口，
-    # run_with_config 的旧"except分支+step6"两处重复写已删除。
-    try:
-        if manifest:
-            _st = _terminal_state(run_exc, stopped, session.outcome)
-            manifest["status"] = "finished" if _st == "done" else _st
-            manifest["end_host_ts"] = int(time.time())
-            manifest["stop_reason"] = stop_reason
-            write_run_manifest(manifest, manifest_path)
-    except Exception as e:
-        print(f"[{serial}] manifest final status write failed: {e}",
-              file=sys.stderr)
+    safe_call("exp_lock update(锁状态可能需人工检查)", _update_lock,
+              errors=soft_errors)
+
+    # manifest 终态（status/end_host_ts/stop_reason/cleanup_errors）：终态唯一出口
+    def _write_final_manifest() -> None:
+        if not manifest:
+            return
+        st = _terminal_state(run_exc, stopped, session.outcome)
+        manifest["status"] = "finished" if st == "done" else st
+        manifest["end_host_ts"] = int(time.time())
+        manifest["stop_reason"] = stop_reason
+        if cleanup_errors:
+            manifest["cleanup_errors"] = list(cleanup_errors)
+        write_run_manifest(manifest, manifest_path)
+
+    safe_call("manifest final status", _write_final_manifest,
+              errors=soft_errors)
 
     # stop_reason/outcome 写入实验目录（供 manifest 收尾引用/审计）
-    try:
-        (out_dir / "state" / "stop_reason.json").write_text(
+    def _write_outcome_files() -> None:
+        state_dir = out_dir / "state"
+        (state_dir / "stop_reason.json").write_text(
             json.dumps(stop_reason, ensure_ascii=False, indent=1) + "\n",
             encoding="utf-8")
-        (out_dir / "state" / "outcome.json").write_text(
+        (state_dir / "outcome.json").write_text(
             json.dumps(session.outcome or {}, ensure_ascii=False, indent=1)
             + "\n", encoding="utf-8")
-    except Exception:
-        pass
 
+    safe_call("state/outcome", _write_outcome_files, errors=soft_errors)
 
-def run_one_device(serial: str, out_dir: Path, args: argparse.Namespace,
-                   stop_event: threading.Event) -> Dict[str, Any]:
-    """CLI 入口版：input_cfg 由认领项（config_path）在 run_with_config 内加载。"""
-    return run_with_config(serial, out_dir, None, args, stop_event)
+    # 产物索引：整个运行最后写的文件（它要把 state/* 与终态 manifest 也列进去）。
+    # 游标显示终态时它可能还差几十毫秒才出现；没有它（崩溃、旧运行）的消费者自行回退到扫描目录。
+    def _write_artifact_index() -> None:
+        from exp_framework.experiment import artifacts
+        idx = artifacts.write_index(out_dir)
+        print(f"[{serial}] {artifacts.summary_line(idx)}", file=sys.stderr)
 
+    safe_call("artifacts.json", _write_artifact_index, errors=soft_errors)
+    for msg in soft_errors:
+        print(f"[{serial}] 收尾告警: {msg}", file=sys.stderr)
 
 # ---------------- 信号 / 清理 ----------------
-
-_ACTIVE_BACKEND = None  # 当前运行的后端（供信号/清理时调用 stop_device）
-# 活跃会话列表：主线程专用（append/remove 只在 run_with_config finally，
-# 信号 handler 也是主线程；信号量下 CPython list 操作原子，无需锁）
-_ACTIVE_SESSIONS: List[RunSession] = []
-
 
 def _signal_name(sig) -> str:
     try:
@@ -727,64 +655,43 @@ def _signal_name(sig) -> str:
         return str(sig)
 
 
-def device_cleanup(serial: str):
-    """框架统一设备清理：后端设备端停止 + 采样设施清理（均委托各层）。
+def device_cleanup(serial: str, backend: Any = None) -> None:
+    """框架统一设备清理:后端设备端停止 + 采样设施清理(均委托各层)。
 
-    - 后端：active backend.stop_device()（memstress 等自己懂自己的 runner）
-    - 采样：sample_cleanup_remote（trace probe / tracing / tasktime）
+    - 后端:backend.stop_device()(memstress 等自己懂自己的 runner)
+    - 采样:sample_cleanup_remote(trace probe / tracing / tasktime)
     框架不展开具体工具命令——各层各管各的设备端东西。
     """
-    global _ACTIVE_BACKEND
-    if _ACTIVE_BACKEND is not None:
+    if backend is not None:
         try:
-            _ACTIVE_BACKEND.stop_device()
+            backend.stop_device()
         except Exception:
             pass
     sample_cleanup_remote(serial)
 
 
-def send_stop(serial: str):
-    """外部请求停止：touch 设备端 STOP 文件 + 清理采样设施。"""
-    print(f"[stop] requesting stop of experiment on {serial}", file=sys.stderr)
-    device_cleanup(serial)
-    print("[stop] sent; host-side experiment process will finish teardown",
-          file=sys.stderr)
-
-
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
-    ensure_adb_works()
-    out_dir = Path(args.out_dir) if args.out_dir else Path(
-        f"/tmp/experiment_{time.strftime('%Y%m%d_%H%M%S')}")
-
-    if args.stop:
-        send_stop(args.serial)
-        return 0
-
     stop_event = threading.Event()
 
     def _handler(sig, frame):
         print("\n[stopping]")
-        for s in list(_ACTIVE_SESSIONS):
-            try:
-                s.set_outcome("signal",
-                              f"{_signal_name(sig)} (sig={sig})")
-            except Exception:
-                pass
+        if _LIVE.session is not None:
+            _LIVE.session.set_outcome("signal",
+                                      f"{_signal_name(sig)} (sig={sig})")
         stop_event.set()
-        threading.Thread(target=device_cleanup, args=(args.serial,),
+        threading.Thread(target=device_cleanup,
+                         args=(args.serial, _LIVE.backend),
                          daemon=True).start()
 
     signal.signal(signal.SIGINT, _handler)
     signal.signal(signal.SIGTERM, _handler)
 
     try:
-        manifest = run_one_device(args.serial, out_dir, args, stop_event)
-    except Exception:
-        device_cleanup(args.serial)
-        raise
-    print(f"[{manifest['serial']}] done. out_dir={out_dir} "
-          f"samples={manifest.get('samples', 0)} "
+        manifest = run_with_config(args.serial, args.claim_key, stop_event)
+    except ConfigError:
+        return 2      # _plan 已打印原因并(对属于本进程的项)拒绝了队列项
+    print(f"[{manifest['serial']}] done. samples={manifest.get('samples', 0)} "
           f"errors={manifest.get('sample_errors', 0)}")
     return 130 if stop_event.is_set() else 0
 
