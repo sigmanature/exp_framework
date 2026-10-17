@@ -18,7 +18,8 @@ from exp_framework.utils import device_nodes
 from exp_framework.experiment.experiment import Experiment, register
 
 GROUPS = ["4k_nokcompressd", "4k_kcompressd",
-          "16k_nokcompressd", "16k_kcompressd"]
+          "16k_nokcompressd", "16k_kcompressd",
+          "4k_singlepage", "16k_singlepage", "16k_multipage"]
 
 THP_16K = "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled"
 KCD = "/sys/module/kcompressd/parameters/kcompressd_enabled"
