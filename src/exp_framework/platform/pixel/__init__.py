@@ -43,6 +43,10 @@ class Pixel(Platform):
                 retry_sleep_s=2, stop_event=self.stop_event)
         return {}
 
+    def before_nodes_applied(self, nodes) -> None:
+        from exp_framework.utils.android_device import prepare_zram_nodes
+        prepare_zram_nodes(self.serial, nodes)
+
     def after_nodes_applied(self, nodes) -> None:
         from exp_framework.utils.android_device import ensure_zram_for_nodes
         ensure_zram_for_nodes(self.serial, nodes)

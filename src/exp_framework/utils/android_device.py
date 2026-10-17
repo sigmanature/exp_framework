@@ -48,6 +48,39 @@ def ensure_zram_for_nodes(serial: str, nodes) -> None:
         ensure_zram(serial)
 
 
+def prepare_zram_nodes(serial: str, nodes) -> None:
+    """安卓平台的 `before_nodes_applied`：让 zram disksize 变得可写。
+
+    Android 开机时可能已经用较小的 disksize 建好 zram0 swap；这时通用
+    流程直接写 disksize 会 EBUSY。若目标值与现状不同且 swap 已启用，
+    先 swapoff + reset，把写入留给后续通用 sysctl 阶段（再由
+    ensure_zram 重新 mkswap/swapon）。
+    """
+    want = None
+    for n in nodes or []:
+        if n.get("path") == "/sys/block/zram0/disksize":
+            want = str(n.get("expected", "")).strip()
+            break
+    if not want:
+        return
+    cur = transport.shell_root(
+        serial, "cat /sys/block/zram0/disksize", timeout_s=15, check=False).strip()
+    if cur == want:
+        return
+    swaps = transport.shell_root(
+        serial, "grep zram0 /proc/swaps", timeout_s=15, check=False)
+    print(f"[prepare_zram] before: disksize={cur} "
+          f"swapon={'yes' if 'zram0' in swaps else 'no'} want={want}", flush=True)
+    if "zram0" in swaps:
+        transport.shell_root(serial, "swapoff /dev/block/zram0",
+                             timeout_s=180, check=False)
+    transport.shell_root(serial, "echo 1 > /sys/block/zram0/reset",
+                         timeout_s=30, check=False)
+    got = transport.shell_root(
+        serial, "cat /sys/block/zram0/disksize", timeout_s=15, check=False).strip()
+    print(f"[prepare_zram] after reset: disksize={got}", flush=True)
+
+
 def cleanup_after_boot(serial: str, wait_after_boot_s: int = 45,
                        stop_event=None, fresh_boot_uptime_s: int = 300) -> dict:
     """Best-effort boot cleanup before a workload:

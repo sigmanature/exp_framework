@@ -74,6 +74,11 @@ def apply(config: Dict[str, Any], platform=None) -> List[Dict[str, Any]]:
     runner 的每轮 sysctl 自检与 `expf apply` 共用这一个入口，行为完全一致。核心不认识具体系统：
     zram 的设备路径、swapon 方式由平台决定。
     """
+    # 有些节点需要独占：例如 zram disksize 在 swap 已启用时写不进去。
+    # 平台可在 verify 之前先拆掉现有配置（before_nodes_applied），
+    # 再让通用 verify 写入并回读。
+    if platform is not None and hasattr(platform, "before_nodes_applied"):
+        platform.before_nodes_applied(config.get("sysctl_nodes", []))
     results = verify(config)
     if platform is not None:
         platform.after_nodes_applied(config.get("sysctl_nodes", []))
