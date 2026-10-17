@@ -272,6 +272,15 @@ def prepare_cooldown_and_lock(
              "cmd connectivity airplane-mode; "
              "dumpsys wifi 2>/dev/null | grep -m1 -i 'Wi-Fi is'",
              "network_off_verify"),
+            # 静音：音乐/铃声/通知等全 0；闹钟流索引下限为 1，设 1 + DND 兜底。
+            ("for s in 1 2 3 5 8 10 11; do "
+             "cmd media_session volume --stream $s --set 0 2>/dev/null || true; done; "
+             "cmd media_session volume --stream 4 --set 1 2>/dev/null || true; "
+             "cmd notification set_dnd on 2>/dev/null || true; "
+             "settings put system haptic_feedback_enabled 0 2>/dev/null || true; "
+             "settings put system sound_effects_enabled 0 2>/dev/null || true",
+             "mute_device"),
+            ("svc bluetooth disable 2>/dev/null || true", "bluetooth_off"),
             ("setenforce 0 2>/dev/null || true", "setenforce 0"),
             # Disable thermal passive downclocking (kernel cpufreq cooling
             # trips at 80C passive trip on the CPU zones; raise the trip so
