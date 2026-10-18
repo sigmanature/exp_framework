@@ -180,6 +180,27 @@ def for_serial(serial: str) -> Transport:
             f"transport.setup(config, serial)。已绑定: {sorted(_BOUND) or '无'}") from None
 
 
+def wait_online(serial: str, *, timeout_s: float = 300, poll_s: float = 5,
+                stop_event: Any = None) -> bool:
+    """Wait until the bound transport reports the device online.
+
+    Transport-agnostic: adb checks adb state, ssh checks a command, local is
+    always online. Returns False on timeout or stop request.
+    """
+    t = for_serial(serial)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        try:
+            if t.is_online(serial):
+                return True
+        except Exception:
+            pass
+        time.sleep(poll_s)
+    return False
+
+
 def transport_from_config(cfg: Mapping[str, Any]) -> Tuple[str, Dict[str, Any]]:
     """从输入配置取 (传输名, 传输参数)。
 

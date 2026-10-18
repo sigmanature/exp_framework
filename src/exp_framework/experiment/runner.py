@@ -311,6 +311,11 @@ def _bring_up(plan: _Plan, serial: str, out_dir: Path,
     _run_one_round 每轮调用。
     """
     if plan.platform_name != "cvd":
+        if not transport.wait_online(serial, timeout_s=300,
+                                     stop_event=stop_event):
+            raise RuntimeError(
+                f"device_lost: {serial} not online within 300s "
+                f"(transport={transport.for_serial(serial).name})")
         transport.ensure_privilege(serial)
     _LIVE.backend = create_experiment(plan.backend_name, plan.backend_cfg,
                                       plan.global_cfg, serial, out_dir,

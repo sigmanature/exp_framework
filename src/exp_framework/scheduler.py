@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -27,6 +28,7 @@ from typing import Any, Dict, List, Optional
 SRC_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
+from exp_framework import transport
 from exp_framework.utils.code_version import src_hash
 from exp_framework.utils.exp_lock import (CURSOR_FILE,
                                           is_delayed,
@@ -45,6 +47,23 @@ DEFAULT_POLL_S = 5.0
 STALE_HEARTBEAT_S = 120.0   # 存活心跳陈旧阈值（>即视为进程可能已死）
 MAX_LAUNCH_AGE_S = 120.0    # launch 占位最大年龄（超过且 pid 死 → 重试）
 RETRY_MAX = 3               # 同一 queued 项连续 spawn 失败次数上限
+DEVICE_LOSS_COOLDOWN_S = 90 # device_lost 后暂停 spawn 的冷却
+SELF_BOOT_PLATFORMS = {"cvd"}  # 设备由 runner 拉起，不能做 spawn 前在线门
+_cooldown: Dict[str, float] = {}
+
+
+def _transport_online(config_path: str, device: str) -> bool:
+    """用配置声明的 transport 探测在线；不硬编码 adb。读不到配置时不阻塞队列。"""
+    if not config_path:
+        return True
+    try:
+        cfg = json.load(open(config_path, encoding="utf-8"))
+        name, settings = transport.transport_from_config(cfg)
+        t = transport.create_transport(name, settings)
+        t.ensure_available()
+        return bool(t.is_online(device))
+    except Exception:
+        return True
 ARCHIVE_KEEP = 20           # 每设备 cursor 里保留的最近终态项数；更早的滚动归档到 history
 
 _fail_counts: Dict[str, int] = {}   # 进程内 spawn 失败计数（重启清零）
@@ -146,6 +165,7 @@ def tick() -> Dict[str, List[str]]:
                 }
                 exp_lock_release(platform, device, r["exp_id"], "failed",
                                  outcome=outcome)
+                _cooldown[key] = time.monotonic() + DEVICE_LOSS_COOLDOWN_S
                 actions.setdefault(key, []).append(
                     f"device_lost->failed {r['exp_id']}")
             continue
@@ -159,6 +179,13 @@ def tick() -> Dict[str, List[str]]:
             continue
         if is_delayed(head):
             continue  # 队首延时中：不拉起它，也不越过它（严格 FIFO）
+        if _cooldown.get(key, 0) > time.monotonic():
+            actions.setdefault(key, []).append("wait_device(cooldown)")
+            continue
+        if platform not in SELF_BOOT_PLATFORMS and not _transport_online(
+                head.get("config_path", ""), device):
+            actions.setdefault(key, []).append("wait_device(offline)")
+            continue
         lp = head.get("launch_pid")
         lt = head.get("launch_ts")
         if lp is not None and _pid_alive(lp):
