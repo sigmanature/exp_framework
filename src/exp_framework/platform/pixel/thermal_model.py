@@ -23,7 +23,7 @@ SKIN_SOURCE_ZONES = {
     "thermal_zone19": "usb",
     "thermal_zone20": "disp",
     "thermal_zone22": "gnss",
-    "thermal_zone25": "battery",
+    "thermal_zone26": "battery",
 }
 
 # VIRTUAL-SKIN 关机红线（thermal HAL 配置，55.0°C 瞬时判定）

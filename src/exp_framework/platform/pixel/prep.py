@@ -32,12 +32,24 @@ def _read_thermal_zone(serial: str, zone: str) -> float:
     return celsius
 
 
+def _read_battery_temp(serial: str) -> Optional[float]:
+    """Fallback when the battery thermal zone is missing or clearly invalid."""
+    out = transport.shell_root(
+        serial, "dumpsys battery 2>/dev/null | grep -m1 temperature",
+        timeout_s=10, check=False)
+    try:
+        # "  temperature: 231" -> 23.1 C
+        return float(out.split(":", 1)[1].strip()) / 10.0
+    except (IndexError, ValueError):
+        return None
+
+
 COOLDOWN_ZONES = {
     "thermal_zone0": 50.0,   # BIG
     "thermal_zone1": 55.0,   # MID
     "thermal_zone2": 60.0,   # LITTLE (small cores, low impact)
     "thermal_zone3": 55.0,   # G3D (GPU)
-    "thermal_zone25": 40.0,  # battery
+    "thermal_zone26": 40.0,  # battery (zone25 is soc on oriole; do not use it)
 }
 
 
@@ -144,6 +156,17 @@ def wait_for_cool_down(
         temps = {}
         for z in zones:
             temps[z] = _read_thermal_zone(serial, z)
+
+        # A dead/stale battery sensor used to inflate VIRTUAL-QUIET-BATT and
+        # block cooldown forever (seen with the soc zone reading 0.1 C).
+        battery = temps.get("thermal_zone26")
+        if battery is not None and not (5.0 <= battery <= 60.0):
+            fallback = _read_battery_temp(serial)
+            if fallback is not None:
+                print(f"[cool_down] battery zone invalid ({battery:.1f}°C), "
+                      f"using dumpsys battery {fallback:.1f}°C", flush=True)
+                temps["thermal_zone26"] = fallback
+
         elapsed = time.time() - t0
         skin = compute_virtual_skin(temps)
         parts = "  ".join(f"{z.split('_')[-1]}={temps[z]:.1f}°C" for z in zones)
