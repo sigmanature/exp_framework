@@ -163,10 +163,27 @@ def reboot_device_and_wait(serial: str, wait_after_boot_s: int = 45,
     """
     try:
         cp = subprocess.run(["adb", "-s", serial, "reboot"],
-                            capture_output=True, timeout=30, check=False)
+                            capture_output=True, timeout=60, check=False)
     except Exception as exc:
-        raise RuntimeError(f"adb reboot failed: {exc}")
-    if cp.returncode != 0:
+        # The adb client sometimes hangs while the device is already
+        # rebooting. If the device leaves "device" state, treat it as
+        # started instead of failing the whole run.
+        gone = False
+        for _ in range(15):
+            time.sleep(1)
+            try:
+                st = subprocess.run(["adb", "-s", serial, "get-state"],
+                                    capture_output=True, text=True,
+                                    timeout=5, check=False).stdout.strip()
+            except Exception:
+                st = ""
+            if st != "device":
+                gone = True
+                break
+        if not gone:
+            raise RuntimeError(f"adb reboot failed: {exc}")
+        cp = None
+    if cp is not None and cp.returncode != 0:
         raise RuntimeError(f"adb reboot rc={cp.returncode}: "
                            f"{cp.stdout} {cp.stderr}")
 
