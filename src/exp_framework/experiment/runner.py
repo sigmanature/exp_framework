@@ -46,6 +46,16 @@ from exp_framework.experiment.sample import (sample_cleanup_remote,
                                              sample_end, sample_start)
 
 
+class StopRequested(Exception):
+    """Raised at a phase boundary after stop_event is set."""
+
+
+def _check_stop(stop_event: threading.Event, serial: str, phase: str) -> None:
+    if stop_event.is_set():
+        print(f"[{serial}] stop requested at {phase}", file=sys.stderr)
+        raise StopRequested(phase)
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Experiment runner(由调度器拉起,不手动运行)")
@@ -131,6 +141,7 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
         "round": round_no, "status": "finished", "samples": 0,
         "sample_errors": 0,
     }
+    _check_stop(stop_event, serial, f"round {round_no} start")
     round_dir = out_dir if total_rounds == 1 else out_dir / f"round_{round_no}"
     round_dir.mkdir(parents=True, exist_ok=True)
     if total_rounds > 1:
@@ -147,15 +158,18 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
               f"clean system state", file=sys.stderr)
         # 合成编排：重启 → 等上线/boot → 解锁保持亮屏 → settle45s+清理
         platform.reboot_device_and_wait(serial, stop_event=stop_event)
+    _check_stop(stop_event, serial, "post-reboot")
 
     # 2) prepare：每轮执行（platform 命令式拉起在先，case 准备在后；均幂等）
     platform_fields = platform.prepare_device() or {}
     if platform_fields:
         manifest.update(platform_fields)
+    _check_stop(stop_event, serial, "post-platform-prepare")
     _apply_boot_params_after_prepare(platform, global_cfg)
     private_fields = backend.prepare() or {}
     if private_fields:
         manifest.update(private_fields)
+    _check_stop(stop_event, serial, "post-backend-prepare")
 
     # 3) precondition 打碎 hook（重启之后、prepare 冷却之后执行）
     pre_result: Dict[str, Any] = {}
@@ -165,6 +179,7 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
 
     # 4) sysctl 自检：打碎会临时改 kfragd 等参数，采样前必须恢复并自检。
     _apply_sysctl_verify(serial, global_cfg, platform)
+    _check_stop(stop_event, serial, "post-sysctl")
 
     sample_cfg = resolve_sample_config(manifest.get("sample_config", {}))
     _verify_vmstat_keys_present(serial, sample_cfg)
@@ -181,6 +196,7 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
     sess = None
     try:
         resolved_pkgs = list((manifest.get("packages_resolved") or {}).keys())
+        _check_stop(stop_event, serial, "pre-sample-start")
         if sampling_enabled:
             sess = sample_start(serial, round_dir, sample_cfg,
                                 manifest["config"], stop_event,
@@ -198,9 +214,11 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
         write_run_manifest(manifest, round_manifest_path)
         if monitor is not None:
             monitor.begin_workload()
+        _check_stop(stop_event, serial, "pre-backend-run")
         backend_result = backend.run() or {}
         if monitor is not None:
             monitor.end_workload()
+        _check_stop(stop_event, serial, "post-backend-run")
         if backend_result:
             manifest.update(backend_result)
             final.update({"timing": backend_result.get("timing"),
@@ -457,11 +475,13 @@ def _close_session(serial: str, out_dir: Path, sess: Any, session: RunSession,
     try:
         if monitor is not None:
             monitor.stop()
+        stop_exc = isinstance(run_exc, StopRequested)
         if run_exc is not None:
-            device_cleanup(serial, backend)
+            device_cleanup(serial, backend, force=stop_exc)
         _finish_with_lock(serial, out_dir, sess, session, monitor, backend,
                           platform, manifest, manifest_path,
-                          stopped=stop_event.is_set(), run_exc=run_exc)
+                          stopped=stop_event.is_set() or stop_exc,
+                          run_exc=None if stop_exc else run_exc)
     except BaseException as exc:
         print(f"[{serial}] 收尾函数崩溃: {exc!r}", file=sys.stderr)
         if not session.finalized:
@@ -660,18 +680,22 @@ def _signal_name(sig) -> str:
         return str(sig)
 
 
-def device_cleanup(serial: str, backend: Any = None) -> None:
+def device_cleanup(serial: str, backend: Any = None, force: bool = False) -> None:
     """框架统一设备清理:后端设备端停止 + 采样设施清理(均委托各层)。
 
-    - 后端:backend.stop_device()(memstress 等自己懂自己的 runner)
-    - 采样:sample_cleanup_remote(trace probe / tracing / tasktime)
-    框架不展开具体工具命令——各层各管各的设备端东西。
+    force=True 用于用户取消/异常收尾：先软停，再强杀设备端 runner，
+    保证下一轮不会和上一轮的 device_cycle_runner 重叠。
     """
     if backend is not None:
         try:
             backend.stop_device()
         except Exception:
             pass
+        if force:
+            try:
+                backend.force_kill_device(grace_s=3.0)
+            except Exception:
+                pass
     sample_cleanup_remote(serial)
 
 
@@ -686,7 +710,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                       f"{_signal_name(sig)} (sig={sig})")
         stop_event.set()
         threading.Thread(target=device_cleanup,
-                         args=(args.serial, _LIVE.backend),
+                         args=(args.serial, _LIVE.backend, True),
                          daemon=True).start()
 
     signal.signal(signal.SIGINT, _handler)
@@ -694,6 +718,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         manifest = run_with_config(args.serial, args.claim_key, stop_event)
+    except StopRequested:
+        return 130
     except ConfigError:
         return 2      # _plan 已打印原因并(对属于本进程的项)拒绝了队列项
     print(f"[{manifest['serial']}] done. samples={manifest.get('samples', 0)} "

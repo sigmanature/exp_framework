@@ -5,6 +5,7 @@
 采样/设备准备/信号清理全部由前端框架提供。
 """
 import json
+import os
 import random
 import re
 import shlex
@@ -110,6 +111,7 @@ def _generate_device_cycle_script(
     home_before_launch: bool = False,
     pre_launch_settle_ms: int = 300,
     float_extras: Dict[str, float],
+    stop_path: str = "/data/local/tmp/memstress_stop",
 ) -> str:
     """生成设备端 memstress cycle 脚本（Android sh）。"""
     extras_args = ""
@@ -170,8 +172,9 @@ LTYPES=/data/local/tmp/memstress_launch_types.tsv
 LMETRICS=/data/local/tmp/memstress_launch_metrics.tsv
 WEND=/data/local/tmp/memstress_workload_end
 DONE=/data/local/tmp/memstress_done
-STOP=/data/local/tmp/memstress_stop
-rm -f "$LOG" "$EVENTS" "$LTYPES" "$LMETRICS" "$WEND" "$DONE" "$STOP" /data/local/tmp/hang_snapshot.log
+STOP={shlex.quote(stop_path)}
+rm -f "$LOG" "$EVENTS" "$LTYPES" "$LMETRICS" "$WEND" "$DONE" /data/local/tmp/hang_snapshot.log
+if [ -e "$STOP" ]; then echo "stopped_before_start" > "$DONE"; exit 143; fi
 
 MAX_CYCLES={max_cycles}
 BURST_SIZE={burst_size}
@@ -566,6 +569,12 @@ rm -f "$PID"
             if val != 1.0:
                 synthetic_float_extras[key] = val
 
+        # 每次 run 用独立 STOP token：避免跨 run/跨 round 的 rm-stop 竞态。
+        self._stop_path = (
+            f"/data/local/tmp/memstress_stop_{os.getpid()}_{time.time_ns()}")
+        if self.stop_event.is_set():
+            self.stop_device()
+            return {"stopped": True}
         # 生成并推送设备端 runner
         device_script = _generate_device_cycle_script(
             packages=list(self._cfg("packages", [])),
@@ -577,6 +586,7 @@ rm -f "$PID"
             home_before_launch=home_before_launch,
             pre_launch_settle_ms=pre_launch_settle_ms,
             float_extras=synthetic_float_extras,
+            stop_path=self._stop_path,
         )
         local_script = self.work_dir / "device_cycle_runner.sh"
         local_script.write_text(device_script, encoding="utf-8")
@@ -597,7 +607,6 @@ rm -f "$PID"
                     start_cmd = (
                         "chmod 755 /data/local/tmp/device_cycle_runner.sh && "
                         "rm -f /data/local/tmp/memstress_done "
-                        "/data/local/tmp/memstress_stop "
                         "/data/local/tmp/memstress_cycles.tsv "
                         "/data/local/tmp/memstress_events.tsv && "
                         "(setsid /data/local/tmp/device_cycle_runner.sh "
@@ -888,11 +897,15 @@ rm -f "$PID"
         return {"launch_failures": [], "timing": timing,
                 "total_cycles": num_cycles}
 
+    def _stop_token(self) -> str:
+        return getattr(self, "_stop_path", "/data/local/tmp/memstress_stop")
+
     def stop_device(self) -> None:
         """立即请求设备端 cycle runner 退出（幂等；信号/异常清理时调用）。"""
+        token = shlex.quote(self._stop_token())
         try:
-                transport.shell_root(self.serial, "touch /data/local/tmp/memstress_stop",
-                                     timeout_s=15, check=False)
+            transport.shell_root(self.serial, f"touch {token}",
+                                 timeout_s=15, check=False)
         except Exception:
             pass
         if getattr(self, "proact_keeper", 0) > 0:
@@ -908,7 +921,8 @@ rm -f "$PID"
         pid 文件不存在时（例如 runner 刚拉起、还没来得及写 pid 就被强杀）退回按脚本名匹配——
         这是边界兜底，不是版本兼容：去掉它，这个窗口里就杀不掉设备端进程。
         """
-        transport.shell_root(self.serial, "touch /data/local/tmp/memstress_stop",
+        token = shlex.quote(self._stop_token())
+        transport.shell_root(self.serial, f"touch {token}",
                                  timeout_s=15, check=False)
         time.sleep(grace_s)
         cmd = (
@@ -921,7 +935,8 @@ rm -f "$PID"
             '  awk \'/device_cycle_runner[.]sh/ {print $1}\' | '
             '  xargs -r kill -9 2>/dev/null; '
             '  echo "no pid file, ps-awk fallback"; '
-            'fi')
+            'fi; '
+            f'rm -f {token}')
         out = transport.shell_root(self.serial, cmd,
                                        timeout_s=15, check=False)
         print(f"[{self.serial}] force_kill_device: {out}", file=sys.stderr)
@@ -944,3 +959,12 @@ rm -f "$PID"
 
     def cleanup(self) -> None:
         self.stop_device()
+        try:
+            if self.device_residuals(self.serial):
+                self.force_kill_device(grace_s=2.0)
+            else:
+                token = shlex.quote(self._stop_token())
+                transport.shell_root(self.serial, f"rm -f {token}",
+                                     timeout_s=10, check=False)
+        except Exception:
+            pass
