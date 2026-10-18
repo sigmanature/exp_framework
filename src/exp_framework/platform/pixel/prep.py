@@ -44,6 +44,21 @@ def _read_battery_temp(serial: str) -> Optional[float]:
         return None
 
 
+def _read_battery_by_type(serial: str) -> Optional[float]:
+    """Resolve the battery thermal zone by type; oriole renumbers zones at runtime."""
+    out = transport.shell_root(
+        serial,
+        "grep -l '^battery$' /sys/class/thermal/thermal_zone*/type 2>/dev/null | head -1",
+        timeout_s=10, check=False)
+    path = out.strip().splitlines()[0] if out.strip() else ""
+    if not path:
+        return None
+    try:
+        return _read_thermal_zone(serial, Path(path).parent.name)
+    except Exception:
+        return None
+
+
 COOLDOWN_ZONES = {
     "thermal_zone0": 50.0,   # BIG
     "thermal_zone1": 55.0,   # MID
@@ -159,13 +174,15 @@ def wait_for_cool_down(
 
         # A dead/stale battery sensor used to inflate VIRTUAL-QUIET-BATT and
         # block cooldown forever (seen with the soc zone reading 0.1 C).
-        battery = temps.get("thermal_zone26")
-        if battery is not None and not (5.0 <= battery <= 60.0):
-            fallback = _read_battery_temp(serial)
-            if fallback is not None:
-                print(f"[cool_down] battery zone invalid ({battery:.1f}°C), "
-                      f"using dumpsys battery {fallback:.1f}°C", flush=True)
-                temps["thermal_zone26"] = fallback
+        # Oriole renumbers thermal zones at runtime, so resolve by type.
+        battery = _read_battery_by_type(serial)
+        if battery is None or not (5.0 <= battery <= 60.0):
+            battery = _read_battery_temp(serial)
+            if battery is not None:
+                print(f"[cool_down] battery zone invalid, using dumpsys "
+                      f"battery {battery:.1f}°C", flush=True)
+        if battery is not None:
+            temps["thermal_zone26"] = battery
 
         elapsed = time.time() - t0
         skin = compute_virtual_skin(temps)
