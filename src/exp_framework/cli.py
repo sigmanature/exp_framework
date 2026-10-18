@@ -327,28 +327,36 @@ def cmd_list(args) -> int:
     return 0
 
 
+def _peek_payload(item, platform: Optional[str], device: Optional[str],
+                  lines: int, no_log: bool):
+    """Return (payload, log_path, log_exp, log_tail). Fall back to the
+    running run when the head item itself has no log yet."""
+    if item is None:
+        return None, None, None, None
+    payload = dict(item)
+    log = _runner_log(item)
+    log_exp = item.get("exp_id")
+    if log is None or not log.exists():
+        run = _running_row(platform, device)
+        rlog = _runner_log(run)
+        if rlog is not None and rlog.exists():
+            log, log_exp = rlog, run.get("exp_id")
+    payload["log_path"] = str(log) if log is not None else None
+    payload["log_exp"] = log_exp
+    tail = None
+    if log is not None and log.exists() and not no_log:
+        tail = _tail_lines(log, lines)
+    payload["log_tail"] = tail
+    return payload, log, log_exp, tail
+
+
 def cmd_peek(args) -> int:
-    """队首信息（--serial 时附带 runner.log 尾部）。"""
+    """队首信息 + runner.log 尾部（单个 --serial 或全局每设备队首）。"""
     if args.serial:
-        item = exp_lock_peek(args.platform or "pixel", args.serial)
-        log = _runner_log(item)
-        if log is not None and not log.exists():
-            running = _running_row(args.platform or "pixel", args.serial)
-            rlog = _runner_log(running)
-            if rlog is not None and rlog.exists():
-                item_for_log = running
-                log = rlog
-            else:
-                item_for_log = item
-        else:
-            item_for_log = item
-        payload = dict(item) if item else None
-        if item is not None:
-            payload["log_path"] = str(log) if log is not None else None
-            payload["log_exp"] = (item_for_log.get("exp_id")
-                                  if item_for_log else None)
-            if log is not None and not args.no_log:
-                payload["log_tail"] = _tail_lines(log, args.lines)
+        platform = args.platform or "pixel"
+        item = exp_lock_peek(platform, args.serial)
+        payload, log, log_exp, tail = _peek_payload(
+            item, platform, args.serial, args.lines, args.no_log)
         if args.json:
             print(json.dumps(payload if payload is not None else item,
                              ensure_ascii=False))
@@ -356,13 +364,10 @@ def cmd_peek(args) -> int:
         if not item:
             print("(无排队项)")
             return 0
-        _print_run_rows([{**item, "platform": args.platform or "pixel",
+        _print_run_rows([{**item, "platform": platform,
                           "device": args.serial}])
         if log is not None and not args.no_log:
-            tail = _tail_lines(log, args.lines)
-            exp_tag = (item_for_log.get("exp_id")
-                       if item_for_log else item.get("exp_id"))
-            print(f"\n--- runner.log ({exp_tag}: {log}) 最后 {args.lines} 行 ---")
+            print(f"\n--- runner.log ({log_exp}: {log}) 最后 {args.lines} 行 ---")
             print("(日志不存在)" if tail is None else "\n".join(tail))
         return 0
     rows = exp_lock_iter_runs(platform=args.platform, states=("queued",))
@@ -375,9 +380,22 @@ def cmd_peek(args) -> int:
         seen.add(k)
         heads.append(r)
     if args.json:
-        print(json.dumps(heads, ensure_ascii=False, indent=1))
-    else:
-        _print_run_rows(heads)
+        payloads = []
+        for r in heads:
+            payload, _, _, _ = _peek_payload(
+                r, r["platform"], r["device"], args.lines, args.no_log)
+            payloads.append(payload)
+        print(json.dumps(payloads, ensure_ascii=False, indent=1))
+        return 0
+    _print_run_rows(heads)
+    if not args.no_log:
+        for r in heads:
+            _, log, log_exp, tail = _peek_payload(
+                r, r["platform"], r["device"], args.lines, args.no_log)
+            if log is None:
+                continue
+            print(f"\n--- runner.log ({log_exp}: {log}) 最后 {args.lines} 行 ---")
+            print("(日志不存在)" if tail is None else "\n".join(tail))
     return 0
 
 
