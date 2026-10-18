@@ -15,10 +15,10 @@ from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QBrush, QColor
-from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QHeaderView, QLabel,
-                               QPlainTextEdit, QPushButton, QSplitter,
-                               QTreeWidget, QTreeWidgetItem, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout,
+                               QHeaderView, QLabel, QPlainTextEdit,
+                               QPushButton, QSplitter, QTreeWidget,
+                               QTreeWidgetItem, QVBoxLayout, QWidget)
 
 _PREVIEW_MAX_BYTES = 200 * 1024
 _PREVIEW_LINES = 100
@@ -52,6 +52,7 @@ class AuditPanel(QWidget):
 
     open_editor_requested = Signal(str)
     open_path_requested = Signal(str)
+    config_key_activated = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -94,6 +95,7 @@ class AuditPanel(QWidget):
             self.dir_combo.currentText().strip()))
         self.btn_editor.clicked.connect(self._emit_editor)
         self.info_tree.currentItemChanged.connect(self._on_selection)
+        self.info_tree.itemClicked.connect(self._on_item_clicked)
 
         self._file_items: List[QTreeWidgetItem] = []
         self._current_dir = ""
@@ -182,7 +184,12 @@ class AuditPanel(QWidget):
                     ("boot_params 数", len(cfg.get("boot_params") or []))]
             sc = manifest.get("sample_config") or {}
             rows.append(("sample_config 域", ", ".join(sorted(sc.keys())) or "-"))
-            self._add_group("配置摘要", rows)
+            self._add_group("配置摘要", rows, keys=[
+                "config.backend.name", "config.exp_ctx",
+                "config.sample_config.counters",
+                "config.sample_config.cycle_sample.interval_s",
+                "config.sysctl_nodes", "config.boot_params",
+                "config.sample_config"])
 
         ledger = state_dir / "restart_ledger.tsv"
         if ledger.exists():
@@ -202,13 +209,15 @@ class AuditPanel(QWidget):
 
     # ---------------- 渲染辅助 ----------------
 
-    def _add_group(self, title: str, rows) -> QTreeWidgetItem:
+    def _add_group(self, title: str, rows, keys=None) -> QTreeWidgetItem:
         group = QTreeWidgetItem([title, ""])
         self.info_tree.addTopLevelItem(group)
-        for k, v in rows:
+        for i, (k, v) in enumerate(rows):
             child = QTreeWidgetItem([str(k), str(v)])
             if str(v) in ("缺失", "-", ""):
                 child.setForeground(1, _GRAY)
+            if keys is not None and i < len(keys) and keys[i]:
+                child.setData(0, Qt.UserRole + 1, keys[i])
             group.addChild(child)
         group.setExpanded(True)
         return group
@@ -227,6 +236,14 @@ class AuditPanel(QWidget):
         return out
 
     # ---------------- 交互 ----------------
+
+    def _on_item_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        key = item.data(0, Qt.UserRole + 1)
+        if key:
+            self.config_key_activated.emit(str(key))
+        path = item.data(0, Qt.UserRole)
+        if path and (QApplication.keyboardModifiers() & Qt.ControlModifier):
+            self.open_editor_requested.emit(str(path))
 
     def _on_selection(self, cur: Optional[QTreeWidgetItem],
                       _prev: Optional[QTreeWidgetItem]) -> None:

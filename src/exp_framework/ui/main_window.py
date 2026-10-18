@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
 
 from exp_framework.ui.audit_panel import AuditPanel
 from exp_framework.ui.config_panel import ConfigPanel
+from exp_framework.ui.shortcuts import ShortcutDialog, load as load_shortcuts, primary as primary_shortcut
 from exp_framework.ui.preview_panel import PreviewPanel
 from exp_framework.ui.queue_panel import QueuePanel
 from exp_framework.ui import target_logic as tl
@@ -231,6 +232,7 @@ class MainWindow(QMainWindow):
         self._build_menu()
         self._wire()
         self._restore_layout()
+        self._apply_shortcuts()
 
         self.preview_timer = QTimer(self)
         self.preview_timer.setSingleShot(True)
@@ -323,6 +325,7 @@ class MainWindow(QMainWindow):
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
         act_run = QAction("入队运行", self)
+        self.act_run = act_run
         act_run.setToolTip("按当前最终配置入队（设备空闲时调度器自动拉起）")
         act_run.triggered.connect(self._enqueue)
         tb.addAction(act_run)
@@ -388,6 +391,7 @@ class MainWindow(QMainWindow):
         self.act_reset_layout = view.addAction("重置布局", self._reset_layout)
         self.act_reset_layout.setShortcut("Ctrl+Shift+R")
         self.addAction(self.act_reset_layout)  # 菜单栏不可见时快捷键照样生效
+        view.addAction("快捷键…", self._edit_shortcuts)
 
         # 空状态：全部面板被关掉时占据中央，给出恢复入口。平时隐藏——隐藏的
         # 中央控件在 QMainWindow 布局里不占空间，面板照常铺满。
@@ -429,6 +433,22 @@ class MainWindow(QMainWindow):
         self._update_empty_state()
         self.statusBar().showMessage("已恢复默认布局", 3000)
 
+    def _apply_shortcuts(self) -> None:
+        self.act_reset_layout.setShortcut(primary_shortcut("reset_layout"))
+        self.act_run.setShortcut(primary_shortcut("run_experiment"))
+        self.audit_panel.btn_load.setShortcut(primary_shortcut("reload_audit"))
+
+    def _edit_shortcuts(self) -> None:
+        dlg = ShortcutDialog(self)
+        if dlg.exec():
+            self._apply_shortcuts()
+            self.statusBar().showMessage("快捷键已更新", 3000)
+
+    def _reveal_config_key(self, key: str) -> None:
+        self.dock_config.show()
+        self.dock_config.raise_()
+        self.config_panel.reveal_key(key)
+
     def _wire(self) -> None:
         tp, cp = self.template_panel, self.config_panel
         tp.template_selected.connect(self._load_template)
@@ -439,6 +459,7 @@ class MainWindow(QMainWindow):
         self.queue_panel.open_path_requested.connect(self._open_path)
         self.queue_panel.audit_requested.connect(self._audit_load)
         self.audit_panel.open_editor_requested.connect(self._open_editor_path)
+        self.audit_panel.config_key_activated.connect(self._reveal_config_key)
         self.audit_panel.open_path_requested.connect(self._open_path)
         self.serial_combo.currentTextChanged.connect(self._toolbar_changed)
         self.platform_combo.currentTextChanged.connect(self._toolbar_changed)

@@ -159,6 +159,46 @@ class ConfigPanel(QWidget):
                 return True
         return False
 
+    def reveal_key(self, path: str) -> bool:
+        """选中 path 对应的字段：切换分区、清过滤、展开祖先、蓝色高亮。"""
+        if not path:
+            return False
+        node = self.model.find_path(path)
+        if node is None and not path.startswith("config."):
+            node = self.model.find_path("config." + path)
+        if node is None:
+            segs = path.split(".")
+            for i in range(len(segs) - 1, 0, -1):
+                node = self.model.find_path(".".join(segs[:i]))
+                if node is not None:
+                    break
+        if node is None:
+            return False
+        npath = node.path()
+        chosen = 0
+        for i in range(self.section_list.count()):
+            spath = self.section_list.item(i).data(Qt.UserRole)
+            if spath and (npath == spath or npath.startswith(spath + ".")
+                          or spath.startswith(npath + ".")):
+                chosen = i
+                break
+        self.section_list.setCurrentRow(chosen)
+        if self.filter_edit.text():
+            self.filter_edit.clear()
+            self._filter_timer.stop()
+            self._apply_filter()
+        idx = self.proxy.mapFromSource(self._source_index_of(node))
+        if not idx.isValid():
+            return False
+        parent = idx.parent()
+        while parent.isValid():
+            self.tree.expand(parent)
+            parent = parent.parent()
+        self.tree.setCurrentIndex(idx)
+        self.tree.scrollTo(idx)
+        self.tree.setFocus()
+        return True
+
     def _apply_section_root(self, item: Optional[QListWidgetItem]) -> None:
         path = item.data(Qt.UserRole) if item is not None else None
         node = self.model.find_path(path) if path else None

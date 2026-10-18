@@ -216,6 +216,86 @@ def _archived_rows(platform: Optional[str], device: Optional[str]) -> List[Dict[
     return sorted(rows, key=lambda r: r.get("submitted_at") or "")
 
 
+
+def _get_path(obj: Any, dotted: str) -> Any:
+    cur = obj
+    for part in dotted.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def _project_rows(rows: List[Dict[str, Any]], fields: Optional[str]) -> List[Dict[str, Any]]:
+    if not fields:
+        return rows
+    names = [f.strip() for f in fields.split(",") if f.strip()]
+    return [{n: _get_path(r, n) for n in names} for r in rows]
+
+
+def _with_backend(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out = []
+    for r in rows:
+        item = dict(r)
+        cfg = None
+        sources = []
+        if r.get("config_path"):
+            sources.append(Path(r["config_path"]))
+        if r.get("run_dir"):
+            sources.append(Path(r["run_dir"]) / "run_manifest.json")
+        err = "config_path missing"
+        for src in sources:
+            try:
+                data = json.load(open(src, encoding="utf-8")) or {}
+                cfg = (data.get("config") if "run_manifest.json" in src.name
+                       else (data.get("config") or data)) or {}
+                break
+            except Exception as exc:
+                err = str(exc)
+        if cfg is None:
+            item["backend"] = {"error": err}
+        else:
+            be = cfg.get("backend") or {}
+            item["backend"] = {"name": be.get("name"), "config": be.get("config")}
+        out.append(item)
+    return out
+
+
+def _runner_log(item: Optional[Dict[str, Any]]) -> Optional[Path]:
+    if not item or not item.get("run_dir"):
+        return None
+    return Path(item["run_dir"]) / "runner.log"
+
+
+def _tail_lines(path: Path, n: int) -> Optional[List[str]]:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    return lines[-max(1, n):]
+
+
+def _running_row(platform: Optional[str], serial: Optional[str]) -> Optional[Dict[str, Any]]:
+    rows = exp_lock_iter_runs(platform=platform, device=serial, states=("running",))
+    return rows[0] if rows else None
+
+
+def _resolve_item(exp_id: str, platform: Optional[str],
+                  serial: Optional[str]) -> Optional[Dict[str, Any]]:
+    rows = exp_lock_iter_runs(platform=platform, device=serial, states=None)
+    for r in rows:
+        if r.get("exp_id") == exp_id:
+            return r
+    hits = [r for r in rows if str(r.get("exp_id", "")).startswith(exp_id)]
+    if hits:
+        return hits[0]
+    for r in _archived_rows(platform, serial):
+        if r.get("exp_id") == exp_id or str(r.get("exp_id", "")).startswith(exp_id):
+            return r
+    return None
+
+
 def cmd_list(args) -> int:
     """默认：活跃项（queued/running）表格；--all 含 cursor 里的终态；--archived 只看已归档历史；--json 结构化。
 
@@ -223,7 +303,10 @@ def cmd_list(args) -> int:
     if args.archived:
         rows = _archived_rows(args.platform, args.serial)
         if args.json:
-            print(json.dumps(rows, ensure_ascii=False, indent=1))
+            src_rows = (_with_backend(rows)
+                        if getattr(args, "with_backend", False) else rows)
+            rows_out = _project_rows(src_rows, getattr(args, "fields", None))
+            print(json.dumps(rows_out, ensure_ascii=False, indent=1))
         else:
             _print_run_rows(rows)
         return 0
@@ -231,7 +314,10 @@ def cmd_list(args) -> int:
     rows = exp_lock_iter_runs(platform=args.platform, device=args.serial,
                               states=states)
     if args.json:
-        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        src_rows = (_with_backend(rows)
+                    if getattr(args, "with_backend", False) else rows)
+        rows_out = _project_rows(src_rows, getattr(args, "fields", None))
+        print(json.dumps(rows_out, ensure_ascii=False, indent=1))
     else:
         _print_run_rows(rows)
         if args.all:    # 不静默：--all 看不到被归档的，明说有多少、怎么看
@@ -242,20 +328,44 @@ def cmd_list(args) -> int:
 
 
 def cmd_peek(args) -> int:
-    """--serial 给了 → 该队列队首（或空）；不给 → 所有队列的队首表格。"""
+    """队首信息（--serial 时附带 runner.log 尾部）。"""
     if args.serial:
         item = exp_lock_peek(args.platform or "pixel", args.serial)
-        if args.json:
-            print(json.dumps(item, ensure_ascii=False))
-        elif item:
-            _print_run_rows([{**item,
-                             "platform": args.platform or "pixel",
-                             "device": args.serial}])
+        log = _runner_log(item)
+        if log is not None and not log.exists():
+            running = _running_row(args.platform or "pixel", args.serial)
+            rlog = _runner_log(running)
+            if rlog is not None and rlog.exists():
+                item_for_log = running
+                log = rlog
+            else:
+                item_for_log = item
         else:
+            item_for_log = item
+        payload = dict(item) if item else None
+        if item is not None:
+            payload["log_path"] = str(log) if log is not None else None
+            payload["log_exp"] = (item_for_log.get("exp_id")
+                                  if item_for_log else None)
+            if log is not None and not args.no_log:
+                payload["log_tail"] = _tail_lines(log, args.lines)
+        if args.json:
+            print(json.dumps(payload if payload is not None else item,
+                             ensure_ascii=False))
+            return 0
+        if not item:
             print("(无排队项)")
+            return 0
+        _print_run_rows([{**item, "platform": args.platform or "pixel",
+                          "device": args.serial}])
+        if log is not None and not args.no_log:
+            tail = _tail_lines(log, args.lines)
+            exp_tag = (item_for_log.get("exp_id")
+                       if item_for_log else item.get("exp_id"))
+            print(f"\n--- runner.log ({exp_tag}: {log}) 最后 {args.lines} 行 ---")
+            print("(日志不存在)" if tail is None else "\n".join(tail))
         return 0
     rows = exp_lock_iter_runs(platform=args.platform, states=("queued",))
-    # 每个 (platform, device) 只取队首（rows 已按 submitted_at 排序）
     seen = set()
     heads = []
     for r in rows:
@@ -269,6 +379,48 @@ def cmd_peek(args) -> int:
     else:
         _print_run_rows(heads)
     return 0
+
+
+def cmd_log(args) -> int:
+    """查看某个 run 的 runner.log（默认当前 running，其次队首 queued）。"""
+    platform = args.platform or "pixel"
+    if args.exp_id:
+        item = _resolve_item(args.exp_id, args.platform, args.serial)
+    else:
+        item = _running_row(args.platform, args.serial)
+        if item is None and args.serial:
+            item = exp_lock_peek(platform, args.serial)
+    if item is None:
+        print("(找不到对应的 run)" if args.exp_id else "(无运行中/排队项)",
+              file=sys.stderr)
+        return 1
+    log = _runner_log(item)
+    if args.json:
+        print(json.dumps({"exp_id": item.get("exp_id"),
+                          "state": item.get("state"),
+                          "run_dir": item.get("run_dir"),
+                          "log_path": str(log) if log else None,
+                          "exists": bool(log and log.exists())},
+                         ensure_ascii=False))
+        return 0
+    if log is None or not log.exists():
+        print(f"(runner.log 不存在: {log})", file=sys.stderr)
+        return 1
+    tail = _tail_lines(log, args.lines) or []
+    if not args.follow:
+        print("\n".join(tail))
+        return 0
+    print("\n".join(tail))
+    try:
+        with open(log, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(0, 2)
+            while True:
+                chunk = f.read()
+                if chunk:
+                    print(chunk, end="", flush=True)
+                time.sleep(1.0)
+    except KeyboardInterrupt:
+        return 0
 
 
 def cmd_wait_free(args) -> int:
@@ -312,7 +464,10 @@ def cmd_clear(args) -> int:
     from exp_framework.queue_control import clear
     rows = clear(platform=args.platform, device=args.serial)
     if args.json:
-        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        src_rows = (_with_backend(rows)
+                    if getattr(args, "with_backend", False) else rows)
+        rows_out = _project_rows(src_rows, getattr(args, "fields", None))
+        print(json.dumps(rows_out, ensure_ascii=False, indent=1))
     elif not rows:
         print("(无 queued/running 项)")
     for r in ([] if args.json else rows):
@@ -395,6 +550,10 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--archived", action="store_true",
                     help="只看已滚动归档到 history 的更早终态项")
     ls.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    ls.add_argument("--fields", default=None,
+                    help="--json 时只保留这些字段（逗号分隔，支持 a.b）")
+    ls.add_argument("--with-backend", action="store_true",
+                    help="--json 时附带 config_path 里的 backend 配置")
     ls.set_defaults(func=cmd_list)
 
     pk = sub.add_parser("peek", help="队首 queued 项（不给 --serial=全部队列）")
@@ -402,7 +561,19 @@ def build_parser() -> argparse.ArgumentParser:
                     help="设备 serial；不给则看所有队列的队首")
     pk.add_argument("--platform", default=None, help="限定 platform")
     pk.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    pk.add_argument("-n", "--lines", type=int, default=20,
+                    help="附带 runner.log 的最后 N 行（默认 20）")
+    pk.add_argument("--no-log", action="store_true", help="不打印 runner.log")
     pk.set_defaults(func=cmd_peek)
+
+    lg = sub.add_parser("log", help="查看 run 的 runner.log（默认当前 running/队首）")
+    lg.add_argument("exp_id", nargs="?", default=None, help="exp_id 或前缀")
+    lg.add_argument("--serial", default=None)
+    lg.add_argument("--platform", default=None)
+    lg.add_argument("-n", "--lines", type=int, default=40)
+    lg.add_argument("-f", "--follow", action="store_true", help="持续跟随")
+    lg.add_argument("--json", action="store_true")
+    lg.set_defaults(func=cmd_log)
 
     wf = sub.add_parser("wait-free", help="等待设备空闲（--timeout 秒）")
     wf.add_argument("--serial", required=True,
