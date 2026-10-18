@@ -1,0 +1,71 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "Self-contained Pixel file read benchmark: dd block-size sweep or mmap fault/swapin, with 75% global_freq_lock, taskset affinity, drop_caches, f2fs/ext4 order caps and per-run allocation counters. Runs via expf packaged backend or standalone on device.",
+  "runs_on": "device",
+  "entry": "run.sh",
+  "params": {
+    "mode": {
+      "type": "string",
+      "enum": ["dd", "mmap_anon", "mmap_file", "mmap_file_random", "all"],
+      "default": "all",
+      "description": "dd=block read sweep; mmap_anon=anonymous fault/swapin; mmap_file=readahead mmap; mmap_file_random=MADV_RANDOM mmap; all=all"
+    },
+    "cap": {
+      "type": "integer",
+      "default": 2,
+      "description": "f2fs/ext4 max folio order cap (2=large folio, 0=4K)"
+    },
+    "min_order": {
+      "type": "integer",
+      "default": 2,
+      "description": "global readahead min_order (2=16K, 0=4K)"
+    },
+    "mthp": {
+      "type": "string",
+      "enum": ["16k", "4k"],
+      "default": "16k",
+      "description": "anonymous 16K mTHP enabled/disabled"
+    },
+    "mb": {
+      "type": "integer",
+      "default": 256,
+      "description": "benchmark size in MB"
+    },
+    "iters": {
+      "type": "integer",
+      "default": 4,
+      "description": "iterations per mode"
+    },
+    "block_kb": {
+      "type": "string",
+      "default": "4,16,64,1024",
+      "description": "comma-separated dd block sizes in KB"
+    },
+    "cpu": {
+      "type": "integer",
+      "default": 7,
+      "description": "taskset CPU for the benchmark"
+    },
+    "lock_freq": {
+      "type": "integer",
+      "default": 1,
+      "description": "1=lock 75% via global_freq_lock"
+    },
+    "unlock_on_exit": {
+      "type": "integer",
+      "default": 0,
+      "description": "1=unlock global_freq_lock on exit"
+    },
+    "drop_caches": {
+      "type": "integer",
+      "default": 1,
+      "description": "1=sync+drop_caches before each dd run"
+    },
+    "path": {
+      "type": "string",
+      "default": "/data/local/tmp/expf_filebench_file",
+      "description": "device file used by file mmap/dd"
+    }
+  }
+}
