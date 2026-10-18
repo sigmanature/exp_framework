@@ -447,16 +447,26 @@ rm -f "$PID"
         packages = list(self._cfg("packages", []) or [])
         if not packages:
             raise RuntimeError("backend memstress: no packages in config")
-        valid = validate_packages(self.serial, packages)
-        skipped = [p for p in packages if p not in valid]
+        valid = []
+        resolved: Dict[str, str] = {}
+        for attempt in range(7):
+            valid = validate_packages(self.serial, packages)
+            skipped = [p for p in packages if p not in valid]
+            resolved = {}
+            for pkg in valid:
+                comp = resolve_activity(self.serial, pkg)
+                if comp:
+                    resolved[pkg] = comp
+            if resolved:
+                break
+            if attempt < 6:
+                print(f"[{self.serial}] no launchable activities yet "
+                      f"(attempt {attempt + 1}/7), retrying in 5s")
+                sleep_interruptible(self.stop_event, 5)
         if skipped:
             print(f"[{self.serial}] skipped (not installed): {skipped}")
-        resolved: Dict[str, str] = {}
         for pkg in valid:
-            comp = resolve_activity(self.serial, pkg)
-            if comp:
-                resolved[pkg] = comp
-            else:
+            if pkg not in resolved:
                 print(f"[{self.serial}] could not resolve activity for {pkg}")
         if not resolved:
             raise RuntimeError("no launchable activities found")
