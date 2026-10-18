@@ -141,6 +141,14 @@ def enqueue_config(cfg: Dict[str, Any], serial: str, *, exp_name: Optional[str] 
         return 2, None, None
     ts = time.strftime("%Y%m%d_%H%M%S")
     exp_id = f"{exp_name}_{ts}"
+    # 同一秒内多次入队会撞 exp_id；一旦撞上，后来的 _write_spec 会覆盖先前
+    # 那份 run_specs，runner 认领时就读到别人的配置（实测事故）。先在本地
+    # 规格目录里消歧义，绝不覆盖已有 spec。
+    base_id = exp_id
+    n = 1
+    while (SPEC_ROOT / f"{exp_id}.json").exists():
+        n += 1
+        exp_id = f"{base_id}_{n}"
     out_base = out_base or str(Path.home() / ".worklog")
     run_dir = str(Path(out_base) / exp_id)
     spec_path = _write_spec(exp_id, cfg)
