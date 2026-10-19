@@ -3,7 +3,7 @@
 # Standalone: EXPF_OUT=/data/local/tmp/filebench_out sh run.sh --mode all --cap 2 --min_order 2
 set -u
 MODE=all; CAP=2; MIN_ORDER=2; MTHP=16k; MB=256; ITERS=4
-BLOCK_KB=4,16,64,1024; CPU=7; LOCK_FREQ=1; UNLOCK_ON_EXIT=0; DROP=1
+BLOCK_KB=4,16,64,1024; CPU=7; LOCK_FREQ=1; UNLOCK_ON_EXIT=0; DROP=1; EXT4_CAP=-1
 PATHFILE=/data/local/tmp/expf_filebench_file
 STOP_FILE=${STOP_FILE:-/data/local/tmp/filebench.stop}
 while [ $# -gt 0 ]; do
@@ -19,6 +19,7 @@ while [ $# -gt 0 ]; do
     --lock_freq) LOCK_FREQ="$2"; shift 2;;
     --unlock_on_exit) UNLOCK_ON_EXIT="$2"; shift 2;;
     --drop_caches) DROP="$2"; shift 2;;
+    --ext4_cap) EXT4_CAP="$2"; shift 2;;
     --path) PATHFILE="$2"; shift 2;;
     --stop_file) STOP_FILE="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
@@ -51,7 +52,9 @@ for d in /sys/fs/f2fs/*; do
   echo "$CAP" > "$d/max_folio_order_cap" 2>/dev/null
   echo 0 > "$d/min_folio_order_cap" 2>/dev/null
 done
-[ -w /sys/fs/ext4/max_folio_order_cap ] && echo "$CAP" > /sys/fs/ext4/max_folio_order_cap 2>/dev/null
+if [ "$EXT4_CAP" -ge 0 ] && [ -w /sys/fs/ext4/max_folio_order_cap ]; then
+  echo "$EXT4_CAP" > /sys/fs/ext4/max_folio_order_cap 2>/dev/null
+fi
 echo "$MIN_ORDER" > /sys/kernel/mm/readahead/min_order 2>/dev/null
 if [ "$MTHP" = 16k ]; then echo always > /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled 2>/dev/null; else echo never > /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled 2>/dev/null; fi
 MASK=$(printf '%x' $((1 << CPU)))
@@ -95,6 +98,19 @@ run_dd() {
     echo "DD bs=${kb}KB time=${sec:-}s o2=$((a1-a0)) o0_unb=$((b1-b0))"
   done
 }
+run_read() {
+  [ -r "$PATHFILE" ] || { echo "not readable: $PATHFILE" >&2; exit 2; }
+  for kb in $(echo "$BLOCK_KB" | tr ',' ' '); do
+    check_stop
+    [ "$DROP" = 1 ] && drop_cache; rc=$?
+    a0=$(v2 file_alloc_order2_ra_order); b0=$(v2 file_alloc_order0_ra_unbounded); c0=$(cached)
+    out=$($PIN dd if="$PATHFILE" of=/dev/null bs=$((kb*1024)) 2>&1 | tail -1)
+    a1=$(v2 file_alloc_order2_ra_order); b1=$(v2 file_alloc_order0_ra_unbounded); c1=$(cached)
+    sec=$(echo "$out" | sed -n 's/.*, \([0-9.]*\) s.*/\1/p')
+    echo "read_file,$CAP,$MIN_ORDER,$MTHP,bs=$kb,$kb,${sec:-},$((a1-a0)),$((b1-b0)),$c0,$c1,$rc" >> "$CSV"
+    echo "READ bs=${kb}KB time=${sec:-}s o2=$((a1-a0)) o0_unb=$((b1-b0))"
+  done
+}
 run_mmap() {
   kind=$1
   rm -f "$PATHFILE"
@@ -105,6 +121,7 @@ run_mmap() {
 }
 case "$MODE" in
   dd) run_dd;;
+  read_file) run_read;;
   mmap_anon) run_bin $PIN "$BIN" anon "$MB" "$ITERS" 2>&1 | tee -a "$OUT/results.txt"; check_stop;;
   mmap_file) run_mmap file;;
   mmap_file_random) run_mmap file_random;;

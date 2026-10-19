@@ -7,9 +7,9 @@
   "params": {
     "mode": {
       "type": "string",
-      "enum": ["dd", "mmap_anon", "mmap_file", "mmap_file_random", "all"],
+      "enum": ["dd", "read_file", "mmap_anon", "mmap_file", "mmap_file_random", "all"],
       "default": "all",
-      "description": "dd=block read sweep; mmap_anon=anonymous fault/swapin; mmap_file=readahead mmap; mmap_file_random=MADV_RANDOM mmap; all=all"
+      "description": "dd=create+read f2fs file; read_file=read existing path (e.g. ext4 ro); mmap_anon=anonymous fault/swapin; mmap_file=readahead mmap; mmap_file_random=MADV_RANDOM mmap; all=all"
     },
     "cap": {
       "type": "integer",
@@ -20,6 +20,11 @@
       "type": "integer",
       "default": 2,
       "description": "global readahead min_order (2=16K, 0=4K)"
+    },
+    "ext4_cap": {
+      "type": "integer",
+      "default": -1,
+      "description": "ext4 max folio order cap; -1=leave untouched (use fs_disable_large_folio boot arg)"
     },
     "mthp": {
       "type": "string",

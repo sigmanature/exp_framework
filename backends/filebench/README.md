@@ -25,7 +25,8 @@ Files:
 
 Modes:
 
-- `dd` — block-size sweep (`block_kb`, default `4,16,64,1024`)
+- `dd` — create a file, then block-size sweep (`block_kb`, default `4,16,64,1024`)
+- `read_file` — read an existing `path` (e.g. a read-only ext4 file), no create/truncate
 - `mmap_anon` — anonymous mmap fault + `MADV_PAGEOUT` swapin
 - `mmap_file` — file mmap with readahead
 - `mmap_file_random` — file mmap with `MADV_RANDOM`/`FADV_RANDOM`
@@ -125,6 +126,11 @@ The script removes a stale stop token at startup, prints `STOPPED`, and exits
 - Runtime writes to `f2fs_*_folio_order_cap` / `ext4_*_folio_order_cap` only
   affect inodes created afterwards. This script removes and recreates the file
   after setting the caps for file modes.
+- `ext4_cap` defaults to `-1` (leave ext4 untouched). Use a boot-time
+  `fs_disable_large_folio` param for read-only ext4 partitions, because their
+  inodes already exist at boot.
+- `read_file` needs an existing readable `path`; it never creates or truncates
+  the target.
 - On older 7.1 trees, `readahead_upstream=0` is required to enable f2fs large
   folios; the script sets it if the parameter exists. On the split 6.18/7.1
   code it is a deprecated no-op.
