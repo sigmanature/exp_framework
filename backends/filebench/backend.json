@@ -66,6 +66,11 @@
       "type": "string",
       "default": "/data/local/tmp/expf_filebench_file",
       "description": "device file used by file mmap/dd"
+    },
+    "stop_file": {
+      "type": "string",
+      "default": "/data/local/tmp/filebench.stop",
+      "description": "stop token; checked before each dd block and during mmap runs"
     }
   }
 }

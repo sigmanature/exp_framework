@@ -101,6 +101,25 @@ adb shell su -c 'EXPF_OUT=/data/local/tmp/fb4 \
 `--unlock_on_exit 0` leaves the frequency lock in place (the expf platform
 already locks it).
 
+## Stop
+
+The device script checks `--stop_file` (default
+`/data/local/tmp/filebench.stop`) before each dd block and while mmap runs. To
+stop a run:
+
+```bash
+adb shell su -c 'touch /data/local/tmp/filebench.stop'
+```
+
+The running script kills its own benchmark child by PID and exits.
+
+The script removes a stale stop token at startup, prints `STOPPED`, and exits
+130. The expf parameter is:
+
+```json
+"stop_file": "/data/local/tmp/filebench.stop"
+```
+
 ## Notes
 
 - Runtime writes to `f2fs_*_folio_order_cap` / `ext4_*_folio_order_cap` only
