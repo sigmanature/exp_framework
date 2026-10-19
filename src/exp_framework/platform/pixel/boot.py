@@ -48,7 +48,10 @@ def repackage_vendor_boot(serial: str, params: List[Dict[str, Any]],
     out_dir = Path(vendor_boot_dir) if vendor_boot_dir else default_archive()
     out_dir.mkdir(parents=True, exist_ok=True)
     names = "_".join(f"{p['param']}{p['expected']}" for p in params)
-    new_img = out_dir / f"vendor_boot_my_{names}.img"
+    # Include the serial: concurrent experiments on different devices used to
+    # write the same path and overwrite each other's vendor_boot image.
+    serial_tag = "".join(c if c.isalnum() else "_" for c in serial)
+    new_img = out_dir / f"vendor_boot_my_{serial_tag}_{names}.img"
 
     archive_file = (Path(archive_dir) if archive_dir
                     else ramdisk_main_archive())
