@@ -59,13 +59,43 @@ def _read_battery_by_type(serial: str) -> Optional[float]:
         return None
 
 
-COOLDOWN_ZONES = {
-    "thermal_zone0": 50.0,   # BIG
-    "thermal_zone1": 55.0,   # MID
-    "thermal_zone2": 60.0,   # LITTLE (small cores, low impact)
-    "thermal_zone3": 55.0,   # G3D (GPU)
-    "thermal_zone26": 40.0,  # battery (zone25 is soc on oriole; do not use it)
-}
+def _zone_by_type(serial: str, type_name: str) -> Optional[str]:
+    """Resolve a thermal zone name by its type file (layout differs on A16/A17)."""
+    out = transport.shell_root(
+        serial,
+        f"grep -l '^{type_name}$' /sys/class/thermal/thermal_zone*/type 2>/dev/null | head -1",
+        timeout_s=10, check=False)
+    path = (out or "").strip().splitlines()[0] if (out or "").strip() else ""
+    return Path(path).parent.name if path else None
+
+
+def _read_thermal_opt(serial: str, zone: Optional[str]) -> Optional[float]:
+    if not zone:
+        return None
+    try:
+        val = _read_thermal_zone(serial, zone)
+    except Exception:
+        return None
+    return val if 0.0 <= val <= 150.0 else None
+
+
+COOLDOWN_TYPES = (
+    ("BIG", 50.0),
+    ("MID", 55.0),
+    ("LITTLE", 60.0),
+    ("G3D", 55.0),
+    ("battery", 40.0),
+)
+
+# Android 16/17 renumber thermal zones between boots. Resolve by type.
+SKIN_SOURCE_TYPES = (
+    ("quiet_therm", "quiet"),
+    ("qi_therm", "qi"),
+    ("usb_pwr_therm2", "usb"),
+    ("disp_therm", "disp"),
+    ("gnss_tcxo_therm", "gnss"),
+    ("battery", "battery"),
+)
 
 
 # VIRTUAL-SKIN 硬冷却阈值：thermal HAL 55°C 关机红线。
@@ -77,8 +107,6 @@ COOLDOWN_ZONES = {
 VIRTUAL_SKIN_SAFE_C = 39.0
 
 
-SKIN_SOURCE_ZONES = ["thermal_zone16", "thermal_zone17", "thermal_zone19",
-                     "thermal_zone20", "thermal_zone22"]
 
 
 PLATEAU_DELTA_C = 1.0        # plateau: delta T <= 1C between samples
@@ -147,19 +175,29 @@ def wait_for_cool_down(
     plateau_samples: int = PLATEAU_SAMPLES,
     stop_event=None,
 ) -> dict:
+    # Android 16/17 renumber thermal zones; resolve cooldown zones by type.
     if zones is None:
-        zones = list(COOLDOWN_ZONES.keys())
-    if max_temps is None:
-        max_temps = dict(COOLDOWN_ZONES)
-    # 皮肤/机身温度（VIRTUAL-SKIN 合成模型，55°C 关机红线）：
-    # ① 合成源 zones 必须采（日志 + 计算输入）
-    # ② 硬冷却判据（abs）：VIRTUAL-SKIN（计算值）≤ VIRTUAL_SKIN_SAFE_C——
-    #    HAL 真判定值是合成值不是单源（R4/R5 热关机时 quiet 仅 43-44.8°C），
-    #    运行阶段过热一次就 shutdown，冷却余量 15°C（55-40）。
-    #    plateau 判据不纳入 VIRTUAL-SKIN（硬冷却只看 abs，用户确认）。
-    for z in SKIN_SOURCE_ZONES:
-        if z not in zones:
-            zones = zones + [z]
+        zones = []
+        resolved = {}
+        for type_name, limit in COOLDOWN_TYPES:
+            z = _zone_by_type(serial, type_name)
+            if z and z not in resolved:
+                zones.append(z)
+                resolved[z] = limit
+        if not zones:
+            raise RuntimeError("no cooldown thermal zones resolved by type")
+        max_temps = resolved
+    elif max_temps is None:
+        max_temps = {}
+
+    # VIRTUAL-SKIN sources are also resolved by type and invalid sensors are
+    # skipped (e.g. disp_therm reads -9C on some A16 boots).
+    skin_zones = []
+    for type_name, alias in SKIN_SOURCE_TYPES:
+        z = _zone_by_type(serial, type_name)
+        if z:
+            skin_zones.append((alias, z))
+
     t0 = time.time()
     stable_abs = 0
     prev_temps = None
@@ -168,43 +206,43 @@ def wait_for_cool_down(
         if stop_event is not None and stop_event.is_set():
             print("[cool_down] aborted by stop signal", flush=True)
             return {z: -1.0 for z in zones}
+
         temps = {}
         for z in zones:
-            temps[z] = _read_thermal_zone(serial, z)
+            val = _read_thermal_opt(serial, z)
+            if val is not None:
+                temps[z] = val
 
-        # A dead/stale battery sensor used to inflate VIRTUAL-QUIET-BATT and
-        # block cooldown forever (seen with the soc zone reading 0.1 C).
-        # Oriole renumbers thermal zones at runtime, so resolve by type.
-        battery = _read_battery_by_type(serial)
+        skin_temps = {}
+        for alias, z in skin_zones:
+            val = _read_thermal_opt(serial, z)
+            if val is not None:
+                skin_temps[alias] = val
+        battery = skin_temps.get("battery")
         if battery is None or not (5.0 <= battery <= 60.0):
             battery = _read_battery_temp(serial)
             if battery is not None:
+                skin_temps["battery"] = battery
                 print(f"[cool_down] battery zone invalid, using dumpsys "
                       f"battery {battery:.1f}°C", flush=True)
-        if battery is not None:
-            temps["thermal_zone26"] = battery
 
         elapsed = time.time() - t0
-        skin = compute_virtual_skin(temps)
-        parts = "  ".join(f"{z.split('_')[-1]}={temps[z]:.1f}°C" for z in zones)
+        skin = compute_virtual_skin(skin_temps)
+        parts = "  ".join(f"{z.split('_')[-1]}={temps[z]:.1f}°C" for z in zones if z in temps)
         if not (skin != skin):
             parts += f"  skin={skin:.1f}°C"
 
-        # Condition 1: absolute thresholds (all zones <= limit) + VIRTUAL-SKIN 硬冷却
-        abs_ok = (all(temps[z] <= max_temps.get(z, 999) for z in zones)
-                  if all(t >= 0 for t in temps.values()) else False)
-        if not (skin != skin):  # NaN 检查：skin 有效时纳入判据
+        # Absolute thresholds only over zones that returned a valid value.
+        abs_ok = bool(temps) and all(
+            temps[z] <= max_temps.get(z, 999.0) for z in temps)
+        if not (skin != skin):
             abs_ok = abs_ok and skin <= VIRTUAL_SKIN_SAFE_C
         stable_abs = stable_abs + 1 if abs_ok else 0
 
-        # Condition 2: plateau（仅日志参考，不再作为达标条件——
-        #   硬冷却只认 abs（含 VIRTUAL-SKIN ≤ 阈值），plateau 达标可能
-        #   绕过 VIRTUAL-SKIN 判据（实测 skin 38.7°C 时 plateau 3/3 早退，
-        #   靠 settle 复查循环兜底但效率差））
         if prev_temps is not None:
-            deltas = [abs(temps[z] - prev_temps[z]) for z in zones]
-            if all(d <= PLATEAU_DELTA_C for d in deltas) and \
-               all(t <= PLATEAU_MAX_C for t in temps.values()):
+            common = [z for z in temps if z in prev_temps]
+            deltas = [abs(temps[z] - prev_temps[z]) for z in common]
+            if deltas and all(d <= PLATEAU_DELTA_C for d in deltas) and                all(t <= PLATEAU_MAX_C for t in temps.values()):
                 plateau_run += 1
             else:
                 plateau_run = 0
@@ -212,13 +250,8 @@ def wait_for_cool_down(
 
         print(f"[cool_down] {parts}  abs={stable_abs}/{plateau_samples} "
               f"plateau={plateau_run}/{plateau_samples}  elapsed={elapsed:.0f}s", flush=True)
-        if any(t < 0 for t in temps.values()):
-            return {z: -1.0 for z in zones}
         if stable_abs >= plateau_samples:
             return temps
-        # 冷却不设超时（max_wait_s=None 无限冷却）：直到达标才继续——
-        # 宁可等，不带着温度跑下一轮（连续实验热累积教训）。
-        # 兜底：stop_event 置位中断、传感器异常(-1)返回。
         if max_wait_s is not None and elapsed >= max_wait_s:
             print(f"[cool_down] timeout after {elapsed:.0f}s", flush=True)
             return temps
