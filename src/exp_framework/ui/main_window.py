@@ -231,6 +231,7 @@ class MainWindow(QMainWindow):
         self._device_warnings: List[str] = []
         self._device_store_stamp: tuple = ()
         self._last_probe = 0.0
+        self._probe_inflight = False
         # 测试目标（传输）：由“测试目标”区域独占，不在配置树里；提交/预览/另存为模板时注入 config.transport
         self._transport_name = ""
         self._transport_settings: Dict[str, Any] = {}
@@ -932,10 +933,13 @@ class MainWindow(QMainWindow):
         """后台探测 adb devices（尊重 adb_bin 设置）。失败保留旧列表并说明原因。"""
         if self._transport_name != "adb":
             return
+        if self._probe_inflight:
+            return
         now = time.monotonic()
         if not manual and now - self._last_probe < 5.0:
             return
         self._last_probe = now
+        self._probe_inflight = True
         settings = dict(self._transport_settings)
         if manual:
             self.statusBar().showMessage("正在探测 adb devices…", 2000)
@@ -947,6 +951,8 @@ class MainWindow(QMainWindow):
                 serials = create_transport("adb", settings).devices()
             except Exception as exc:
                 serials, err = [], f"{type(exc).__name__}: {exc}"
+            finally:
+                self._probe_inflight = False
             self.devices_ready.emit(list(serials), err, manual)
 
         threading.Thread(target=work, daemon=True, name="expf_adb_devices").start()
