@@ -1,14 +1,13 @@
-"""madvise_pagout 实验后端：4K/16K × kcompressd 开关，500MB/轮 × 100 轮/组。
+"""madvise_pagout 实验后端：4K/16K × zram multi-page bypass 的 MADV_PAGEOUT 计时。
 
 框架职责：设备准备编排（ensure_awake）、tasktime/odpm/vmstat 采样、
 信号清理、manifest 归档（sample_config 驱动）。
 本后端职责：锁 max 覆盖、冷却（组参数设置与自检由 runner 通用逻辑承担）、
 绑核 bench 循环、multi_pages 前后快照、收尾等待（kcompressd 稳定双判据）、tsv 产物。
+zram 生命周期（swapoff/reset/disksize/bypass/mkswap/swapon）由 config.zram
+统一管理，本后端不再自己 reset。
 run() 一次调用 `bench --rounds N`，复用 bench 自己的轮间
 `MADV_DONTNEED` 清理；不按框架最外层 round 每轮起一个进程。
-不重启模式：config.precondition.mode=once + restart=false，并设
-backend_config["zram_reset"]=true，由 precondition() 做 swapoff+reset，
-保证切换 bypass 前 zram 是空的。
 
 可选 `backend_config["framework_stop"] = true`：prepare 末尾执行 init 的
 `stop`（停 Android framework），回读 system_server 消失后才进入测试；
@@ -91,43 +90,6 @@ class MadvisePagout(Experiment):
             stop_fields["framework_restore"] = framework_restore
         return {"group": group, "rounds": self.rounds,
                 "pin_cpu": self.pin_cpu, **stop_fields}
-
-    def precondition(self) -> Dict[str, Any]:
-        """不重启模式的干净起点：swapoff + reset zram0，重置多页/单页槽位。
-
-        需要 config.precondition.mode=once/per_round 才会被框架调用；
-        restart 可以为 false。reset 后由 runner 的 sysctl 阶段重新写
-        disksize/bypass 并 swapon。
-        """
-        if not self._zram_reset_enabled():
-            return {}
-        print(f"[{self.serial}] zram_reset: swapoff + reset zram0",
-              file=sys.stderr)
-        transport.shell_root(self.serial, "swapoff /dev/block/zram0",
-                             timeout_s=180, check=False)
-        transport.shell_root(self.serial, "echo 1 > /sys/block/zram0/reset",
-                             timeout_s=30, check=False)
-        size = ""
-        for _ in range(20):
-            size = transport.shell_root(
-                self.serial, "cat /sys/block/zram0/disksize",
-                timeout_s=15, check=False).strip()
-            if size == "0":
-                break
-            time.sleep(0.5)
-        if size != "0":
-            raise RuntimeError(
-                f"zram_reset: disksize={size!r}, expect 0 after reset")
-        print(f"[{self.serial}] zram_reset done: disksize=0",
-              file=sys.stderr)
-        return {"zram_reset": True, "zram_disksize_after_reset": size}
-
-    def _zram_reset_enabled(self) -> bool:
-        val = self._cfg("zram_reset", False)
-        if not isinstance(val, bool):
-            raise RuntimeError(
-                f"zram_reset 必须是 boolean，得到 {val!r}")
-        return val
 
     # ---------------- run ----------------
 

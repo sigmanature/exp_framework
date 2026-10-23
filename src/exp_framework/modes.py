@@ -109,6 +109,9 @@ def describe(cfg: Dict[str, Any]) -> List[str]:
              f"rounds: {resolve_rounds(glob)}  precondition: {resolve_precondition_mode(glob) or '无'}",
              f"sysctl_nodes: {len(glob.get('sysctl_nodes') or [])} 项  "
              f"boot_params: {len(glob.get('boot_params') or [])} 项"]
+    if glob.get("zram"):
+        lines.append("zram: {" + ", ".join(
+            f"{k}={_brief(v)}" for k, v in glob["zram"].items()) + "}")
     merged = resolve_sample_config(cfg.get("sample_config"))
     if not merged["enabled"]:
         lines.append("采样: 总开关关闭（sample_config.enabled=false），整轮不采样")
@@ -212,6 +215,36 @@ def run_check(path: str, serial: Optional[str]) -> int:
         ok, n = _print_results("  汇总", sysctl_util.check(glob))
         bad, total = bad + n - ok, total + n
 
+    zcfg = glob.get("zram")
+    if zcfg:
+        print("\n[zram]")
+        try:
+            from exp_framework.utils import zram as zram_util
+            st = zram_util.inspect(serial, zcfg)
+            checks = [
+                ("disksize", str(int(zcfg["disksize"])), st["disksize"]),
+                ("swap", "yes", "yes" if st["swap_active"] else "no"),
+            ]
+            if zcfg.get("comp_algorithm") is not None:
+                checks.append(("comp_algorithm", str(zcfg["comp_algorithm"]),
+                               st["comp_algorithm"]))
+            if "multi_pages_bypass" in zcfg:
+                want = zcfg["multi_pages_bypass"]
+                want = ("1" if want else "0") if isinstance(want, bool) else str(want)
+                checks.append(("multi_pages_bypass", want,
+                               st["multi_pages_bypass"] or ""))
+            for name, want, got in checks:
+                ok = want == got
+                print(f"  {name:<24s} = {got!r:<30s} "
+                      f"[{'OK' if ok else 'DIFF(期望=' + want + ')'}]")
+                total += 1
+                if not ok:
+                    bad += 1
+        except Exception as exc:
+            _err(f"  zram 读取失败: {exc}")
+            total += 1
+            bad += 1
+
     bp = glob.get("boot_params") or []
     print(f"\n[boot_params] {len(bp)} 项")
     if bp:
@@ -294,15 +327,30 @@ def run_apply(path: str, serial: Optional[str], boot_params: bool = False) -> in
     glob = _with_serial(cfg, serial)
     nodes = glob.get("sysctl_nodes") or []
     bp = glob.get("boot_params") or []
+    zcfg = glob.get("zram")
     print(f"apply  {path}  设备 {serial}  平台 {pname}")
     print(f"  将处理: boot_params {len(bp)} 项（{'执行' if boot_params else '不处理，加 --boot-params 才执行'}）；"
-          f"sysctl_nodes {len(nodes)} 项（写入并回读）")
+          f"zram {'1 块' if zcfg else '无'}；sysctl_nodes {len(nodes)} 项（写入并回读）")
     bad = total = 0
     if boot_params and bp:
         print("\n[boot_params]（由平台决定怎么处理；pixel 不匹配会重打包/刷机/重启）")
         platform = _make_platform(cfg, serial, glob)
         ok, n = _print_results("  汇总", platform.apply_boot_params(bp))
         bad, total = bad + n - ok, total + n
+    if zcfg:
+        print("\n[zram] swapoff/reset/disksize/bypass/mkswap/swapon")
+        try:
+            from exp_framework.utils import zram as zram_util
+            st = zram_util.apply(serial, zcfg)
+            print(f"  {st['device']}: disksize={st['disksize']} "
+                  f"alg={st['comp_algorithm']!r} "
+                  f"bypass={st['multi_pages_bypass']!r} "
+                  f"swap={st['swap_active']} reset={st['reset']}")
+            total += 1
+        except Exception as exc:
+            _err(f"  zram 设置失败: {exc}")
+            bad += 1
+            total += 1
     print(f"\n[sysctl_nodes] 写入并回读 {len(nodes)} 项")
     if nodes:
         ok, n = _print_results("  汇总", sysctl_util.apply(glob, _make_platform(cfg, serial, glob)))
@@ -319,7 +367,8 @@ def sample_config_for(cfg: Dict[str, Any], serial: str,
     new = copy.deepcopy(cfg)
     c = new["config"]
     c["backend"] = {"name": "idle", "config": {"duration_s": duration_s} if duration_s else {}}
-    for k in ("sysctl_nodes", "boot_params", "precondition", "platform", "rounds"):
+    for k in ("sysctl_nodes", "boot_params", "precondition", "platform",
+              "rounds", "zram"):
         c.pop(k, None)
     ctx = c.setdefault("exp_ctx", {})
     ctx["serial"] = serial

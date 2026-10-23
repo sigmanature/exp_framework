@@ -39,8 +39,10 @@ _RUNTIME_KEYS = ("start_host_ts", "end_host_ts", "status", "packages_resolved", 
 
 
 # config 层与 exp_ctx 层的合法键。同样的道理：未知键以前被静默忽略（拼错 `sysctl_node` 实验照跑、什么都没设）。
-CONFIG_KEYS = ("exp_ctx", "backend", "platform", "transport", "sysctl_nodes", "boot_params", "precondition", "rounds")
+CONFIG_KEYS = ("exp_ctx", "backend", "platform", "transport", "sysctl_nodes", "boot_params", "precondition", "rounds", "zram")
 EXP_CTX_KEYS = ("exp_name", "platform", "serial")
+ZRAM_KEYS = ("device", "disksize", "comp_algorithm", "multi_pages_bypass",
+             "swap_priority", "reset")
 _DEAD_CONFIG_KEYS = {
     "counters": "没有任何代码读 config.counters（采样的 counters 在 sample_config.counters）",
     "interval_s": "没有任何代码读 config.interval_s（采样间隔在 sample_config.cycle_sample.interval_s 与各采样器的 interval_s）",
@@ -61,6 +63,47 @@ def _unknown_key_errors(obj: Dict[str, Any], allowed: Sequence[str], where: str,
         hint = difflib.get_close_matches(str(k), list(allowed), n=1)
         errs.append(f"{where}: 未知键 {k!r}" + (f"（是不是 {hint[0]!r}？）" if hint else "")
                     + f"；允许: {list(allowed)}")
+    return errs
+
+
+def _zram_errors(zram: Any, nodes: Sequence[Dict[str, Any]]) -> List[str]:
+    """config.zram 形状校验，并禁止和旧 sysctl_nodes 里的 zram 节点混用。"""
+    if zram is None:
+        return []
+    if not isinstance(zram, dict):
+        return [f"config.zram 必须是对象，得到 {zram!r}"]
+    errs = _unknown_key_errors(zram, ZRAM_KEYS, "config.zram")
+    dev = zram.get("device", "zram0")
+    if not isinstance(dev, str) or not dev.startswith("zram") or \
+            not dev[4:].isdigit():
+        errs.append(f"config.zram.device 必须是 zramN，得到 {dev!r}")
+    try:
+        if int(str(zram.get("disksize"))) <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        errs.append("config.zram.disksize 必须是正整数")
+    alg = zram.get("comp_algorithm")
+    if alg is not None and (not isinstance(alg, str) or not alg.strip()):
+        errs.append("config.zram.comp_algorithm 必须是非空字符串")
+    if "multi_pages_bypass" in zram:
+        byp = zram["multi_pages_bypass"]
+        if not (isinstance(byp, bool) or
+                (isinstance(byp, int) and byp in (0, 1))):
+            errs.append(
+                "config.zram.multi_pages_bypass 必须是 0/1 或 boolean")
+    prio = zram.get("swap_priority", 100)
+    if not isinstance(prio, int):
+        errs.append("config.zram.swap_priority 必须是整数")
+    reset = zram.get("reset", "auto")
+    if reset not in ("always", "auto", "never"):
+        errs.append(
+            f"config.zram.reset 必须是 always/auto/never，得到 {reset!r}")
+    bad_nodes = [str(n.get("path")) for n in nodes or []
+                 if "zram" in str(n.get("path", ""))]
+    if bad_nodes:
+        errs.append(
+            "config.zram 与 sysctl_nodes 里的 zram 节点冲突："
+            f"zram 统一由 config.zram 管理，请从 sysctl_nodes 删除 {bad_nodes}")
     return errs
 
 
@@ -98,6 +141,7 @@ def validate_config(cfg: Dict[str, Any]) -> None:
     _check_top_level_keys(cfg)
     conf = cfg["config"]
     shape_errs = _unknown_key_errors(conf, CONFIG_KEYS, "config", special=_DEAD_CONFIG_KEYS)
+    shape_errs += _zram_errors(conf.get("zram"), conf.get("sysctl_nodes") or [])
 
     # 注册表由 import 副作用填充；放在函数内以避免 CLI 无谓地提前加载后端模块。
     import exp_framework.backend  # noqa: F401

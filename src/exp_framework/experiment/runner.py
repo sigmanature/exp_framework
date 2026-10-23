@@ -67,6 +67,15 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _apply_zram(serial: str, global_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """config.zram 生命周期（唯一 zram 所有者；未配置则 noop）。"""
+    zcfg = global_cfg.get("zram")
+    if not zcfg:
+        return {}
+    from exp_framework.utils import zram as zram_util
+    return {"zram": zram_util.apply(serial, zcfg)}
+
+
 def _apply_sysctl_verify(serial: str, global_cfg: Dict[str, Any], platform: Any = None) -> None:
     """框架级内核参数设置+自检（所有后端通用；配置未要求则 noop）。
 
@@ -177,7 +186,13 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
         pre_result = backend.precondition() or {}
         manifest.update(pre_result)
 
-    # 4) sysctl 自检：打碎会临时改 kfragd 等参数，采样前必须恢复并自检。
+    # 4) zram 生命周期（swapoff/reset/disksize/bypass/mkswap/swapon）：
+    #    config.zram 是唯一所有者，必须在普通 sysctl 和采样之前一次完成。
+    zram_fields = _apply_zram(serial, global_cfg)
+    if zram_fields:
+        manifest.update(zram_fields)
+
+    # 5) sysctl 自检：打碎会临时改 kfragd 等参数，采样前必须恢复并自检。
     _apply_sysctl_verify(serial, global_cfg, platform)
     _check_stop(stop_event, serial, "post-sysctl")
 

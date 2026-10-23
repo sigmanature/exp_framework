@@ -148,23 +148,6 @@ class FrameworkStopTest(unittest.TestCase):
             self._prepare(framework_stop=True, framework_restore="no")
         self.assertNotIn("stop", self.dev.cmds)
 
-    def test_precondition_zram_reset(self):
-        self.exp.backend_config["zram_reset"] = True
-        meta = self.exp.precondition()
-        self.assertTrue(meta["zram_reset"])
-        self.assertEqual(meta["zram_disksize_after_reset"], "0")
-        self.assertIn("swapoff /dev/block/zram0", self.dev.cmds)
-        self.assertIn("echo 1 > /sys/block/zram0/reset", self.dev.cmds)
-
-    def test_precondition_zram_reset_default_off(self):
-        self.assertEqual(self.exp.precondition(), {})
-        self.assertNotIn("swapoff /dev/block/zram0", self.dev.cmds)
-
-    def test_zram_reset_must_be_boolean(self):
-        self.exp.backend_config["zram_reset"] = "yes"
-        with self.assertRaises(RuntimeError):
-            self.exp.precondition()
-
     def test_run_uses_one_bench_process_with_internal_rounds(self):
         self.exp.group = "16k_singlepage"
         self.exp.rounds = 3
