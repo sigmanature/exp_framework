@@ -227,6 +227,7 @@ class MainWindow(QMainWindow):
         self._tpl_mtime: Optional[float] = None
         # 设备候选：在线（adb devices）+ 历史（run_cursor / 归档）。只读，写队列仍只走 exp_lock。
         self._device_records: List[dl.DeviceRecord] = []
+        self._live_info: List[Dict[str, Any]] = []
         self._live_serials: List[str] = []
         self._device_warnings: List[str] = []
         self._device_store_stamp: tuple = ()
@@ -522,6 +523,7 @@ class MainWindow(QMainWindow):
         self.audit_panel.open_path_requested.connect(self._open_path)
         self.serial_combo.currentTextChanged.connect(self._toolbar_changed)
         self.serial_combo.refresh_requested.connect(self._on_device_dropdown_opened)
+        self.serial_combo.device_committed.connect(self._on_device_committed)
         self.platform_combo.currentTextChanged.connect(self._toolbar_changed)
         self.exp_name_edit.textChanged.connect(self._toolbar_changed)
         self.out_edit.editingFinished.connect(lambda: self.settings.setValue(
@@ -709,6 +711,13 @@ class MainWindow(QMainWindow):
         if not platform_key:
             QMessageBox.critical(self, "无法入队", "平台为空：请在工具栏选择平台（pixel / cvd）")
             return
+        hint = self._device_platform_hint(serial)
+        if hint and hint != platform_key:
+            QMessageBox.critical(
+                self, "设备与平台不匹配",
+                f"{serial} 的设备信息显示它属于 {hint} 平台，但当前选的是 {platform_key}。\n"
+                f"请切换平台，或换一台设备。")
+            return
         from exp_framework.cli import _write_spec  # 复用 CLI 的 spec 落盘
         exp_id = (f"{sanitize_name(self.exp_name_edit.text().strip())}_"
                   f"{time.strftime('%Y%m%d_%H%M%S')}")
@@ -847,8 +856,10 @@ class MainWindow(QMainWindow):
         self.target_strip.show_result(None, "")
         hint = tl.device_hint(name)
         self.serial_combo.lineEdit().setPlaceholderText(hint.placeholder)
-        self.serial_combo.setToolTip(
-            hint.tooltip + "\n下拉里：绿点 = 当前探测到的设备；灰圈 = 历史上用过的设备（来自 run_cursor，只读）")
+        tip = hint.tooltip + "\n下拉里：绿点 = 当前探测到的设备；灰圈 = 历史上用过的设备（来自 run_cursor，只读）"
+        if name == "ssh":
+            tip += "\nSSH 无法枚举设备：灰圈只表示历史用过，连通性请点「测试连接」"
+        self.serial_combo.setToolTip(tip)
         self._refresh_action.setVisible(hint.show_refresh)
         self.serial_combo.setEnabled(True)          # 先恢复可编辑，切换候选时才读得到旧文本
         self._apply_device_candidates()             # 换传输 → 候选跟着换，记住各传输上次的设备
@@ -887,7 +898,8 @@ class MainWindow(QMainWindow):
         self._set_transport(name, keep, explicit=True)
 
     def _on_platform_changed(self, platform: str) -> None:
-        """平台变了；传输还没被用户明确选过时，传输跟着新平台的默认走。"""
+        """平台变了：先把设备候选收窄到该平台，再决定传输是否跟着平台默认走。"""
+        self._sync_device_with_platform()
         if self._transport_explicit:
             return
         dt = tl.default_transport(platform.strip())
@@ -916,12 +928,69 @@ class MainWindow(QMainWindow):
     # ---------------- 设备候选（在线 + 历史） ----------------
 
     def _apply_device_candidates(self) -> None:
-        """把当前传输的候选喂给设备下拉：在线（adb 探测）在前，历史按最近使用排。"""
-        live = self._live_serials if self._transport_name == "adb" else []
+        """把当前传输的候选喂给设备下拉：在线（adb 探测）在前，历史按最近使用排；平台能判就过滤。"""
+        live = self._live_info if self._transport_name == "adb" else []
         exclude = () if self._transport_name == "local" else ("local",)   # `local` 是 local 传输的固定标识
         picked = dl.choices(self._device_records, self._transport_name,
-                            live=live, exclude=exclude)
+                            live=live, exclude=exclude,
+                            platform=self.platform_combo.currentText().strip())
         self.serial_combo.set_candidates(self._transport_name, picked)
+
+    def _device_platform_hint(self, serial: str) -> str:
+        """当前设备的平台推断；判不了返回空。"""
+        serial = str(serial or "").strip()
+        if not serial:
+            return ""
+        rec = next((r for r in self._device_records if r.device == serial), None)
+        live = next((i for i in self._live_info
+                     if str(i.get("serial") or "") == serial), None) if self._transport_name == "adb" else None
+        hint, _source = dl.platform_hint(
+            serial, self._transport_name, rec.platforms if rec else (),
+            product=str((live or {}).get("product") or ""),
+            model=str((live or {}).get("model") or ""))
+        return hint
+
+    def _sync_device_with_platform(self) -> None:
+        """平台变了：当前设备若“确定属于别的平台”就换掉；判不了/unknown 保留给用户。"""
+        if self._transport_name == "local" or not self.serial_combo.isEnabled():
+            return
+        self._apply_device_candidates()
+        cur = self.serial_combo.currentText().strip()
+        platform = self.platform_combo.currentText().strip()
+        hint = self._device_platform_hint(cur)
+        if not cur or not platform or not hint or hint == platform:
+            return
+        picked = self.serial_combo.choices()
+        matching = [c for c in picked
+                    if c.platform_hint == platform or platform in c.platforms]
+        self.serial_combo.setCurrentText(matching[0].serial if matching else "")
+        if matching:
+            self.statusBar().showMessage(
+                f"平台 {platform} 只能配 {hint} 设备；已切换到 {matching[0].serial}", 6000)
+        else:
+            self.statusBar().showMessage(
+                f"当前没有匹配 {platform} 的设备（{cur} 属于 {hint}），请连接设备或手输地址", 8000)
+
+    def _on_device_committed(self, serial: str) -> None:
+        """用户明确选了设备/手输回车：能判断平台就跟着切，判不了保留并提示用户。"""
+        serial = str(serial or "").strip()
+        if not serial or self._transport_name == "local":
+            return
+        hint = self._device_platform_hint(serial)
+        platform = self.platform_combo.currentText().strip()
+        if not hint:
+            self.statusBar().showMessage(
+                f"无法从设备信息判断平台（{serial}），保留 {platform or '未选'}，请自行确认", 6000)
+            return
+        if hint == platform:
+            return
+        if self._transport_name not in tl.platform_transports(hint):
+            self.statusBar().showMessage(
+                f"{serial} 推断为 {hint} 平台，但 {hint} 不支持 {self._transport_name} 传输", 8000)
+            return
+        self.platform_combo.setCurrentText(hint)
+        self.statusBar().showMessage(
+            f"{serial} 推断为 {hint} 平台，已从 {platform or '未选'} 切换", 6000)
 
     @staticmethod
     def _device_store_stamp_now() -> tuple:
@@ -963,7 +1032,7 @@ class MainWindow(QMainWindow):
         self._probe_devices_async(manual=True)
 
     def _probe_devices_async(self, manual: bool = False) -> None:
-        """后台探测 adb devices（尊重 adb_bin 设置）。失败保留旧列表并说明原因。"""
+        """后台探测 adb（`devices -l`，带 product/model）。失败保留旧列表并说明原因。"""
         if self._transport_name != "adb":
             return
         if self._probe_inflight:
@@ -975,24 +1044,34 @@ class MainWindow(QMainWindow):
         self._probe_inflight = True
         settings = dict(self._transport_settings)
         if manual:
-            self.statusBar().showMessage("正在探测 adb devices…", 2000)
+            self.statusBar().showMessage("正在探测 adb 设备（含 product/model）…", 2000)
 
         def work():
             err = ""
             try:
                 from exp_framework.transport import create_transport
-                serials = create_transport("adb", settings).devices()
+                t = create_transport("adb", settings)
+                try:
+                    infos = t.device_info()
+                except Exception:              # 老 adb / -l 不支持：退回只有序列号
+                    infos = t.devices()
             except Exception as exc:
-                serials, err = [], f"{type(exc).__name__}: {exc}"
+                infos, err = [], f"{type(exc).__name__}: {exc}"
             finally:
                 self._probe_inflight = False
-            self.devices_ready.emit(list(serials), err, manual)
+            self.devices_ready.emit(list(infos), err, manual)
 
         threading.Thread(target=work, daemon=True, name="expf_adb_devices").start()
 
-    def _on_devices(self, serials: List[str], error: str, manual: bool) -> None:
+    def _on_devices(self, items: List[Any], error: str, manual: bool) -> None:
         if not error:
-            self._live_serials = [str(s).strip() for s in serials if str(s).strip()]
+            infos = []
+            for item in items:
+                info = dict(item) if isinstance(item, dict) else {"serial": str(item)}
+                if str(info.get("serial") or "").strip():
+                    infos.append(info)
+            self._live_info = infos
+            self._live_serials = [str(i.get("serial") or "").strip() for i in infos]
             self._apply_device_candidates()
         if error:
             self.statusBar().showMessage(f"adb devices 失败（保留旧列表）：{error}", 10000)

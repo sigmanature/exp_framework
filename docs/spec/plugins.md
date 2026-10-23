@@ -33,6 +33,9 @@ from exp_framework.experiment.platform import Platform, register_platform
 @register_platform("myboard")
 class MyBoard(Platform):
     description = "一句话说明"
+    # 可选：`adb devices -l` 的 product 代号（如 oriole）→ 这个平台。
+    # UI 用它把设备与平台对上；不声明 = 不参与自动识别（用户自己选平台）。
+    device_products = ("myboard", "myboard_pro")
     params = {
         "serial_port": {"type": "string", "required": True, "description": "串口设备，如 /dev/ttyUSB0"},
         "boot_timeout_s": 120,                  # 简写：默认值 120，类型 integer

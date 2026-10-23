@@ -62,6 +62,9 @@ class Platform(Declared, ABC):
     # 支持哪几种传输（框架内置 adb / ssh / local，也可以是插件传输）；第一个是默认。用户在配置里
     # `config.transport: {"name": ...}` 选；不写就用默认。没声明的第三方旧平台按 adb，与此前的行为一致。
     transports: Tuple[str, ...] = ("adb",)
+    # 该平台在 `adb devices -l` 里的 product（设备代号，如 oriole / cvd）。
+    # UI 用它把“设备”与“平台”对上；不声明 = 不参与自动识别（用户自己选）。
+    device_products: Tuple[str, ...] = ()
     # 目标系统（"android" / "linux" …）：采样器/后端用 requires_os 声明自己需要什么系统，不匹配在校验阶段就报错
     target_os: str = "android"
     # precondition.restart 是否可用；声明 True 的平台必须实现 reboot_device_and_wait()

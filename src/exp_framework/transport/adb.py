@@ -142,6 +142,25 @@ class AdbTransport(Transport):
         return run_command(self.base(serial) + ["pull", remote, str(local)], timeout_s=timeout_s, check=False,
                            stop_event=stop_event)
 
+    def device_info(self) -> List[Dict[str, str]]:
+        """`adb devices -l` 的结构化结果：每台在线设备一个 dict（serial/state/product/model/device/usb/…）。
+
+        UI 用 product（设备代号，如 oriole / unknown_board / cvd）判断平台，不用序列号或 model 猜。
+        """
+        cp = run_command([self.cfg["adb_bin"], "devices", "-l"], timeout_s=20, check=True)
+        out: List[Dict[str, str]] = []
+        for line in cp.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 2 or parts[1] != "device":
+                continue
+            info: Dict[str, str] = {"serial": parts[0], "state": parts[1]}
+            for tok in parts[2:]:
+                key, sep, value = tok.partition(":")
+                if sep:
+                    info[key] = value
+            out.append(info)
+        return out
+
     def devices(self) -> List[str]:
         cp = run_command([self.cfg["adb_bin"], "devices"], timeout_s=20, check=True)
         serials: List[str] = []

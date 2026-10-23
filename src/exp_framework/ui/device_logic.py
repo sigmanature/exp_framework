@@ -13,12 +13,21 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from exp_framework.ui import target_logic as tl
+
+# 能从设备标识本身确定的结构性规则（判不了就留空，交给用户）：
+#   - adb 的 127.0.0.1/localhost/::1:端口 = 本机 adb proxy，内置平台里只有 cvd 这么做
+#     （仅当拿不到 `adb devices -l` 的 product 时兜底）
+#   - ssh 的 user@host = linux；local 传输 = linux
+# pixel/cvd 的判定走平台自己声明的 `device_products`（product 字段，如 oriole/unknown_board），
+# 不拿序列号或 model 猜。
+_LOOPBACK_ADB_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|::1):\d+$", re.IGNORECASE)
 
 # 从 config_path 里解析出的传输名缓存：(路径 → (mtime, 传输名))。
 # 队列里几百个 run 往往指向同一批小 spec；按 mtime 失效，避免每次下拉都读盘。
@@ -53,13 +62,26 @@ class DeviceChoice:
     runs: int = 0
     last_ts: str = ""
     last_state: str = ""
+    # 在线设备从 `adb devices -l` 拿到的信息；离线设备为空
+    product: str = ""
+    model: str = ""
+    # 平台推断：hint 为空 = 判不了（用户自己负责）；source ∈ product/history/loopback/ssh/local
+    platform_hint: str = ""
+    platform_source: str = ""
 
     @property
     def detail(self) -> str:
-        """一行说明（tooltip 用）：在线/历史、平台、传输、次数、最近时间。"""
-        parts: List[str] = ["在线（已探测到）" if self.online else "历史设备"]
+        """一行说明（tooltip 用）：在线/历史、型号、平台、传输、次数、最近时间。"""
+        parts: List[str] = ["在线（已探测到）" if self.online else "历史设备（未探测在线）"]
+        identity = " · ".join(x for x in (self.model, self.product) if x)
+        if identity:
+            parts.append(identity)
         if self.platforms:
             parts.append("平台 " + "/".join(self.platforms))
+        elif self.platform_hint:
+            parts.append("平台 " + self.platform_hint + "（按 product 推断）")
+        elif self.platform_source == "product" and self.product:
+            parts.append(f"平台未识别（product {self.product}）")
         if self.transports:
             parts.append("传输 " + "/".join(self.transports))
         if self.runs:
@@ -197,37 +219,98 @@ def record_matches(record: DeviceRecord, transport_name: str) -> bool:
     return any(_platform_supports(p, transport_name) for p in record.platforms)
 
 
+def platform_hint(device: str, transport_name: str, known: Iterable[str] = (), *,
+                  product: str = "", model: str = "") -> Tuple[str, str]:
+    """(平台, 依据)。判不了返回 ("", "")——调用方不要替用户做决定。
+
+    adb 的平台只认 `adb devices -l` 的 product（查平台声明的 device_products）：
+    oriole→pixel、cvd→cvd；unknown_board/private_device 这种没声明的 product 判不了。
+    拿不到 product 的离线设备才退回历史；连历史也没有时，loopback 地址兜底 cvd。
+    product 能拿到但不匹配任何平台（小米等）时**不**用序列号/历史去猜，交给用户。
+    """
+    device = str(device or "").strip()
+    if not device:
+        return "", ""
+    known_list = tuple(str(p) for p in known if p)
+    if transport_name == "adb":
+        if product:
+            mapped = tl.platform_for_product(product)
+            return (mapped, "product") if mapped else ("", "product")
+        if _LOOPBACK_ADB_RE.match(device) and _platform_supports("cvd", "adb"):
+            return "cvd", "loopback"
+        if len(set(known_list)) == 1:
+            return known_list[0], "history"
+        return "", ""
+    if transport_name == "ssh":
+        if len(set(known_list)) == 1:
+            return known_list[0], "history"
+        return ("linux", "ssh") if _platform_supports("linux", "ssh") else ("", "")
+    if transport_name == "local":
+        return ("linux", "local") if _platform_supports("linux", "local") else ("", "")
+    return "", ""
+
+
+def _matches_platform(platform: str, hint: str, source: str, known: Tuple[str, ...]) -> bool:
+    """候选是否属于当前平台。判不了（hint 空且无历史）时保留，由用户决定。"""
+    if not platform:
+        return True
+    if hint:
+        return hint == platform
+    if source == "product":
+        return True                     # product 已知但不匹配平台：unknown，不能替用户排除
+    if known:
+        return platform in known
+    return True
+
+
 def choices(records: Sequence[DeviceRecord], transport_name: str, *,
-            live: Sequence[str] = (), exclude: Iterable[str] = ()) -> List[DeviceChoice]:
+            live: Sequence[Any] = (), exclude: Iterable[str] = (),
+            platform: str = "") -> List[DeviceChoice]:
     """合并“在线”和“历史”：在线按探测顺序在前，历史按最近使用时间倒序。
 
-    exclude 用于排除不属于该传输的固定标识（如 ssh 列表里的 `local`——那是 local 传输的设备名）。
+    live 的元素可以是 serial 字符串，也可以是 `adb devices -l` 的结构化 dict。
+    platform 非空时只保留“能确定属于该平台”的候选；unknown 一律保留。
+    exclude 用于排除不属于该传输的固定标识（如 ssh 列表里的 `local`）。
     """
     excluded = {str(x) for x in exclude}
     by_device = {r.device: r for r in records if r.device not in excluded}
     out: List[DeviceChoice] = []
     seen = set()
-    for serial in live:
-        serial = str(serial).strip()
+    for item in live:
+        meta = dict(item) if isinstance(item, dict) else {"serial": str(item)}
+        serial = str(meta.get("serial") or "").strip()
         if not serial or serial in seen:
             continue
-        seen.add(serial)
         rec = by_device.get(serial)
+        known = rec.platforms if rec else ()
+        hint, source = platform_hint(serial, transport_name, known,
+                                     product=str(meta.get("product") or ""),
+                                     model=str(meta.get("model") or ""))
+        if not _matches_platform(platform, hint, source, known):
+            continue
+        seen.add(serial)
         out.append(DeviceChoice(serial=serial, online=True,
-                                platforms=rec.platforms if rec else (),
+                                platforms=known,
                                 transports=rec.transports if rec else (),
                                 runs=rec.runs if rec else 0,
                                 last_ts=rec.last_ts if rec else "",
-                                last_state=rec.last_state if rec else ""))
+                                last_state=rec.last_state if rec else "",
+                                product=str(meta.get("product") or ""),
+                                model=str(meta.get("model") or ""),
+                                platform_hint=hint, platform_source=source))
     for rec in records:
         if rec.device in seen or rec.device in excluded:
             continue
         if not record_matches(rec, transport_name):
             continue
+        hint, source = platform_hint(rec.device, transport_name, rec.platforms)
+        if not _matches_platform(platform, hint, source, rec.platforms):
+            continue
         seen.add(rec.device)
         out.append(DeviceChoice(serial=rec.device, online=False, platforms=rec.platforms,
                                 transports=rec.transports, runs=rec.runs,
-                                last_ts=rec.last_ts, last_state=rec.last_state))
+                                last_ts=rec.last_ts, last_state=rec.last_state,
+                                platform_hint=hint, platform_source=source))
     return out
 
 

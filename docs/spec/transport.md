@@ -26,8 +26,17 @@
 
 `expf ui` 顶部的“设备”是可编辑下拉，候选来自两处（只读，不改队列）：
 
-- **绿点 / 在线**：当前 `adb devices` 探测到的设备（打开窗口、点 ⟳、展开下拉时自动探测；遵守 `adb_bin` 设置）；
+- **绿点 / 在线**：当前 `adb devices -l` 探测到的设备（打开窗口、点 ⟳、展开下拉时自动探测；遵守 `adb_bin` 设置）；
+  tooltip 会显示 `model · product`（如 `Pixel_6 · oriole`、`PRIVATE_MODEL · unknown_board`）。
 - **灰圈 / 历史**：`~/.worklog/run_cursor.json` 与 `run_cursor_history.json` 里用过的设备标识。
+
+平台识别看 `product`（设备代号），不看序列号或 model：每个平台用 `device_products` 声明自己的 product，
+`pixel` 声明 `oriole/raven/…`，`cvd` 声明 `cvd/aosp_cf_x86_64_phone/…`。在线设备按
+`adb devices -l` 的 product 查表；离线设备用历史里的平台。**不在任何平台声明里的 product（例如小米 `unknown_board`、
+`private_device`）就是 unknown**：列表里保留、不自动切平台、入队也不拦，由用户自己负责。
+
+切换平台时，确定属于别的平台的设备会被换掉/清空；点选设备或手输回车时，能判断平台就跟着切，判不了只提示。
+SSH 没有设备枚举，灰圈只表示历史用过，连通性请点「测试连接」。
 
 历史按每次 run 的 `config_path` 读 `config.transport.name` 归类，所以 linux 平台下 ssh 主机和 `local` 不会混在一起；
 读不到 spec 时才退回“平台支持哪些传输”的判断。换传输会记住各传输上次使用的设备（adb 序列号不会带进 `user@host` 输入框），

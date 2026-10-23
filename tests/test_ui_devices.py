@@ -83,7 +83,7 @@ class CollectTest(unittest.TestCase):
         records = self.records()
         ssh = dl.choices(records, "ssh")
         self.assertEqual([c.serial for c in ssh], ["u@h"])
-        self.assertEqual(ssh[0].detail.split(" · ")[0], "历史设备")
+        self.assertTrue(ssh[0].detail.startswith("历史设备"))
         adb = dl.choices(records, "adb")
         self.assertEqual([c.serial for c in adb], ["S1", "127.0.0.1:16533", "S2"])
 
@@ -113,6 +113,47 @@ class CollectTest(unittest.TestCase):
             records, warnings = dl.load()
         self.assertEqual([r.device for r in records], ["S2"])
         self.assertTrue(any("坏文件" in w for w in warnings), warnings)
+
+
+class PlatformHintTest(unittest.TestCase):
+    def test_product_maps_to_the_platforms_own_declaration(self):
+        self.assertEqual(dl.platform_hint("SER", "adb", product="oriole"), ("pixel", "product"))
+        self.assertEqual(dl.platform_hint("SER", "adb", product="cvd"),
+                         ("cvd", "product"))
+        self.assertEqual(dl.platform_hint("SER", "adb", product="aosp_cf_x86_64_phone"),
+                         ("cvd", "product"))
+
+    def test_a_xiaomi_product_is_unknown_and_is_not_forced_into_pixel(self):
+        self.assertEqual(dl.platform_hint("403f5533", "adb", product="unknown_board"), ("", "product"))
+        self.assertEqual(dl.platform_hint("d9d5f9e1", "adb", product="private_device"), ("", "product"))
+
+    def test_without_product_only_loopback_or_history_can_decide(self):
+        self.assertEqual(dl.platform_hint("127.0.0.1:16533", "adb"), ("cvd", "loopback"))
+        self.assertEqual(dl.platform_hint("SER", "adb", ("pixel",)), ("pixel", "history"))
+        self.assertEqual(dl.platform_hint("SER", "adb"), ("", ""))
+
+    def test_ssh_and_local_are_structural(self):
+        self.assertEqual(dl.platform_hint("u@h", "ssh"), ("linux", "ssh"))
+        self.assertEqual(dl.platform_hint("local", "local"), ("linux", "local"))
+
+    def test_choices_filter_by_platform_but_keep_unknown_devices(self):
+        records = [dl.DeviceRecord("P", ("pixel",), ("adb",), 1)]
+        live = [{"serial": "P2", "product": "oriole"},
+                {"serial": "C", "product": "cvd"},
+                {"serial": "X", "product": "unknown_board"}]
+        pixel = dl.choices(records, "adb", live=live, platform="pixel")
+        self.assertEqual([c.serial for c in pixel], ["P2", "X", "P"],
+                         "pixel 设备保留，cvd 排除，小米未知保留")
+        cuttle = dl.choices(records, "adb", live=live, platform="cvd")
+        self.assertEqual([c.serial for c in cuttle], ["C", "X"])
+        xiaomi = next(c for c in pixel if c.serial == "X")
+        self.assertEqual((xiaomi.platform_hint, xiaomi.product), ("", "unknown_board"))
+
+    def test_offline_history_is_still_filtered_by_its_recorded_platform(self):
+        records = [dl.DeviceRecord("P", ("pixel",), ("adb",), 1),
+                   dl.DeviceRecord("C", ("cvd",), ("adb",), 1)]
+        self.assertEqual([c.serial for c in dl.choices(records, "adb", platform="pixel")], ["P"])
+        self.assertEqual([c.serial for c in dl.choices(records, "adb", platform="cvd")], ["C"])
 
 
 class TransportOfSpecTest(unittest.TestCase):
@@ -233,6 +274,43 @@ class MainWindowDeviceTest(unittest.TestCase):
         self.win.serial_combo.setCurrentText("TYPED")
         self.win._on_devices(["LIVE1"], "", False)
         self.assertEqual(self.win.serial_combo.currentText(), "TYPED")
+
+    def test_platform_change_replaces_a_known_mismatched_device_and_keeps_unknown(self):
+        live = [{"serial": "P1", "product": "oriole", "model": "Pixel_6"},
+                {"serial": "C1", "product": "cvd", "model": "Cuttlefish"},
+                {"serial": "X1", "product": "unknown_board", "model": "PRIVATE_MODEL"}]
+        self.win._on_devices(live, "", False)
+        self.assertEqual(self.win.serial_combo.currentText(), "P1")
+        self.win.platform_combo.setCurrentText("cvd")
+        self.app.processEvents()
+        self.assertEqual(self.win.serial_combo.currentText(), "C1",
+                         "cvd 平台不能留着 Pixel 序列号")
+        self.assertEqual([self.win.serial_combo.itemText(i)
+                          for i in range(self.win.serial_combo.count())], ["C1", "X1"],
+                         "小米 product 判不了，保留给用户")
+        self.win.platform_combo.setCurrentText("pixel")
+        self.app.processEvents()
+        self.assertEqual(self.win.serial_combo.currentText(), "P1")
+
+    def test_committing_a_cvd_address_switches_the_platform(self):
+        self.assertEqual(self.win.platform_combo.currentText(), "pixel")
+        self.win._on_device_committed("127.0.0.1:16533")
+        self.assertEqual(self.win.platform_combo.currentText(), "cvd")
+
+    def test_committing_a_xiaomi_device_does_not_guess_and_says_so(self):
+        self.win._on_devices([{"serial": "X1", "product": "unknown_board", "model": "PRIVATE_MODEL"}], "", False)
+        self.win._on_device_committed("X1")
+        self.assertEqual(self.win.platform_combo.currentText(), "pixel")
+        self.assertIn("无法从设备信息判断平台", self.win.statusBar().currentMessage())
+
+    def test_device_platform_hint_uses_live_product_and_leaves_unknown_empty(self):
+        self.win._on_devices([
+            {"serial": "P", "product": "oriole"},
+            {"serial": "C", "product": "cvd"},
+            {"serial": "X", "product": "unknown_board"}], "", False)
+        self.assertEqual(self.win._device_platform_hint("P"), "pixel")
+        self.assertEqual(self.win._device_platform_hint("C"), "cvd")
+        self.assertEqual(self.win._device_platform_hint("X"), "")
 
     def test_preferences_are_reachable_from_a_menu_and_the_toolbar(self):
         from exp_framework.ui import main_window as mw

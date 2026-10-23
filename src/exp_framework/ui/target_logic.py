@@ -65,6 +65,24 @@ def platform_transports(platform: str) -> Tuple[str, ...]:
     return tuple(getattr(cls, "transports", ("adb",))) if cls is not None else ()
 
 
+def platform_for_product(product: str) -> str:
+    """`adb devices -l` 的 product（设备代号）→ 平台。没声明/没匹配返回空。
+
+    平台自己声明 `device_products`（pixel 是 oriole/raven/…，cvd 是 cvd/…）；
+    UI 只做查表，不拿 model/序列号猜。
+    """
+    p = str(product or "").strip().lower()
+    if not p:
+        return ""
+    platforms, _ = _registries()
+    matched = []
+    for name, cls in platforms.items():
+        products = {str(x).strip().lower() for x in getattr(cls, "device_products", ())}
+        if p in products:
+            matched.append(name)
+    return matched[0] if len(matched) == 1 else ""      # 多个平台抢同一个 product = 判不了
+
+
 def default_transport(platform: str) -> Optional[str]:
     """平台的默认传输（transports 的第一个）；平台不认识返回 None。"""
     options = platform_transports(platform)

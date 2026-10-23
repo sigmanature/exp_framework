@@ -92,6 +92,14 @@ class GoldenArgvTest(AdbCase):
         self.assertFalse(self.t.is_online("OFF"))
         self.assertFalse(self.t.is_online("NOPE"))
 
+    def test_device_info_parses_adb_devices_l_with_product_and_model(self):
+        infos = self.t.device_info()
+        self.assertEqual([i["serial"] for i in infos], ["SER", "XIA"])
+        self.assertEqual((infos[0]["product"], infos[0]["model"], infos[0]["usb"]),
+                         ("oriole", "Pixel_6", "1-1"))
+        self.assertEqual((infos[1]["product"], infos[1]["model"]),
+                         ("unknown_board", "PRIVATE_MODEL"))
+
     def test_ensure_available_runs_adb_version_and_reports_a_missing_binary(self):
         self.t.ensure_available()
         self.assertEqual(self.adb_calls(), [["version"]])

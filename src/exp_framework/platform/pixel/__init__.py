@@ -15,6 +15,15 @@ from exp_framework.platform.pixel import prep
 @register_platform("pixel")
 class Pixel(Platform):
     transports = ("adb",)
+    # aosp `adb devices -l` 的 product 字段（设备代号）。product 比 model（市场名/Pixel_6）稳定，
+    # 也避免拿序列号格式去猜。新 Pixel 代号没列时可以补进来；没列的 product 由用户自己选平台。
+    device_products = (
+        "sailfish", "marlin", "walleye", "taimen", "blueline", "crosshatch",
+        "bonito", "sargo", "flame", "coral", "sunfish", "bramble", "redfin",
+        "barbet", "oriole", "raven", "bluejay", "panther", "cheetah", "lynx",
+        "felix", "tangorpro", "shiba", "husky", "akita", "tokay", "caiman",
+        "komodo", "comet", "tegu",
+    )
     target_os = "android"
     description = "Pixel 6（oriole，user/userdebug 真机）：冷却 + 锁频，boot_params 不匹配时重打包 vendor_boot 刷机重启"
     params = {

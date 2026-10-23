@@ -69,6 +69,11 @@ def _uid_root():
 
 if args == ["devices"]:
     print("List of devices attached\nSER\tdevice\nOFF\toffline"); sys.exit(0)
+if args == ["devices", "-l"]:
+    print("List of devices attached\n"
+          "SER\tdevice usb:1-1 product:oriole model:Pixel_6 device:oriole transport_id:7\n"
+          "XIA\tdevice usb:1-2 product:unknown_board model:PRIVATE_MODEL device:unknown_board transport_id:8\n"
+          "OFF\toffline"); sys.exit(0)
 if args == ["version"]:
     print("Android Debug Bridge version 1.0.41"); sys.exit(0)
 if args[:2] == ["-s", args[1] if len(args) > 1 else ""]:

@@ -50,6 +50,7 @@ class DeviceCombo(QComboBox):
     """设备标识输入框。可直接打字（任意 adb 序列号 / user@host），也可从下拉里挑。"""
 
     refresh_requested = Signal()          # 用户展开下拉：主窗可以顺手更新候选
+    device_committed = Signal(str)        # 用户从下拉选中，或手输后回车/失焦
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -62,6 +63,9 @@ class DeviceCombo(QComboBox):
         self._choices: List[DeviceChoice] = []
         self._remembered: Dict[str, str] = {}      # 传输 → 上次用的设备标识（会话内）
         self._signature: tuple = ()
+        self.activated.connect(lambda _idx: self.device_committed.emit(self.currentText().strip()))
+        self.lineEdit().editingFinished.connect(
+            lambda: self.device_committed.emit(self.currentText().strip()))
 
     def showPopup(self) -> None:                   # noqa: N802 (Qt override)
         """展开前先发信号：主窗可以顺手刷新历史/探测设备，不阻塞弹窗。"""

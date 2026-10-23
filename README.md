@@ -211,9 +211,13 @@ python3 scripts/expf_ui_driver.py  # offscreen acceptance driver (QTest)
 - 测试目标 row (above the run parameters): vector cards for **ADB / SSH / 本机** (plus one per plugin transport).
   Picking a card reshapes the device input, filters the platform list, and writes `config.transport` only when it differs
   from the platform default; 连接选项… and 测试连接 are generated from the transport's own declaration (see docs/spec/transport.md §7).
-- 设备 dropdown (editable): green dot = currently probed by `adb devices`, grey ring = devices used before
-  (`run_cursor.json` + archive). Switching transports remembers each transport's last device; typing a new
-  serial / `user@host` still works. See docs/spec/transport.md “UI 的设备下拉”.
+- 设备 dropdown (editable): green dot = currently probed by `adb devices -l`, grey ring = devices used before
+  (`run_cursor.json` + archive). Online devices carry `product/model`; platforms declare `device_products`
+  (`pixel`: oriole/raven/…, `cvd`: cvd/…), so choosing/changing the platform keeps device and
+  platform consistent. Products nobody declares (e.g. Xiaomi `unknown_board`) stay **unknown** — visible, never
+  auto-switched or blocked; the user decides. SSH has no device enumeration, so grey means history, not offline.
+  Switching transports remembers each transport's last device; typing a new serial / `user@host` still works.
+  See docs/spec/transport.md “UI 的设备下拉”.
 - 首选项 (editor / template dir / output dir) is under **设置 → 首选项…** (`Ctrl+,`) and the toolbar “首选项…”. The editor
   command lives in the shared `~/.config/expf/preferences.json` (same file as the CLI and log_view).
 - Cold start: the Qt platform-plugin preflight is cached by environment signature
