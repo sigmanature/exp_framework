@@ -12,7 +12,9 @@ backend_config["zram_reset"]=true，由 precondition() 做 swapoff+reset，
 
 可选 `backend_config["framework_stop"] = true`：prepare 末尾执行 init 的
 `stop`（停 Android framework），回读 system_server 消失后才进入测试；
-cleanup 执行 `start` 并等 system_server 回来（异常/取消路径同样恢复）。
+`framework_restore=true`（默认）时 cleanup 执行 `start` 并等 system_server
+回来；设 `framework_restore=false` 则保持 stopped，只打印手动 start 命令，
+适合连续多个 micro-bench（避免每组 start→stop 反复扰动）。
 注意：framework 停掉后依赖 framework/dumpsys 的采样器（power/ODPM、
 logcat）可能拿不到数据，需要自行确认或关闭。
 
@@ -59,6 +61,8 @@ class MadvisePagout(Experiment):
         if group not in GROUPS:
             raise RuntimeError(f"bad group {group!r} (expect {GROUPS})")
         framework_stop = self._framework_stop_enabled()
+        framework_restore = (self._framework_restore_enabled()
+                             if framework_stop else True)
         self.group = group
         self.rounds = int(self._cfg("rounds", 100))
         self.pin_cpu = str(self._cfg("pin_cpu", "0x80"))
@@ -83,6 +87,8 @@ class MadvisePagout(Experiment):
         #    避免 stop 后还要走 dumpsys/pm；停不下来就 fail-fast）
         stop_fields = (self._stop_framework() if framework_stop
                        else {"framework_stopped": False})
+        if framework_stop:
+            stop_fields["framework_restore"] = framework_restore
         return {"group": group, "rounds": self.rounds,
                 "pin_cpu": self.pin_cpu, **stop_fields}
 
@@ -186,6 +192,13 @@ class MadvisePagout(Experiment):
                 f"framework_stop 必须是 boolean，得到 {val!r}")
         return val
 
+    def _framework_restore_enabled(self) -> bool:
+        val = self._cfg("framework_restore", True)
+        if not isinstance(val, bool):
+            raise RuntimeError(
+                f"framework_restore 必须是 boolean，得到 {val!r}")
+        return val
+
     def _system_server_pids(self) -> str:
         return transport.shell_root(
             self.serial, "pidof system_server",
@@ -228,8 +241,23 @@ class MadvisePagout(Experiment):
             f"(pidof={pids or 'empty'})")
 
     def cleanup(self) -> None:
-        """收尾：framework_stop 打开时把 framework 拉回来（含异常/取消路径）。"""
+        """收尾：framework_stop 打开时按 framework_restore 决定是否拉回。
+
+        framework_restore=false 时故意让 framework 保持 stopped，并打印
+        手动恢复命令；这样连续跑多个 micro-bench 时不会反复 start→stop。
+        """
         if not getattr(self, "_framework_stop_active", False):
+            return
+        if not self._framework_restore_enabled():
+            cmd = f"adb -s {self.serial} shell su -c start"
+            print(f"[{self.serial}] framework left stopped "
+                  f"(framework_restore=false). Restore manually: {cmd}",
+                  file=sys.stderr)
+            try:
+                (self.out_dir / "framework_restore.txt").write_text(
+                    cmd + "\n", encoding="utf-8")
+            except OSError:
+                pass
             return
         last_exc: Optional[BaseException] = None
         for attempt in (1, 2):
@@ -255,7 +283,8 @@ class MadvisePagout(Experiment):
             f"framework_stop: failed to restart framework: {last_exc}")
 
     def device_residuals(self, serial: str) -> List[str]:
-        if getattr(self, "_framework_stop_active", False):
+        if getattr(self, "_framework_stop_active", False) and \
+                self._framework_restore_enabled():
             return ["framework 仍处于 stopped 状态（system_server 未恢复）"]
         return []
 

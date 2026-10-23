@@ -130,6 +130,24 @@ class FrameworkStopTest(unittest.TestCase):
             self._prepare(framework_stop="yes")
         self.assertNotIn("stop", self.dev.cmds)
 
+    def test_framework_restore_false_leaves_framework_stopped(self):
+        meta = self._prepare(framework_stop=True, framework_restore=False)
+        self.assertIs(meta["framework_restore"], False)
+        self.exp.cleanup()
+        self.assertNotIn("start", self.dev.cmds)
+        self.assertFalse(self.dev.running)
+        self.assertTrue(getattr(self.exp, "_framework_stop_active", False))
+        self.assertEqual(self.exp.device_residuals("S"), [])
+        restore_file = self.tmp / "framework_restore.txt"
+        self.assertEqual(
+            restore_file.read_text().strip(),
+            "adb -s S shell su -c start")
+
+    def test_framework_restore_must_be_boolean(self):
+        with self.assertRaises(RuntimeError):
+            self._prepare(framework_stop=True, framework_restore="no")
+        self.assertNotIn("stop", self.dev.cmds)
+
     def test_precondition_zram_reset(self):
         self.exp.backend_config["zram_reset"] = True
         meta = self.exp.precondition()
