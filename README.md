@@ -216,6 +216,10 @@ python3 scripts/expf_ui_driver.py  # offscreen acceptance driver (QTest)
   serial / `user@host` still works. See docs/spec/transport.md “UI 的设备下拉”.
 - 首选项 (editor / template dir / output dir) is under **设置 → 首选项…** (`Ctrl+,`) and the toolbar “首选项…”. The editor
   command lives in the shared `~/.config/expf/preferences.json` (same file as the CLI and log_view).
+- Cold start: the Qt platform-plugin preflight is cached by environment signature
+  (`~/.cache/expf/qt_preflight.json`; `--force-preflight` re-checks), scheduler spawn runs in a background thread,
+  and device-history / first queue refresh happen after the first frame. `expf ui --screenshot ...` now works
+  without the `--` workaround.
 - Layout: five dockable panels — 模板库 / 配置 / 最终 JSON / 运行队列 / 运行审计.
   Each can be dragged, floated into its own window, closed and restored from
   the 视图 menu (视图 → 重置布局 restores the default); the layout persists.

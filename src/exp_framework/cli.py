@@ -536,6 +536,31 @@ def cmd_ui(args) -> int:
     return ui_main(args.ui_args)
 
 
+def _split_ui_argv(argv: List[str]) -> Optional[Tuple[List[str], List[str]]]:
+    """`expf ui [...]` → (ui 之前的全局参数, ui 之后的原样参数)。
+
+    argparse 的 `nargs=REMAINDER` 在“子命令后直接跟选项”时兜不住
+    （`expf ui --screenshot x.png` 会被主 parser 当成未知选项）。UI 自己的 parser
+    认识这些选项，所以在 `ui` 处切开，两边各自解析。只跳过全局 `-c KEY=VALUE` 的取值。
+    """
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "-c":                            # 全局选项：跳过它的取值
+            i += 2
+            continue
+        if tok.startswith("-c") and tok != "-c":    # -cKEY=VALUE
+            i += 1
+            continue
+        if tok.startswith("-"):                     # --version / -h 等，没有取值
+            i += 1
+            continue
+        if tok == "ui":                             # 第一个位置参数就是子命令
+            return argv[:i], argv[i + 1:]
+        return None                                 # 其他子命令：不走 UI 切分
+    return None
+
+
 def build_parser() -> argparse.ArgumentParser:
     from exp_framework import __version__
     p = argparse.ArgumentParser(prog="expf",
@@ -714,7 +739,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     p = build_parser()
-    args = p.parse_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    split = _split_ui_argv(raw)
+    if split is None:
+        args = p.parse_args(raw)
+    else:                                   # ui 之后全部归 GUI 自己的 parser
+        head, ui_args = split
+        args = p.parse_args(head + ["ui"])
+        args.ui_args = ui_args
     from exp_framework.utils import preferences
     try:
         preferences.set_cli_overrides(args.overrides)           # 命令行层：只对本次进程生效

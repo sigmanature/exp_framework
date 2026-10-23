@@ -9,7 +9,8 @@
 架构边界（与 runner/exp_lock/调度器的协议，v2）：
 - 队列/调度完全由 exp_lock（cursor 纯状态）+ scheduler（唯一 spawn 者）
   负责；GUI 只是消费者：入队 = exp_lock_enqueue，看板 = 只读 exp_lock_list。
-- GUI 打开时 ensure_scheduler() 幂等拉起调度器；窗口关闭不影响队列推进。
+- GUI 打开时在后台 ensure_scheduler() 幂等拉起调度器（spawn 可能要等 0.5s，绝不挡首屏）；
+  窗口关闭不影响队列推进。
 - 写 run_cursor.json 一律走 exp_lock API（硬规范）。
 """
 from __future__ import annotations
@@ -19,7 +20,6 @@ import json
 import os
 import re
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -232,6 +232,8 @@ class MainWindow(QMainWindow):
         self._device_store_stamp: tuple = ()
         self._last_probe = 0.0
         self._probe_inflight = False
+        self._warmup_done = False
+        self._scheduler_thread: Optional[threading.Thread] = None
         # 测试目标（传输）：由“测试目标”区域独占，不在配置树里；提交/预览/另存为模板时注入 config.transport
         self._transport_name = ""
         self._transport_settings: Dict[str, Any] = {}
@@ -262,19 +264,49 @@ class MainWindow(QMainWindow):
         self._tpl_default = {"platform": self.platform_combo.currentText(), "exp_name": ""}
         # 还没载入任何模板时也要有一个选中的传输（跟着当前平台的默认），否则卡片全灰、设备输入没提示
         self._set_transport(tl.default_transport(self.platform_combo.currentText().strip()) or "adb", {}, explicit=False)
-        self._reload_device_history(force=True)     # 启动即列出历史设备（只读 cursor；不阻塞）
 
         self.template_panel.set_directory(self._template_dir())
 
-        # 打开即确保调度器在跑（幂等；调度器管队列，GUI 只是消费者）
-        from exp_framework.scheduler import ensure_scheduler
-        ensure_scheduler()
+        # 首帧之后再做：读历史设备 + 第一拍队列/审计。它们不该挡窗口出现。
+        self._warmup_timer = QTimer(self)
+        self._warmup_timer.setSingleShot(True)
+        self._warmup_timer.setInterval(0)
+        self._warmup_timer.timeout.connect(self._deferred_warmup)
+        self._warmup_timer.start()
+
+        # 调度器拉起可能要 sleep 0.5s（spawn + 存活确认）；放后台线程，别挡首屏。
+        self._ensure_scheduler_async()
 
         self.monitor = QTimer(self)
         self.monitor.setInterval(2000)
         self.monitor.timeout.connect(self._monitor_tick)
         self.monitor.start()
-        self._monitor_tick()
+
+    def _deferred_warmup(self) -> None:
+        """首帧后的初始化：历史设备与队列/审计首拍。批量小、但都在窗口出现之后做。"""
+        if self._warmup_done:
+            return
+        self._warmup_done = True
+        try:
+            self._reload_device_history(force=True)
+        finally:
+            self._monitor_tick()
+
+    def _ensure_scheduler_async(self) -> None:
+        """后台拉起调度器：GUI 只是消费者，没必要为 spawn 的 0.5s 存活确认卡住首屏。"""
+        if self._scheduler_thread is not None and self._scheduler_thread.is_alive():
+            return
+        from exp_framework.scheduler import ensure_scheduler
+
+        def work():
+            try:
+                ensure_scheduler()
+            except Exception:                     # 调度器起不来不该让 GUI 起不来；队列面板会显示真实状态
+                pass
+
+        thread = threading.Thread(target=work, daemon=True, name="expf_ensure_scheduler")
+        self._scheduler_thread = thread
+        thread.start()
 
     @property
     def current_template_path(self) -> Optional[str]:
@@ -525,6 +557,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self.settings.setValue("layout/geometry", self.saveGeometry())
         self.settings.setValue("layout/state", self.saveState(LAYOUT_VERSION))
+        if getattr(self, "_warmup_timer", None) is not None:
+            self._warmup_timer.stop()          # 关窗后别再为历史设备/队列刷新做无谓工作
         super().closeEvent(event)
 
     # ---------------- 模板 ----------------
@@ -688,8 +722,7 @@ class MainWindow(QMainWindow):
         if not r.startswith("queued:") and r != "running":
             QMessageBox.critical(self, "无法入队", f"入队失败: {r}")
             return
-        from exp_framework.scheduler import ensure_scheduler
-        ensure_scheduler()
+        self._ensure_scheduler_async()
         self.dock_queue.show()
         self.dock_queue.raise_()
         self.queue_panel.refresh()
@@ -980,28 +1013,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"截图已保存: {path}", 3000)
 
 
-def _preflight_qt(platform: str) -> None:
-    """Qt 平台插件预检：xcb 缺系统库时进程会直接 abort（无法捕获），
-    先在子进程探测一次，失败时给出可读修复提示。"""
-    env = dict(os.environ)
-    if platform:
-        env["QT_QPA_PLATFORM"] = platform
-    probe = subprocess.run(
-        [sys.executable, "-c",
-         "from PySide6.QtWidgets import QApplication; "
-         "a = QApplication([]); print(a.platformName())"],
-        capture_output=True, text=True, timeout=30, env=env)
-    if probe.returncode != 0:
-        tail = [ln for ln in (probe.stderr or probe.stdout or "")
-                .strip().splitlines() if ln.strip()][-3:]
-        print("Qt 平台插件初始化失败（预检）：", file=sys.stderr)
-        print("\n".join(tail), file=sys.stderr)
-        print("常见修复：\n"
-              "  sudo apt install libxcb-cursor0     # xcb 提示缺 cursor 库\n"
-              "  expf ui --platform offscreen        # 无显示环境\n"
-              "  或用 --platform wayland|offscreen 指定平台",
-              file=sys.stderr)
-        raise SystemExit(2)
+def _preflight_qt(platform: str, force: bool = False) -> None:
+    """Qt 平台插件预检（成功结果按环境签名缓存，见 ui/qt_preflight.py）。"""
+    from exp_framework.ui.qt_preflight import preflight
+    preflight(platform, force=force)
 
 
 def _install_sig_handlers(app: QApplication) -> None:
@@ -1030,6 +1045,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Qt 平台（xcb/wayland/offscreen），默认自动")
     parser.add_argument("--reset-layout", action="store_true",
                         help="丢弃已保存的面板布局，以默认布局启动")
+    parser.add_argument("--force-preflight", action="store_true",
+                        help="忽略 Qt 预检缓存，强制重新探测平台插件")
     args = parser.parse_args(argv)
 
     if args.platform:
@@ -1037,7 +1054,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.screenshot:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
-        _preflight_qt(os.environ.get("QT_QPA_PLATFORM", ""))
+        _preflight_qt(os.environ.get("QT_QPA_PLATFORM", ""), force=args.force_preflight)
 
     app = QApplication.instance() or QApplication([])
     apply_theme(app)

@@ -129,7 +129,7 @@ rounds / precondition、`sysctl_nodes` / `boot_params` 数量，以及启用 / �
 
 | 命令 | 作用 |
 |---|---|
-| `expf ui [...]` | 本地 Qt 看板（需 `pip install "exp-framework[gui]"`），参数原样透传（如 `--screenshot x.png`） |
+| `expf ui [...]` | 本地 Qt 看板（需 `pip install "exp-framework[gui]"`），参数原样透传（如 `--screenshot x.png`、`--force-preflight`） |
 
 ## 停止 / 清空
 

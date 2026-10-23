@@ -1,6 +1,6 @@
 """测试套件级护栏：跑完不得留下新的调度器守护进程。
 
-回归背景：MainWindow.__init__ 会调 ensure_scheduler()。tests/test_ui_export.py 曾直接构造 MainWindow 而不打桩，
+回归背景：MainWindow.__init__ 会在后台线程调 ensure_scheduler()。tests/test_ui_export.py 曾直接构造 MainWindow 而不打桩，
 于是每跑一次测试就真的拉起一个脱离的 `python -m exp_framework.scheduler` 守护进程——继承测试的
 EXP_CURSOR_FILE / EXP_SCHED_PIDFILE，一直活着（泄漏了 7.5 小时），还会随代码变更 re-exec，日志混进真实的 scheduler.log。
 没有任何测试失败，所以谁也没发现。这里在套件前后各数一次调度器进程：多出来的先杀掉（只杀新增的，

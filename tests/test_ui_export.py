@@ -49,6 +49,9 @@ def _make_window(testcase):
     p3.start()
     testcase.addCleanup(p3.stop)
     from exp_framework.ui.main_window import MainWindow
+    p4 = mock.patch.object(MainWindow, "_ensure_scheduler_async", return_value=None)
+    p4.start()
+    testcase.addCleanup(p4.stop)
     win = MainWindow()
     testcase.addCleanup(win.close)
     return win
