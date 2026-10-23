@@ -67,6 +67,14 @@ class MadvisePagout(Experiment):
         self.pin_cpu = str(self._cfg("pin_cpu", "0x80"))
         self.bench_remote = str(self._cfg(
             "bench_remote", "/data/local/tmp/madvise_pagout_bench"))
+        self.bench_pid_file = str(self._cfg("bench_pid_file", "") or "").strip()
+        if self.bench_pid_file and not self.bench_pid_file.startswith("/"):
+            raise RuntimeError(
+                f"bench_pid_file 必须是绝对路径，得到 {self.bench_pid_file!r}")
+        self.bench_start_delay_s = float(
+            self._cfg("bench_start_delay_s", 0) or 0)
+        if self.bench_start_delay_s < 0:
+            raise RuntimeError("bench_start_delay_s 不能为负")
 
         # 1) 锁 max（与历史实验一致：scaling_min = scaling_max，8 核）
         self._lock_max()
@@ -89,7 +97,10 @@ class MadvisePagout(Experiment):
         if framework_stop:
             stop_fields["framework_restore"] = framework_restore
         return {"group": group, "rounds": self.rounds,
-                "pin_cpu": self.pin_cpu, **stop_fields}
+                "pin_cpu": self.pin_cpu,
+                "bench_pid_file": self.bench_pid_file,
+                "bench_start_delay_s": self.bench_start_delay_s,
+                **stop_fields}
 
     # ---------------- run ----------------
 
@@ -108,11 +119,10 @@ class MadvisePagout(Experiment):
         # MADV_DONTNEED 清理，避免 expf 每轮 fork/exec 与额外 adb 读取
         # （进程启动/退出和 adb 往返会混进轮间，污染 pageout 波动对比）。
         mp_before = self._read_multi_pages()
+        delay = float(getattr(self, "bench_start_delay_s", 0) or 0)
         out = transport.shell_root(
-            self.serial,
-            f"taskset {self.pin_cpu} {self.bench_remote} "
-            f"--rounds {self.rounds}",
-            timeout_s=max(120, self.rounds * 10), check=False)
+            self.serial, self._bench_command(),
+            timeout_s=max(120, self.rounds * 10) + int(delay), check=False)
         rows = self._parse_bench(out)
         if not rows:
             raise RuntimeError(
@@ -139,6 +149,25 @@ class MadvisePagout(Experiment):
         return {"rounds_done": rounds_done, "tsv": str(tsv),
                 "multi_pages_before": mp_before,
                 "multi_pages_after": mp_after}
+
+    def _bench_command(self) -> str:
+        """bench 启动命令；有 pid_file/delay 时注入 wrapper。
+
+        wrapper 先写 $$（exec 后 PID 不变），再 sleep，最后 exec bench：
+        采样器只看到延迟窗口内已存在的 PID，负载还没开始，可以安全 attach。
+        """
+        base = f"{self.bench_remote} --rounds {self.rounds}"
+        pid_file = getattr(self, "bench_pid_file", "")
+        delay = float(getattr(self, "bench_start_delay_s", 0) or 0)
+        if not pid_file and delay <= 0:
+            return f"taskset {self.pin_cpu} {base}"
+        parts = []
+        if pid_file:
+            parts.append(f"echo $$ > {pid_file}")
+        if delay > 0:
+            parts.append(f"sleep {delay:g}")
+        parts.append(f"exec {base}")
+        return f"taskset {self.pin_cpu} sh -c '{'; '.join(parts)}'"
 
     def _read_multi_pages(self) -> str:
         return transport.shell_root(

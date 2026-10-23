@@ -30,7 +30,7 @@ class FakeDevice:
 
     def __call__(self, serial, cmd, timeout_s=30, check=False, **kwargs):
         self.cmds.append(cmd)
-        if "madvise_pagout_bench" in cmd:
+        if "madvise_pagout_bench" in cmd or "apbench" in cmd:
             self.bench_cmds.append(cmd)
             return self.bench_output
         if cmd == "stop":
@@ -173,6 +173,22 @@ class FrameworkStopTest(unittest.TestCase):
         self.assertIn("16k_singlepage 1 0.01 0.20 100 40 0", tsv)
         self.assertIn("16k_singlepage 3 0.03 0.22 102 42 2", tsv)
         self.assertFalse(any(c.startswith("awk ") for c in self.dev.cmds))
+
+    def test_run_injects_pid_file_and_start_delay_wrapper(self):
+        self.exp.group = "16k_singlepage"
+        self.exp.rounds = 1
+        self.exp.pin_cpu = "80"
+        self.exp.bench_remote = "/data/local/tmp/apbench"
+        self.exp.bench_pid_file = "/data/local/tmp/apbench.pid"
+        self.exp.bench_start_delay_s = 5.0
+        self.dev.bench_output = (
+            "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
+            "compr_delta=40 huge_delta=0\n")
+        self.exp.run()
+        self.assertEqual(
+            self.dev.bench_cmds,
+            ["taskset 80 sh -c 'echo $$ > /data/local/tmp/apbench.pid; "
+             "sleep 5; exec /data/local/tmp/apbench --rounds 1'"])
 
     def test_run_raises_on_incomplete_bench_output(self):
         self.exp.group = "16k_singlepage"

@@ -16,6 +16,16 @@ def test_wait_s_polls_for_late_process():
     assert "not running after 5s" in script
 
 
+def test_pid_file_target_polls_file_and_attaches_pid():
+    script = simpleperf_utils._build_script({
+        "target_pid_file": "/data/local/tmp/apbench.pid",
+        "event": "cpu-clock:k", "callgraph": "fp",
+        "duration_s": 0, "wait_s": 10, "out": "simpleperf.data"})
+    assert "cat /data/local/tmp/apbench.pid" in script
+    assert 'while [ "$i" -lt 50 ]' in script
+    assert "-p \"$PID\"" in script
+
+
 def test_numeric_target_does_not_poll():
     script = simpleperf_utils._build_script({
         "target": "1234", "event": "cpu-clock:k", "callgraph": "fp",

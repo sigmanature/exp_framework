@@ -11,7 +11,8 @@
                                   #    内核事件(:k)用 fp：dwarf 只展开用户栈，
                                   #    且其后处理在有样本时会失败（mv: bad <out>）
       "duration_s": 0,            # >0 -> --duration N；0 -> 跟随本轮（stop 时 SIGINT）
-      "wait_s": 0,                # >0: 目标进程还没出现时最多等这么多秒再 attach
+      "wait_s": 0,                # >0: 目标进程/pidfile 还没出现时最多等这么多秒
+      "target_pid_file": "",      # 可选：设备端文件，backend 写入 PID 后 sampler 轮询并 attach
       "out": "simpleperf.data",   # -> -o，并被 pull 到 round_N/<out>
       "extra_args": ""            # 原样透传给 simpleperf record
     }
@@ -82,7 +83,10 @@ def _build_script(cfg: Dict[str, Any]) -> str:
     callgraph = str(cfg.get("callgraph") or "")
     duration = int(cfg.get("duration_s") or 0)
     wait_s = int(cfg.get("wait_s") or 0)
+    pid_file = str(cfg.get("target_pid_file") or "").strip()
     extra = str(cfg.get("extra_args") or "")
+    if pid_file and wait_s <= 0:
+        wait_s = 30
 
     args = [f'-e {event}']
     if callgraph:
@@ -93,7 +97,21 @@ def _build_script(cfg: Dict[str, Any]) -> str:
         args.append(extra)
     argv = " ".join(args)
 
-    if target.isdigit():
+    if pid_file:
+        # backend 在 spawn 进程后写 PID 文件；sampler 轮询到后 attach。
+        # 不依赖 comm 名，也不怕进程在 sampler.start() 之后才启动。
+        pid_line = (
+            f'PID=""\n'
+            f'i=0\n'
+            f'while [ "$i" -lt {wait_s * 5} ]; do\n'
+            f'    PID=$(cat {pid_file} 2>/dev/null)\n'
+            f'    [ -n "$PID" ] && break\n'
+            f'    sleep 0.2\n'
+            f'    i=$((i + 1))\n'
+            f'done\n'
+            f'if [ -z "$PID" ]; then echo "target pid file {pid_file} '
+            f'empty after {wait_s}s" >> {LOGF}; exit 1; fi')
+    elif target.isdigit():
         pid_line = f'PID={target}'
     elif wait_s > 0:
         # 目标进程可能在 sampler.start() 之后才由 backend 拉起：先等它出现，
@@ -132,7 +150,11 @@ def start(serial: str, cfg: Dict[str, Any]) -> None:
     """部署脚本并后台启动 simpleperf record（不阻塞）。"""
     if not is_enabled(cfg):
         return
-    _root(serial, f"mkdir -p {DEV_DIR}; rm -f {PIDF} {LOGF} {dev_out(cfg)}; true")
+    stale = [PIDF, LOGF, dev_out(cfg)]
+    pid_file = str(cfg.get("target_pid_file") or "").strip()
+    if pid_file:
+        stale.append(pid_file)
+    _root(serial, f"mkdir -p {DEV_DIR}; rm -f {' '.join(stale)}; true")
     Path(_SCRIPT_STAGE).write_text(_build_script(cfg), encoding="utf-8")
     cp = transport.push(serial, _SCRIPT_STAGE, SCRIPT, timeout_s=60)
     if cp.returncode != 0:
