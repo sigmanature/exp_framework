@@ -24,6 +24,7 @@ class FakeDevice:
         self.bench_cmds = []
         self.bench_output = ""
         self.running = True
+        self.zram_size = "8589934592"
         self.ignore_stop = False
         self.start_restores = True
 
@@ -42,8 +43,13 @@ class FakeDevice:
             return ""
         if cmd == "pidof system_server":
             return "1572\n" if self.running else ""
+        if cmd.startswith("cat /sys/block/zram0/disksize"):
+            return self.zram_size + "\n"
+        if cmd.startswith("echo 1 > /sys/block/zram0/reset"):
+            self.zram_size = "0"
+            return ""
         if cmd.startswith("cat /sys/block/zram0/multi_pages_stat"):
-            return "0 0\n"
+            return "order2_large_pages 0\n"
         return ""
 
 
@@ -123,6 +129,23 @@ class FrameworkStopTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self._prepare(framework_stop="yes")
         self.assertNotIn("stop", self.dev.cmds)
+
+    def test_precondition_zram_reset(self):
+        self.exp.backend_config["zram_reset"] = True
+        meta = self.exp.precondition()
+        self.assertTrue(meta["zram_reset"])
+        self.assertEqual(meta["zram_disksize_after_reset"], "0")
+        self.assertIn("swapoff /dev/block/zram0", self.dev.cmds)
+        self.assertIn("echo 1 > /sys/block/zram0/reset", self.dev.cmds)
+
+    def test_precondition_zram_reset_default_off(self):
+        self.assertEqual(self.exp.precondition(), {})
+        self.assertNotIn("swapoff /dev/block/zram0", self.dev.cmds)
+
+    def test_zram_reset_must_be_boolean(self):
+        self.exp.backend_config["zram_reset"] = "yes"
+        with self.assertRaises(RuntimeError):
+            self.exp.precondition()
 
     def test_run_uses_one_bench_process_with_internal_rounds(self):
         self.exp.group = "16k_singlepage"

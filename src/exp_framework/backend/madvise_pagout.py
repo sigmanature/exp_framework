@@ -6,6 +6,9 @@
 绑核 bench 循环、multi_pages 前后快照、收尾等待（kcompressd 稳定双判据）、tsv 产物。
 run() 一次调用 `bench --rounds N`，复用 bench 自己的轮间
 `MADV_DONTNEED` 清理；不按框架最外层 round 每轮起一个进程。
+不重启模式：config.precondition.mode=once + restart=false，并设
+backend_config["zram_reset"]=true，由 precondition() 做 swapoff+reset，
+保证切换 bypass 前 zram 是空的。
 
 可选 `backend_config["framework_stop"] = true`：prepare 末尾执行 init 的
 `stop`（停 Android framework），回读 system_server 消失后才进入测试；
@@ -82,6 +85,43 @@ class MadvisePagout(Experiment):
                        else {"framework_stopped": False})
         return {"group": group, "rounds": self.rounds,
                 "pin_cpu": self.pin_cpu, **stop_fields}
+
+    def precondition(self) -> Dict[str, Any]:
+        """不重启模式的干净起点：swapoff + reset zram0，重置多页/单页槽位。
+
+        需要 config.precondition.mode=once/per_round 才会被框架调用；
+        restart 可以为 false。reset 后由 runner 的 sysctl 阶段重新写
+        disksize/bypass 并 swapon。
+        """
+        if not self._zram_reset_enabled():
+            return {}
+        print(f"[{self.serial}] zram_reset: swapoff + reset zram0",
+              file=sys.stderr)
+        transport.shell_root(self.serial, "swapoff /dev/block/zram0",
+                             timeout_s=180, check=False)
+        transport.shell_root(self.serial, "echo 1 > /sys/block/zram0/reset",
+                             timeout_s=30, check=False)
+        size = ""
+        for _ in range(20):
+            size = transport.shell_root(
+                self.serial, "cat /sys/block/zram0/disksize",
+                timeout_s=15, check=False).strip()
+            if size == "0":
+                break
+            time.sleep(0.5)
+        if size != "0":
+            raise RuntimeError(
+                f"zram_reset: disksize={size!r}, expect 0 after reset")
+        print(f"[{self.serial}] zram_reset done: disksize=0",
+              file=sys.stderr)
+        return {"zram_reset": True, "zram_disksize_after_reset": size}
+
+    def _zram_reset_enabled(self) -> bool:
+        val = self._cfg("zram_reset", False)
+        if not isinstance(val, bool):
+            raise RuntimeError(
+                f"zram_reset 必须是 boolean，得到 {val!r}")
+        return val
 
     # ---------------- run ----------------
 
@@ -222,10 +262,11 @@ class MadvisePagout(Experiment):
     # ---------------- 工具 ----------------
 
     def _lock_max(self) -> None:
-        # 锁频目标（默认锁 max）：锁频前先读每核原始 scaling_max_freq（未锁时
-        # 即为该核硬件最大频率）作为目标，整段实验频率固定不变。
-        # 通过内核 global_freq_lock 锁定（屏蔽一切其他频率设置源）：
-        # 写 cpuN/cpufreq/global_freq_lock = 锁定值（kHz），写 0 解除。
+        # 锁频目标（默认锁 max）：未显式配置时读每核当前 scaling_max_freq
+        # 作为目标（boot 后可能已被 thermal HAL 压低，跨 run 不稳定；A/B 请
+        # 显式写 lock_freq）。通过内核 global_freq_lock 锁定（屏蔽一切其他
+        # 频率设置源）：写 cpuN/cpufreq/global_freq_lock = 锁定值（kHz），
+        # 写 0 解除。
         # 注意：锁 max 可能触发用户态 thermal HAL 压频（BIG 2802→1745MHz），
         # 温度冲高时测量分段会劣化；若需保守档位，用 backend_config["lock_freq"]
         # = {"little": kHz, "mid": kHz, "big": kHz} 覆盖。
@@ -270,8 +311,13 @@ class MadvisePagout(Experiment):
               f"{trips_ok} ({trips})", file=sys.stderr)
 
         if not (ok and trips_ok):
-            print(f"[{self.serial}] WARN: 锁频/防降频自检未全过",
-                  file=sys.stderr)
+            msg = (f"锁频/防降频自检未全过: lock_ok={ok} "
+                   f"trips_ok={trips_ok} target={target}")
+            if lf:
+                # 显式锁频是 A/B 的硬前提：不同 boot 的 scaling_max_freq
+                # 可能被 thermal HAL 压低，静默继续会让两轮跑在不同频率上。
+                raise RuntimeError(msg)
+            print(f"[{self.serial}] WARN: {msg}", file=sys.stderr)
 
     def _build_and_push_bench(self) -> None:
         src = str(self._cfg("bench_src"))
