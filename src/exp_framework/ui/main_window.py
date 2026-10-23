@@ -1,10 +1,13 @@
-"""expf ui 主窗：只做组装——工具栏（运行参数 + 动作）+ 五个可停靠面板。
+"""expf ui 主窗：只做组装——工具栏（运行参数 + 动作）+ 模式栏 + 单舞台。
 
-面板（每个都是自包含 QWidget，放进 QDockWidget；可拖动、浮出成独立窗口、
-关闭后从"视图"菜单找回；布局随 QSettings 持久化）：
-  模板库 TemplatePanel · 配置 ConfigPanel · 最终 JSON PreviewPanel ·
-  运行队列 QueuePanel · 运行审计 AuditPanel
-面板之间不互相引用，全部经主窗用信号连线。
+布局是"一个舞台 + 三个目的地"，不是"五个面板同屏"：
+  模式（左栏）      舞台内容
+  配置 Ctrl+1       ConfigPanel（配置字段 / 最终 JSON 两个标签页）
+  运行 Ctrl+2       QueuePanel
+  审计 Ctrl+3       AuditPanel
+模板库是可收起的左侧停靠面板（Ctrl+B）：只在选模板时需要，不该常驻占宽。
+面板（每个都是自包含 QWidget）之间不互相引用，全部经主窗用信号连线。
+跨模式跳转都收口在 set_mode()：入队→运行、运行条目→审计、审计配置键→配置。
 
 架构边界（与 runner/exp_lock/调度器的协议，v2）：
 - 队列/调度完全由 exp_lock（cursor 纯状态）+ scheduler（唯一 spawn 者）
@@ -27,13 +30,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QSettings, QTimer, Qt, QUrl, Signal
-from PySide6.QtGui import QAction, QDesktopServices
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices
 from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
                                QDialogButtonBox, QDockWidget, QFileDialog,
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QMainWindow, QMessageBox,
-                               QPushButton, QSizePolicy, QToolBar,
-                               QToolButton, QVBoxLayout, QWidget)
+                               QPushButton, QSizePolicy, QStackedWidget,
+                               QTabWidget, QToolBar, QToolButton, QVBoxLayout,
+                               QWidget)
 
 from exp_framework.ui.audit_panel import AuditPanel
 from exp_framework.ui.config_panel import ConfigPanel
@@ -50,7 +54,15 @@ from exp_framework.ui.template_panel import TemplatePanel
 from exp_framework.ui.theme import apply_theme
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-LAYOUT_VERSION = 2  # 面板集合/objectName 变化时 +1，旧布局自动作废（2：新增 toolbar_target 工具栏）
+LAYOUT_VERSION = 3  # 面板集合/objectName 变化时 +1，旧布局自动作废（3：单舞台 + 模式栏）
+
+# 舞台的三个目的地。顺序 = Ctrl+1/2/3 的顺序，也是左侧模式栏的排列。
+MODES = (
+    (0, "配置", "mode_config", "配置模板与参数（Ctrl+1）"),
+    (1, "运行", "mode_run", "运行队列与实时状态（Ctrl+2）"),
+    (2, "审计", "mode_audit", "回看历史运行产物（Ctrl+3）"),
+)
+MODE_CONFIG, MODE_RUN, MODE_AUDIT = 0, 1, 2
 
 def sanitize_name(s: str, fallback: str = "run") -> str:
     s = re.sub(r"[^A-Za-z0-9_-]", "", str(s))[:48]
@@ -241,6 +253,11 @@ class MainWindow(QMainWindow):
         self._transport_explicit = False        # 用户点过卡片或设过选项；否则传输跟着平台的默认走
         self._test_token: object = object()
 
+        # ---- 模式（舞台目的地）----
+        self._mode: Optional[int] = None
+        # 模板库是"选模板"用的，只对配置模式有意义；每个模式各记一份展开状态
+        self._tpl_visible = {MODE_CONFIG: True, MODE_RUN: False, MODE_AUDIT: False}
+
         # ---- 面板 ----
         self.template_panel = TemplatePanel()
         self.config_panel = ConfigPanel()
@@ -250,7 +267,9 @@ class MainWindow(QMainWindow):
         self.model = self.config_panel.model  # 便捷引用（驱动/测试用）
 
         self._build_toolbar()
-        self._build_docks()
+        self._build_mode_rail()
+        self._build_stage()
+        self._build_shell()
         self._build_menu()
         self._wire()
         self._restore_layout()
@@ -401,49 +420,116 @@ class MainWindow(QMainWindow):
                          | QDockWidget.DockWidgetClosable)
         return dock
 
-    def _build_docks(self) -> None:
-        # 无中央控件：五块全部是停靠面板，任一块都可浮出成独立窗口
-        self.setDockNestingEnabled(True)
-        self.setDockOptions(QMainWindow.AnimatedDocks
-                            | QMainWindow.AllowNestedDocks
-                            | QMainWindow.AllowTabbedDocks)
+    def _build_mode_rail(self) -> None:
+        """左侧模式栏：三个目的地。它是导航（地图），不是面板。"""
+        rail = QToolBar("模式")
+        rail.setObjectName("toolbar_modes")
+        rail.setMovable(False)
+        rail.setFloatable(False)
+        rail.setOrientation(Qt.Vertical)
+        rail.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        rail.setAllowedAreas(Qt.LeftToolBarArea)
+        rail.setMinimumWidth(56)
+        self.addToolBar(Qt.LeftToolBarArea, rail)
+        self.mode_rail = rail
+        self.mode_group = QActionGroup(self)
+        self.mode_group.setExclusive(True)
+        self.mode_actions: List[QAction] = []
+        for index, label, _action_key, tip in MODES:
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.setToolTip(tip)
+            act.triggered.connect(lambda _checked=False, i=index: self.set_mode(i))
+            self.mode_group.addAction(act)
+            rail.addAction(act)
+            self.mode_actions.append(act)
+
+    def _build_stage(self) -> None:
+        """中央舞台：同一时刻只显示一个模式的完整内容。"""
+        self.stack = QStackedWidget()
+        self.stack.setObjectName("stage")
+
+        # 配置：字段树和最终 JSON 是同一个任务的两种视图，用标签页而不是上下分栏
+        self.page_config = QWidget()
+        clay = QVBoxLayout(self.page_config)
+        clay.setContentsMargins(0, 0, 0, 0)
+        clay.setSpacing(0)
+        self.config_tabs = QTabWidget()
+        self.config_tabs.setObjectName("configTabs")
+        self.config_tabs.setDocumentMode(True)
+        self.config_tabs.addTab(self.config_panel, "配置字段")
+        self.config_tabs.addTab(self.preview_panel, "最终 JSON")
+        clay.addWidget(self.config_tabs)
+        self.stack.addWidget(self.page_config)
+
+        # 运行：队列就是主内容，不该再和别的视图分宽度
+        self.page_run = QWidget()
+        rlay = QVBoxLayout(self.page_run)
+        rlay.setContentsMargins(0, 0, 0, 0)
+        rlay.addWidget(self.queue_panel)
+        self.stack.addWidget(self.page_run)
+
+        # 审计：目录 + 详情 + 文件预览，只有全宽时三栏才成立
+        self.page_audit = QWidget()
+        alay = QVBoxLayout(self.page_audit)
+        alay.setContentsMargins(0, 0, 0, 0)
+        alay.addWidget(self.audit_panel)
+        self.stack.addWidget(self.page_audit)
+
+        self.setCentralWidget(self.stack)
+
+    def _build_shell(self) -> None:
+        """外壳：模板库是唯一保留的停靠面板——只在选模板时需要。"""
         self.dock_templates = self._make_dock("模板库", "dock_templates",
                                               self.template_panel)
-        self.dock_config = self._make_dock("配置", "dock_config",
-                                           self.config_panel)
-        self.dock_preview = self._make_dock("最终 JSON", "dock_preview",
-                                            self.preview_panel)
-        self.dock_queue = self._make_dock("运行队列", "dock_queue",
-                                          self.queue_panel)
-        self.dock_audit = self._make_dock("运行审计", "dock_audit",
-                                          self.audit_panel)
-        self._docks = [self.dock_templates, self.dock_config,
-                       self.dock_preview, self.dock_queue, self.dock_audit]
-        self._default_layout()
+        self.addDockWidget(Qt.LeftDockWidgetArea, self.dock_templates)
+        self.dock_templates.show()
 
     def _default_layout(self) -> None:
-        """默认布局：模板库 | 配置(上)+JSON(下) | 队列/审计(标签页)。"""
-        for d in self._docks:
-            d.setFloating(False)
-            self.addDockWidget(Qt.LeftDockWidgetArea, d)
-            d.show()
-        self.splitDockWidget(self.dock_templates, self.dock_config,
-                             Qt.Horizontal)
-        self.splitDockWidget(self.dock_config, self.dock_queue, Qt.Horizontal)
-        self.splitDockWidget(self.dock_config, self.dock_preview, Qt.Vertical)
-        self.tabifyDockWidget(self.dock_queue, self.dock_audit)
-        self.dock_queue.raise_()
-        self.resizeDocks([self.dock_templates, self.dock_config,
-                          self.dock_queue], [260, 820, 560], Qt.Horizontal)
-        self.resizeDocks([self.dock_config, self.dock_preview], [640, 260],
-                         Qt.Vertical)
+        """默认：配置模式 + 模板库展开。"""
+        self._tpl_visible = {MODE_CONFIG: True, MODE_RUN: False,
+                             MODE_AUDIT: False}
+        self.dock_templates.setFloating(False)
+        self.addDockWidget(Qt.LeftDockWidgetArea, self.dock_templates)
+        self.dock_templates.show()
+        self.resizeDocks([self.dock_templates], [260], Qt.Horizontal)
+        self.set_mode(MODE_CONFIG)
+
+    def set_mode(self, index: int) -> None:
+        """切换舞台。跨面板跳转一律走这里，别再 show()/raise() 单个面板。"""
+        if index < 0 or index >= self.stack.count():
+            return
+        if self._mode is not None:
+            # 记住离开这个模式时模板库是展开还是收起，回来时原样恢复
+            self._tpl_visible[self._mode] = not self.dock_templates.isHidden()
+        self._mode = index
+        self.stack.setCurrentIndex(index)
+        if index < len(self.mode_actions):
+            self.mode_actions[index].setChecked(True)
+        self.dock_templates.setVisible(self._tpl_visible[index])
+        if index == MODE_RUN:
+            self.queue_panel.refresh()
+
+    def current_mode(self) -> int:
+        return MODE_CONFIG if self._mode is None else self._mode
 
     def _build_menu(self) -> None:
         view = self.menuBar().addMenu("视图")
-        for d in self._docks:
-            view.addAction(d.toggleViewAction())
-            d.toggleViewAction().toggled.connect(self._update_empty_state)
+
+        # 第一层：去哪个模式（互斥、带快捷键提示）
+        for act in self.mode_actions:
+            view.addAction(act)
         view.addSeparator()
+
+        # 第二层：当前舞台上放什么（显隐）
+        tpl = self.dock_templates.toggleViewAction()
+        tpl.setText("显示模板库")
+        self.act_toggle_templates = tpl
+        view.addAction(tpl)
+        self.act_show_json = view.addAction("显示最终 JSON",
+                                            self._show_preview_tab)
+        view.addSeparator()
+
         self.act_reset_layout = view.addAction("重置布局", self._reset_layout)
         self.act_reset_layout.setShortcut("Ctrl+Shift+R")
         self.addAction(self.act_reset_layout)  # 菜单栏不可见时快捷键照样生效
@@ -452,44 +538,12 @@ class MainWindow(QMainWindow):
         settings.addAction(self.act_preferences)          # Ctrl+, 在 _apply_shortcuts 里挂
         settings.addAction("快捷键…", self._edit_shortcuts)
 
-        # 空状态：全部面板被关掉时占据中央，给出恢复入口。平时隐藏——隐藏的
-        # 中央控件在 QMainWindow 布局里不占空间，面板照常铺满。
-        empty = QWidget()
-        elay = QVBoxLayout(empty)
-        elay.addStretch(1)
-        msg = QLabel("所有面板都已关闭")
-        msg.setObjectName("title")
-        msg.setAlignment(Qt.AlignCenter)
-        elay.addWidget(msg)
-        hint = QLabel("可在「视图」菜单单独打开某个面板，或恢复默认布局（Ctrl+Shift+R）")
-        hint.setObjectName("hint")
-        hint.setAlignment(Qt.AlignCenter)
-        elay.addWidget(hint)
-        btn = QPushButton("恢复默认布局")
-        btn.setObjectName("primary")
-        btn.clicked.connect(self._reset_layout)
-        brow = QHBoxLayout()
-        brow.addStretch(1)
-        brow.addWidget(btn)
-        brow.addStretch(1)
-        elay.addLayout(brow)
-        elay.addStretch(2)
-        self._empty_state = empty
-        self.setCentralWidget(empty)
-        empty.hide()
-
-    def _any_panel_open(self) -> bool:
-        # 用 isHidden（显式关闭标记）而非 toggleViewAction().isChecked()：
-        # 后者在窗口首次 show 之前不同步，启动时会误报"全部关闭"。
-        # 标签页里被遮住的面板不算关闭，且同组至少一个非 hidden，判断不受影响。
-        return any(not d.isHidden() for d in self._docks)
-
-    def _update_empty_state(self, *_args) -> None:
-        self._empty_state.setVisible(not self._any_panel_open())
+    def _show_preview_tab(self) -> None:
+        self.set_mode(MODE_CONFIG)
+        self.config_tabs.setCurrentIndex(1)
 
     def _reset_layout(self) -> None:
         self._default_layout()
-        self._update_empty_state()
         self.statusBar().showMessage("已恢复默认布局", 3000)
 
     def _apply_shortcuts(self) -> None:
@@ -497,6 +551,11 @@ class MainWindow(QMainWindow):
         self.act_run.setShortcut(primary_shortcut("run_experiment"))
         self.act_preferences.setShortcut(primary_shortcut("preferences"))
         self.audit_panel.btn_load.setShortcut(primary_shortcut("reload_audit"))
+        for index, _label, action_key, _tip in MODES:
+            self.mode_actions[index].setShortcut(primary_shortcut(action_key))
+        self.act_show_json.setShortcut(primary_shortcut("show_preview"))
+        self.act_toggle_templates.setShortcut(
+            primary_shortcut("toggle_templates"))
 
     def _edit_shortcuts(self) -> None:
         dlg = ShortcutDialog(self)
@@ -505,8 +564,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("快捷键已更新", 3000)
 
     def _reveal_config_key(self, key: str) -> None:
-        self.dock_config.show()
-        self.dock_config.raise_()
+        # 审计里点配置键 = 跳到配置模式并定位字段，不是把配置面板顶到前面
+        self.set_mode(MODE_CONFIG)
+        self.config_tabs.setCurrentIndex(0)
         self.config_panel.reveal_key(key)
 
     def _wire(self) -> None:
@@ -544,21 +604,24 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(geo)
         if state is not None:
             self.restoreState(state, LAYOUT_VERSION)
-        # 存档里一个面板都没开（例如上次把所有面板都关了再退出）→ 不沿用，
-        # 回到默认布局，避免每次启动都是一个空窗口
-        if not self._any_panel_open():
-            self._default_layout()
-        self._update_empty_state()
+        # 模式是主状态；模板库显隐按每个模式各记一份，不从 saveState 继承
+        try:
+            mode = int(self.settings.value("layout/mode", MODE_CONFIG))
+        except (TypeError, ValueError):
+            mode = MODE_CONFIG
+        self.set_mode(mode)
 
     def reset_saved_layout(self) -> None:
         """丢弃已保存的布局并恢复默认（expf ui --reset-layout 用）。"""
         self.settings.remove("layout/state")
         self.settings.remove("layout/geometry")
+        self.settings.remove("layout/mode")
         self._reset_layout()
 
     def closeEvent(self, event) -> None:
         self.settings.setValue("layout/geometry", self.saveGeometry())
         self.settings.setValue("layout/state", self.saveState(LAYOUT_VERSION))
+        self.settings.setValue("layout/mode", self.current_mode())
         if getattr(self, "_warmup_timer", None) is not None:
             self._warmup_timer.stop()          # 关窗后别再为历史设备/队列刷新做无谓工作
         super().closeEvent(event)
@@ -669,7 +732,9 @@ class MainWindow(QMainWindow):
 
     def _refresh_preview(self) -> None:
         cfg = self.build_submit_config()
-        self.config_panel.set_field_count(self.preview_panel.show_config(cfg))
+        n = self.preview_panel.show_config(cfg)
+        self.config_panel.set_field_count(n)
+        self.config_tabs.setTabText(1, f"最终 JSON · {n}键")
         pname = ((cfg.get("config") or {}).get("exp_ctx") or {}).get("platform") or "-"
         self.platform_label.setText(f"平台驱动: {pname}")
 
@@ -732,9 +797,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "无法入队", f"入队失败: {r}")
             return
         self._ensure_scheduler_async()
-        self.dock_queue.show()
-        self.dock_queue.raise_()
-        self.queue_panel.refresh()
+        self.set_mode(MODE_RUN)             # 入队后跟到运行模式（set_mode 会刷新队列）
         self._reload_device_history(force=True)     # 新入队的设备立刻出现在下拉历史里
         self.statusBar().showMessage(f"已入队: {exp_id} ({r})", 5000)
 
@@ -795,8 +858,7 @@ class MainWindow(QMainWindow):
         self.audit_panel.update_candidates([run_dir])
         self.audit_panel.dir_combo.setCurrentText(run_dir)
         self.audit_panel.load_run(run_dir)
-        self.dock_audit.show()
-        self.dock_audit.raise_()
+        self.set_mode(MODE_AUDIT)
 
     def _update_audit_candidates(self) -> None:
         from exp_framework.utils.exp_lock import exp_lock_iter_runs

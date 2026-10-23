@@ -35,6 +35,19 @@ QToolBar QToolButton#primary {{
 }}
 QToolBar QToolButton#primary:hover {{ background: {ACCENT_HOVER}; }}
 
+/* ---- 左侧模式栏：导航，不是工具栏 ---- */
+QToolBar#toolbar_modes {{
+    background: {NAV_BG}; border: none; border-right: 1px solid {BORDER};
+    padding: 6px 4px; spacing: 2px;
+}}
+QToolBar#toolbar_modes QToolButton {{
+    padding: 10px 6px; border-radius: 6px; color: {MUTED};
+}}
+QToolBar#toolbar_modes QToolButton:hover {{ background: #ffffff; color: {TEXT}; }}
+QToolBar#toolbar_modes QToolButton:checked {{
+    background: {ACCENT_SOFT}; color: {ACCENT}; font-weight: 600;
+}}
+
 /* ---- 测试目标：传输卡片（参照 Perfetto 的 Record 页）---- */
 QFrame#transportCard {{
     background: #ffffff; border: 1px solid {BORDER}; border-radius: 8px;

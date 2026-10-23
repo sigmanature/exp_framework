@@ -224,16 +224,19 @@ python3 scripts/expf_ui_driver.py  # offscreen acceptance driver (QTest)
   (`~/.cache/expf/qt_preflight.json`; `--force-preflight` re-checks), scheduler spawn runs in a background thread,
   and device-history / first queue refresh happen after the first frame. `expf ui --screenshot ...` now works
   without the `--` workaround.
-- Layout: five dockable panels — 模板库 / 配置 / 最终 JSON / 运行队列 / 运行审计.
-  Each can be dragged, floated into its own window, closed and restored from
-  the 视图 menu (视图 → 重置布局 restores the default); the layout persists.
+- Layout: one stage + three modes — 配置 (`Ctrl+1`) / 运行 (`Ctrl+2`) / 审计 (`Ctrl+3`).
+  The stage always gets the full window width; only the current mode's panel is shown,
+  so no view has to share columns with an unrelated one. 模板库 is a collapsible left
+  dock (`Ctrl+B`) whose state is remembered per mode (expanded in 配置, collapsed elsewhere).
+  The 视图 menu switches modes, toggles 模板库, jumps to 最终 JSON (`Ctrl+J`), and resets
+  the layout; mode shortcuts are editable under 设置 → 快捷键….
 - 配置 panel follows the Perfetto record-page pattern: a section rail
   (backend / platform / exp_ctx / precondition / sysctl_nodes / boot_params /
   sample_config / 其它) narrows the field tree to that subtree. The template
   `name` (formerly `_template`) is shown as the panel title, not as a field.
 - Templates come from `config/*.json`; checkboxes decide which fields survive
-  into the submitted config (the bottom JSON preview shows exactly what will
-  be submitted). Serial / platform / exp_name are per-run toolbar parameters (设备 / 平台 / 实验名).
+  into the submitted config (the 最终 JSON tab shows exactly what will be
+  submitted). Serial / platform / exp_name are per-run toolbar parameters (设备 / 平台 / 实验名).
 - "入队运行" calls `exp_lock_enqueue` (writes `run_specs/<exp_id>.json` +
   a `queued` entry in `~/.worklog/run_cursor.json`) and ensures the
   scheduler daemon is running; the scheduler is the sole process that spawns
