@@ -33,11 +33,21 @@ def _make_window(testcase):
 
     MainWindow.__init__ 会调 ensure_scheduler()（GUI 打开即确保调度器在跑）。不打桩的话，每跑一次这些测试
     就会真的拉起一个脱离的调度器守护进程（继承测试的 EXP_CURSOR_FILE 等环境变量，一直活着、还跟着代码变更 re-exec）——
-    曾因此泄漏过一个常驻进程 7.5 小时。所有构造窗口的测试都走这里，别直接 MainWindow()。"""
+    曾因此泄漏过一个常驻进程 7.5 小时。所有构造窗口的测试都走这里，别直接 MainWindow()。
+
+    设备候选也会在启动时读 run_cursor + 探测 adb：测试必须隔离，否则下拉里是运行测试那台机器的真实设备，
+    断言（例如“换到 ssh 后设备为空”）会随环境漂移。"""
     from unittest import mock
     p = mock.patch("exp_framework.scheduler.ensure_scheduler", return_value=True)
     p.start()
     testcase.addCleanup(p.stop)
+    p2 = mock.patch("exp_framework.ui.device_logic.load", return_value=([], []))
+    p2.start()
+    testcase.addCleanup(p2.stop)
+    p3 = mock.patch("exp_framework.ui.main_window.MainWindow._probe_devices_async",
+                    return_value=None)
+    p3.start()
+    testcase.addCleanup(p3.stop)
     from exp_framework.ui.main_window import MainWindow
     win = MainWindow()
     testcase.addCleanup(win.close)

@@ -23,6 +23,8 @@ DEFAULTS: Dict[str, Dict] = {
                        "editable": True},
     "reload_audit": {"label": "重新载入审计", "keys": ["F5"],
                      "editable": True},
+    "preferences": {"label": "首选项（编辑器 / 目录）", "keys": ["Ctrl+,"],
+                    "editable": True},
     "open_in_editor": {"label": "在编辑器中打开（鼠标）",
                        "keys": ["Ctrl+Click"], "editable": False},
 }

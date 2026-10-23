@@ -40,7 +40,9 @@ from exp_framework.ui.config_panel import ConfigPanel
 from exp_framework.ui.shortcuts import ShortcutDialog, load as load_shortcuts, primary as primary_shortcut
 from exp_framework.ui.preview_panel import PreviewPanel
 from exp_framework.ui.queue_panel import QueuePanel
+from exp_framework.ui import device_logic as dl
 from exp_framework.ui import target_logic as tl
+from exp_framework.ui.device_combo import DeviceCombo
 from exp_framework.ui.target_panel import (ConnectionOptionsDialog, TargetStrip, bridge,
                                            run_connection_test)
 from exp_framework.ui.registry import validate_case_platform
@@ -65,7 +67,9 @@ class SettingsDialog(QDialog):
         self.settings = settings
         self.setMinimumWidth(720)
         form = QFormLayout(self)
+        self._add_section(form, "编辑器（共享偏好：expf CLI / log_view 读同一份）")
         self._build_editor_rows(form)
+        self._add_section(form, "本界面")
         self.tpl_edit = QLineEdit(settings.value(
             "template_dir", str(REPO_ROOT / "config")))
         form.addRow("模板目录", self.tpl_edit)
@@ -81,6 +85,13 @@ class SettingsDialog(QDialog):
         btns.accepted.connect(self.accept)
         btns.rejected.connect(self.reject)
         form.addRow(btns)
+
+    @staticmethod
+    def _add_section(form, text: str) -> None:
+        """对话框里的分区标题。首选项以前只有一行行输入框，用户找不到编辑器设置。"""
+        lbl = QLabel(text)
+        lbl.setStyleSheet("font-weight:600; padding-top:8px;")
+        form.addRow(lbl)
 
     # ---- 编辑器（共享偏好）----
 
@@ -100,8 +111,9 @@ class SettingsDialog(QDialog):
             err.setStyleSheet("color:#b00020")
             err.setWordWrap(True)
             form.addRow(err)
-        hint = QLabel("占位符 {file} 文件、{line} 行号、{dir} 所在目录；不经 shell。例: code --goto {file}:{line}。"
-                      "留空 = 不设置，回退 $VISUAL → $EDITOR → code。同一份文件 expf CLI 与 log_view 也在用。")
+        hint = QLabel(f"编辑器命令保存在共享偏好文件 {P.user_file()}（expf CLI 与 log_view 读同一份）。"
+                      "占位符 {file} 文件、{line} 行号、{dir} 所在目录；不经 shell。例: code --goto {file}:{line}。"
+                      "留空 = 不设置，回退 $VISUAL → $EDITOR → code。")
         hint.setWordWrap(True)
         form.addRow(hint)
         for key, attr, label in self.EDITOR_KEYS:
@@ -204,7 +216,7 @@ class SettingsDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
-    devices_ready = Signal(list)  # adb devices 刷新完成（子线程 -> 主线程）
+    devices_ready = Signal(list, str, bool)  # (在线设备, 错误, 是否手动刷新) 子线程 -> 主线程
 
     def __init__(self):
         super().__init__()
@@ -213,6 +225,12 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("expf", "ui")
         self._tpl_default: Dict[str, str] = {}
         self._tpl_mtime: Optional[float] = None
+        # 设备候选：在线（adb devices）+ 历史（run_cursor / 归档）。只读，写队列仍只走 exp_lock。
+        self._device_records: List[dl.DeviceRecord] = []
+        self._live_serials: List[str] = []
+        self._device_warnings: List[str] = []
+        self._device_store_stamp: tuple = ()
+        self._last_probe = 0.0
         # 测试目标（传输）：由“测试目标”区域独占，不在配置树里；提交/预览/另存为模板时注入 config.transport
         self._transport_name = ""
         self._transport_settings: Dict[str, Any] = {}
@@ -243,6 +261,7 @@ class MainWindow(QMainWindow):
         self._tpl_default = {"platform": self.platform_combo.currentText(), "exp_name": ""}
         # 还没载入任何模板时也要有一个选中的传输（跟着当前平台的默认），否则卡片全灰、设备输入没提示
         self._set_transport(tl.default_transport(self.platform_combo.currentText().strip()) or "adb", {}, explicit=False)
+        self._reload_device_history(force=True)     # 启动即列出历史设备（只读 cursor；不阻塞）
 
         self.template_panel.set_directory(self._template_dir())
 
@@ -277,13 +296,13 @@ class MainWindow(QMainWindow):
         self.addToolBar(tb)
 
         tb.addWidget(QLabel("设备"))
-        self.serial_combo = QComboBox()
-        self.serial_combo.setEditable(True)
-        self.serial_combo.setMinimumWidth(180)
+        self.serial_combo = DeviceCombo()
+        self.serial_combo.setMinimumWidth(200)
+        self.serial_combo.setToolTip("下拉里：绿点 = 当前 adb devices 探测到的；灰圈 = 历史上用过的（来自 run_cursor）")
         tb.addWidget(self.serial_combo)
         refresh_btn = QToolButton()
         refresh_btn.setText("⟳")
-        refresh_btn.setToolTip("刷新 adb devices")
+        refresh_btn.setToolTip("刷新 adb devices，并重读历史设备")
         refresh_btn.clicked.connect(self._refresh_devices)
         self._refresh_action = tb.addWidget(refresh_btn)         # 只有 adb 能枚举设备，其它传输隐藏它
 
@@ -315,12 +334,15 @@ class MainWindow(QMainWindow):
                 ("用编辑器打开", "用外部编辑器打开当前模板", self._open_editor),
                 ("重新加载", "从磁盘重载当前模板（勾选态保留，值以磁盘为准）",
                  self._reload_template_from_disk),
-                ("另存为模板", "把当前勾选/编辑结果存为新模板", self._save_as_template),
-                ("设置", "编辑器 / 模板目录 / 输出目录", self._open_settings)):
+                ("另存为模板", "把当前勾选/编辑结果存为新模板", self._save_as_template)):
             act = QAction(text, self)
             act.setToolTip(tip)
             act.triggered.connect(slot)
             tb.addAction(act)
+        self.act_preferences = QAction("首选项…", self)
+        self.act_preferences.setToolTip("首选项：编辑器命令 / 模板目录 / 输出目录（Ctrl+,）")
+        self.act_preferences.triggered.connect(self._open_settings)
+        tb.addAction(self.act_preferences)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         tb.addWidget(spacer)
@@ -391,7 +413,10 @@ class MainWindow(QMainWindow):
         self.act_reset_layout = view.addAction("重置布局", self._reset_layout)
         self.act_reset_layout.setShortcut("Ctrl+Shift+R")
         self.addAction(self.act_reset_layout)  # 菜单栏不可见时快捷键照样生效
-        view.addAction("快捷键…", self._edit_shortcuts)
+
+        settings = self.menuBar().addMenu("设置")
+        settings.addAction(self.act_preferences)          # Ctrl+, 在 _apply_shortcuts 里挂
+        settings.addAction("快捷键…", self._edit_shortcuts)
 
         # 空状态：全部面板被关掉时占据中央，给出恢复入口。平时隐藏——隐藏的
         # 中央控件在 QMainWindow 布局里不占空间，面板照常铺满。
@@ -436,6 +461,7 @@ class MainWindow(QMainWindow):
     def _apply_shortcuts(self) -> None:
         self.act_reset_layout.setShortcut(primary_shortcut("reset_layout"))
         self.act_run.setShortcut(primary_shortcut("run_experiment"))
+        self.act_preferences.setShortcut(primary_shortcut("preferences"))
         self.audit_panel.btn_load.setShortcut(primary_shortcut("reload_audit"))
 
     def _edit_shortcuts(self) -> None:
@@ -462,6 +488,7 @@ class MainWindow(QMainWindow):
         self.audit_panel.config_key_activated.connect(self._reveal_config_key)
         self.audit_panel.open_path_requested.connect(self._open_path)
         self.serial_combo.currentTextChanged.connect(self._toolbar_changed)
+        self.serial_combo.refresh_requested.connect(self._on_device_dropdown_opened)
         self.platform_combo.currentTextChanged.connect(self._toolbar_changed)
         self.exp_name_edit.textChanged.connect(self._toolbar_changed)
         self.out_edit.editingFinished.connect(lambda: self.settings.setValue(
@@ -665,17 +692,19 @@ class MainWindow(QMainWindow):
         self.dock_queue.show()
         self.dock_queue.raise_()
         self.queue_panel.refresh()
+        self._reload_device_history(force=True)     # 新入队的设备立刻出现在下拉历史里
         self.statusBar().showMessage(f"已入队: {exp_id} ({r})", 5000)
 
     # ---------------- 周期任务 ----------------
 
     def _monitor_tick(self) -> None:
-        """2s：模板热刷新 + 队列看板刷新 + 审计候选。调度由 scheduler 管。"""
+        """2s：模板热刷新 + 队列看板刷新 + 审计候选 + 历史设备（只在 cursor 变了时重读）。"""
         try:
             self._poll_template_mtime()
             if self.template_panel.poll():
                 self.statusBar().showMessage(
                     "模板库已刷新（检测到后台配置变更）", 4000)
+            self._reload_device_history()
         finally:
             self.queue_panel.refresh()
             self._update_audit_candidates()
@@ -784,15 +813,16 @@ class MainWindow(QMainWindow):
         self.target_strip.show_result(None, "")
         hint = tl.device_hint(name)
         self.serial_combo.lineEdit().setPlaceholderText(hint.placeholder)
-        self.serial_combo.setToolTip(hint.tooltip)
+        self.serial_combo.setToolTip(
+            hint.tooltip + "\n下拉里：绿点 = 当前探测到的设备；灰圈 = 历史上用过的设备（来自 run_cursor，只读）")
         self._refresh_action.setVisible(hint.show_refresh)
+        self.serial_combo.setEnabled(True)          # 先恢复可编辑，切换候选时才读得到旧文本
+        self._apply_device_candidates()             # 换传输 → 候选跟着换，记住各传输上次的设备
         if hint.fixed:
             self.serial_combo.setCurrentText(hint.fixed)
             self.serial_combo.setEnabled(False)
-        else:
-            if not self.serial_combo.isEnabled() and self.serial_combo.currentText() == "local":
-                self.serial_combo.setCurrentText("")                     # 离开“本机”时别把固定的 local 带走
-            self.serial_combo.setEnabled(True)
+        elif name == "adb":
+            self._probe_devices_async()             # 打开就顺手探测一次（节流），不用先点 ⟳
         self._filter_platforms()
         self.preview_timer.start()
 
@@ -849,26 +879,92 @@ class MainWindow(QMainWindow):
         if token is self._test_token:
             self.target_strip.show_result(ok, ("✓ " if ok else "✗ ") + text)
 
+    # ---------------- 设备候选（在线 + 历史） ----------------
+
+    def _apply_device_candidates(self) -> None:
+        """把当前传输的候选喂给设备下拉：在线（adb 探测）在前，历史按最近使用排。"""
+        live = self._live_serials if self._transport_name == "adb" else []
+        exclude = () if self._transport_name == "local" else ("local",)   # `local` 是 local 传输的固定标识
+        picked = dl.choices(self._device_records, self._transport_name,
+                            live=live, exclude=exclude)
+        self.serial_combo.set_candidates(self._transport_name, picked)
+
+    @staticmethod
+    def _device_store_stamp_now() -> tuple:
+        """cursor / 归档的 mtime：只在变化时重读，避免 2s 轮询反复解析大 JSON。"""
+        from exp_framework.utils import exp_lock
+        stamp = []
+        for path in (exp_lock.CURSOR_FILE, exp_lock.HISTORY_FILE):
+            try:
+                stamp.append(os.path.getmtime(path))
+            except OSError:
+                stamp.append(0.0)
+        return tuple(stamp)
+
+    def _reload_device_history(self, force: bool = False) -> None:
+        """重读 run_cursor（+归档）里的历史设备。只读；文件坏了只提示，不阻断界面。"""
+        stamp = self._device_store_stamp_now()
+        if not force and stamp == self._device_store_stamp:
+            return
+        try:
+            records, warnings = dl.load()
+        except Exception as exc:                  # 防御：设备候选永远不该拖垮主窗
+            records, warnings = [], [f"历史设备读取失败：{type(exc).__name__}: {exc}"]
+        self._device_records = records
+        self._device_store_stamp = stamp
+        if warnings and warnings != self._device_warnings:
+            self.statusBar().showMessage(warnings[0], 10000)
+        self._device_warnings = warnings
+        self._apply_device_candidates()
+
+    def _on_device_dropdown_opened(self) -> None:
+        """用户展开下拉：顺手更新历史；adb 模式下再探测一次（节流，不卡界面）。"""
+        self._reload_device_history()
+        if self._transport_name == "adb":
+            self._probe_devices_async()
+
     def _refresh_devices(self) -> None:
-        settings = dict(self._transport_settings) if self._transport_name == "adb" else {}
+        """⟳：强制重读历史 + 重新探测 adb devices。"""
+        self._reload_device_history(force=True)
+        self._probe_devices_async(manual=True)
+
+    def _probe_devices_async(self, manual: bool = False) -> None:
+        """后台探测 adb devices（尊重 adb_bin 设置）。失败保留旧列表并说明原因。"""
+        if self._transport_name != "adb":
+            return
+        now = time.monotonic()
+        if not manual and now - self._last_probe < 5.0:
+            return
+        self._last_probe = now
+        settings = dict(self._transport_settings)
+        if manual:
+            self.statusBar().showMessage("正在探测 adb devices…", 2000)
 
         def work():
+            err = ""
             try:
                 from exp_framework.transport import create_transport
-                serials = create_transport("adb", settings).devices()        # 尊重 adb_bin 设置
-            except Exception:
-                serials = []
-            self.devices_ready.emit(serials)
+                serials = create_transport("adb", settings).devices()
+            except Exception as exc:
+                serials, err = [], f"{type(exc).__name__}: {exc}"
+            self.devices_ready.emit(list(serials), err, manual)
 
-        threading.Thread(target=work, daemon=True).start()
+        threading.Thread(target=work, daemon=True, name="expf_adb_devices").start()
 
-    def _on_devices(self, serials: List[str]) -> None:
-        cur = self.serial_combo.currentText()
-        for s in serials:
-            if self.serial_combo.findText(s) < 0:
-                self.serial_combo.addItem(s)
-        if serials and cur not in serials:
-            self.serial_combo.setCurrentText(serials[0])
+    def _on_devices(self, serials: List[str], error: str, manual: bool) -> None:
+        if not error:
+            self._live_serials = [str(s).strip() for s in serials if str(s).strip()]
+            self._apply_device_candidates()
+        if error:
+            self.statusBar().showMessage(f"adb devices 失败（保留旧列表）：{error}", 10000)
+            return
+        cur = self.serial_combo.currentText().strip()
+        if self._live_serials and cur and cur not in self._live_serials:
+            self.statusBar().showMessage(
+                f"当前设备 {cur} 不在线；在线的是 {', '.join(self._live_serials)}（可在下拉选绿点设备）", 10000)
+        elif manual:
+            self.statusBar().showMessage(
+                f"adb 探测到 {len(self._live_serials)} 台设备（下拉绿点）；灰圈为历史设备", 6000)
 
     def capture_screenshot(self, path: str, select_template: str = "") -> None:
         if select_template:

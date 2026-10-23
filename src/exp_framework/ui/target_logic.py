@@ -58,13 +58,17 @@ def platforms_supporting(transport_name: str) -> List[str]:
     return [n for n, cls in platforms.items() if transport_name in tuple(getattr(cls, "transports", ("adb",)))]
 
 
-def default_transport(platform: str) -> Optional[str]:
-    """平台的默认传输（transports 的第一个）；平台不认识返回 None。"""
+def platform_transports(platform: str) -> Tuple[str, ...]:
+    """平台声明的传输（第一个是默认）；不认识的平台返回空。"""
     platforms, _ = _registries()
     cls = platforms.get(platform)
-    if cls is None:
-        return None
-    return tuple(getattr(cls, "transports", ("adb",)))[0]
+    return tuple(getattr(cls, "transports", ("adb",))) if cls is not None else ()
+
+
+def default_transport(platform: str) -> Optional[str]:
+    """平台的默认传输（transports 的第一个）；平台不认识返回 None。"""
+    options = platform_transports(platform)
+    return options[0] if options else None
 
 
 def cards() -> List[CardInfo]:

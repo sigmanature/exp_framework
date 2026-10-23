@@ -60,11 +60,38 @@ def check(name: str, cond: bool, detail: str = ""):
 
 app = QApplication.instance() or QApplication([])
 apply_theme(app)
+
+# 设备候选的“在线”部分来自真实 adb；验收驱动不碰真实设备，历史部分用临时 cursor 种子。
+MainWindow._probe_devices_async = lambda self, manual=False: None
+for _platform, _device in (("pixel", "HIST_ADB_1"), ("linux", "hist@host")):
+    exp_lock.exp_lock_enqueue(_platform, _device, {
+        "exp_id": f"seed_{_platform}", "out_base": str(_TMP),
+        "run_dir": str(_TMP / f"seed_{_platform}"), "config_path": "",
+        "agent_tool": "driver"})
+
 win = MainWindow()
 win.resize(1680, 980)
 win._default_layout()  # 不受真实用户保存的布局影响
 win.show()
 app.processEvents()
+
+# 0. 设备下拉：历史设备从 run_cursor 自动出现，换传输会记住各自的设备
+check("device dropdown lists adb history from run_cursor",
+      "HIST_ADB_1" in [win.serial_combo.itemText(i)
+                       for i in range(win.serial_combo.count())])
+check("adb history is selected when nothing was probed",
+      win.serial_combo.currentText() == "HIST_ADB_1",
+      win.serial_combo.currentText())
+win._on_transport_chosen("ssh")
+app.processEvents()
+check("switching to ssh lists linux history and picks it",
+      [win.serial_combo.itemText(i) for i in range(win.serial_combo.count())] == ["hist@host"]
+      and win.serial_combo.currentText() == "hist@host",
+      f"{win.serial_combo.currentText()} / {[win.serial_combo.itemText(i) for i in range(win.serial_combo.count())]}")
+win._on_transport_chosen("adb")
+app.processEvents()
+check("switching back restores the adb device",
+      win.serial_combo.currentText() == "HIST_ADB_1", win.serial_combo.currentText())
 
 tp, cp, m = win.template_panel, win.config_panel, win.model
 tpl_dir = _TMP / "templates"

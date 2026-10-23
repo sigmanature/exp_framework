@@ -71,7 +71,7 @@ expf -c editor.command='subl {file}:{line}' config test-open
 
 ## 5. 各处怎么用
 
-- **expf UI**：首选项对话框里编辑 `editor.command` / `editor.dir_command`——输入时实时显示“保存后实际使用什么、来自哪”
+- **expf UI**：菜单 **设置 → 首选项…**（`Ctrl+,`，工具栏上也有“首选项…”）里编辑 `editor.command` / `editor.dir_command`——输入时实时显示“保存后实际使用什么、来自哪”
   和模板问题；有环境变量/`-c` 会覆盖你输入的值时给出警告；每个字段旁有“测试打开”按钮，用**对话框里当前输入**
   （未保存也行）真的打开一次，并显示运行的命令与结果。留空保存 = 从文件删除该键。模板目录、默认输出目录仍是
   界面私有设置（QSettings），不在共享文件里。
