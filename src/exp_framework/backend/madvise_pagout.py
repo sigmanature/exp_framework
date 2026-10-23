@@ -3,14 +3,23 @@
 框架职责：设备准备编排（ensure_awake）、tasktime/odpm/vmstat 采样、
 信号清理、manifest 归档（sample_config 驱动）。
 本后端职责：锁 max 覆盖、冷却（组参数设置与自检由 runner 通用逻辑承担）、
-绑核 bench 循环、order2 采样、收尾等待（kcompressd 稳定双判据）、tsv 产物。
+绑核 bench 循环、multi_pages 前后快照、收尾等待（kcompressd 稳定双判据）、tsv 产物。
+run() 一次调用 `bench --rounds N`，复用 bench 自己的轮间
+`MADV_DONTNEED` 清理；不按框架最外层 round 每轮起一个进程。
+
+可选 `backend_config["framework_stop"] = true`：prepare 末尾执行 init 的
+`stop`（停 Android framework），回读 system_server 消失后才进入测试；
+cleanup 执行 `start` 并等 system_server 回来（异常/取消路径同样恢复）。
+注意：framework 停掉后依赖 framework/dumpsys 的采样器（power/ODPM、
+logcat）可能拿不到数据，需要自行确认或关闭。
 
 用法：expf enqueue --serial <s> --config config/madvise_pagout_config.json
 """
 import os
 import subprocess
 import sys
-from typing import Dict, Any, Optional
+import time
+from typing import Dict, Any, List, Optional
 
 from exp_framework import transport
 from exp_framework.utils import device_nodes
@@ -27,6 +36,11 @@ ZRAM = "/sys/block/zram0"
 MP_STAT = ZRAM + "/multi_pages_stat"
 MM_STAT = ZRAM + "/mm_stat"
 
+# framework_stop：stop/start 后的 system_server 回读超时与轮询间隔。
+_FW_STOP_TIMEOUT_S = 30
+_FW_START_TIMEOUT_S = 120
+_FW_POLL_S = 0.5
+
 
 @register("madvise_pagout")
 class MadvisePagout(Experiment):
@@ -41,6 +55,7 @@ class MadvisePagout(Experiment):
         group = str(self._cfg("group", ""))
         if group not in GROUPS:
             raise RuntimeError(f"bad group {group!r} (expect {GROUPS})")
+        framework_stop = self._framework_stop_enabled()
         self.group = group
         self.rounds = int(self._cfg("rounds", 100))
         self.pin_cpu = str(self._cfg("pin_cpu", "0x80"))
@@ -60,45 +75,149 @@ class MadvisePagout(Experiment):
             self.serial, f"cat {MP_STAT}", timeout_s=15, check=False).strip()
         print(f"[{self.serial}] group={group} rounds={self.rounds} "
               f"pin={self.pin_cpu} baseline_mp={baseline}", file=sys.stderr)
+
+        # 4) 可选：进测试前停 Android framework（放在所有设备命令之后，
+        #    避免 stop 后还要走 dumpsys/pm；停不下来就 fail-fast）
+        stop_fields = (self._stop_framework() if framework_stop
+                       else {"framework_stopped": False})
         return {"group": group, "rounds": self.rounds,
-                "pin_cpu": self.pin_cpu}
+                "pin_cpu": self.pin_cpu, **stop_fields}
 
     # ---------------- run ----------------
 
     def run(self) -> Dict[str, Any]:
         tsv = self.work_dir / f"{self.group}.tsv"
         with tsv.open("w", encoding="utf-8") as f:
-            f.write("group round write_s pageout_s order2_large_pages "
-                    "orig_delta compr_delta huge_delta\n")
+            f.write("group round write_s pageout_s orig_delta "
+                    "compr_delta huge_delta\n")
 
-        rounds_done = 0
-        for r in range(1, self.rounds + 1):
-            if self.stop_event.is_set():
-                print(f"[{self.serial}] stop requested, break at round {r}",
-                      file=sys.stderr)
-                break
-            out = transport.shell_root(
-                self.serial,
-                f"taskset {self.pin_cpu} {self.bench_remote} --rounds 1",
-                timeout_s=120, check=False)
-            fields = self._parse_bench(out)
-            order2 = transport.shell_root(
-                self.serial, f"awk '{{print $2}}' {MP_STAT}",
-                timeout_s=15, check=False).strip()
-            if not fields or not order2:
-                print(f"[{self.serial}] round {r} parse fail:\n{out}",
-                      file=sys.stderr)
-                continue
-            with tsv.open("a", encoding="utf-8") as f:
-                f.write(f"{self.group} {r} {fields} {order2}\n")
-            rounds_done = r
-            if r % 20 == 0:
-                print(f"[{self.serial}] {self.group} round {r}/{self.rounds} "
-                      f"pageout={fields.split()[1]}s", file=sys.stderr)
+        if self.stop_event.is_set():
+            print(f"[{self.serial}] stop requested before bench, skip",
+                  file=sys.stderr)
+            return {"rounds_done": 0, "tsv": str(tsv)}
 
-        # 收尾等待已删除：压缩收尾窗口对能耗影响 <2%（实测 tail 占比），
-        # 且 sample_end 的 tasktime/odpm 终止时机不依赖它
-        return {"rounds_done": rounds_done, "tsv": str(tsv)}
+        # 一次进程跑完所有轮次：复用 bench 自己的 --rounds N 循环和轮间
+        # MADV_DONTNEED 清理，避免 expf 每轮 fork/exec 与额外 adb 读取
+        # （进程启动/退出和 adb 往返会混进轮间，污染 pageout 波动对比）。
+        mp_before = self._read_multi_pages()
+        out = transport.shell_root(
+            self.serial,
+            f"taskset {self.pin_cpu} {self.bench_remote} "
+            f"--rounds {self.rounds}",
+            timeout_s=max(120, self.rounds * 10), check=False)
+        rows = self._parse_bench(out)
+        if not rows:
+            raise RuntimeError(
+                f"bench returned no round lines (rounds={self.rounds}):\n{out}")
+
+        with tsv.open("a", encoding="utf-8") as f:
+            for row in rows:
+                f.write(f"{self.group} {row['round']} {row['write_s']} "
+                        f"{row['pageout_s']} {row['orig_delta']} "
+                        f"{row['compr_delta']} {row['huge_delta']}\n")
+
+        mp_after = self._read_multi_pages()
+        (self.work_dir / f"{self.group}_multi_pages.txt").write_text(
+            f"before: {mp_before}\nafter: {mp_after}\n", encoding="utf-8")
+
+        rounds_done = len(rows)
+        if rounds_done != self.rounds:
+            raise RuntimeError(
+                f"bench incomplete: {rounds_done}/{self.rounds} rounds; "
+                f"output tail:\n{out[-500:]}")
+        print(f"[{self.serial}] {self.group} bench done rounds={rounds_done} "
+              f"multi_pages before={mp_before!r} after={mp_after!r}",
+              file=sys.stderr)
+        return {"rounds_done": rounds_done, "tsv": str(tsv),
+                "multi_pages_before": mp_before,
+                "multi_pages_after": mp_after}
+
+    def _read_multi_pages(self) -> str:
+        return transport.shell_root(
+            self.serial, f"cat {MP_STAT}", timeout_s=15,
+            check=False).strip()
+
+    # ---------------- framework stop/start ----------------
+
+    def _framework_stop_enabled(self) -> bool:
+        val = self._cfg("framework_stop", False)
+        if not isinstance(val, bool):
+            raise RuntimeError(
+                f"framework_stop 必须是 boolean，得到 {val!r}")
+        return val
+
+    def _system_server_pids(self) -> str:
+        return transport.shell_root(
+            self.serial, "pidof system_server",
+            timeout_s=10, check=False).strip()
+
+    def _wait_system_server(self, *, present: bool,
+                            timeout_s: float) -> bool:
+        """轮询 system_server 出现/消失；stop_event 只在等消失时提前返回。"""
+        attempts = max(1, int(timeout_s / _FW_POLL_S))
+        for i in range(attempts):
+            if self.stop_event.is_set() and not present:
+                return False
+            if bool(self._system_server_pids()) == present:
+                return True
+            if i + 1 < attempts:
+                time.sleep(_FW_POLL_S)
+        return False
+
+    def _stop_framework(self) -> Dict[str, Any]:
+        print(f"[{self.serial}] framework_stop=on: stop Android framework "
+              f"before workload (system_server pid="
+              f"{self._system_server_pids() or 'none'})", file=sys.stderr)
+        print(f"[{self.serial}] WARN: framework 停掉后 power/ODPM、logcat 等"
+              f"依赖 framework 的采样可能为空", file=sys.stderr)
+        # 先置位：即使 stop 命令本身失败，cleanup 也要尝试 start 恢复。
+        self._framework_stop_active = True
+        transport.shell_root(self.serial, "stop", timeout_s=30, check=False)
+        if self._wait_system_server(present=False,
+                                    timeout_s=_FW_STOP_TIMEOUT_S):
+            print(f"[{self.serial}] framework stopped: system_server gone",
+                  file=sys.stderr)
+            return {"framework_stopped": True}
+        if self.stop_event.is_set():
+            print(f"[{self.serial}] framework stop wait aborted by stop "
+                  f"request", file=sys.stderr)
+            return {"framework_stopped": "aborted_by_stop_request"}
+        pids = self._system_server_pids()
+        raise RuntimeError(
+            f"framework_stop: system_server still running after stop "
+            f"(pidof={pids or 'empty'})")
+
+    def cleanup(self) -> None:
+        """收尾：framework_stop 打开时把 framework 拉回来（含异常/取消路径）。"""
+        if not getattr(self, "_framework_stop_active", False):
+            return
+        last_exc: Optional[BaseException] = None
+        for attempt in (1, 2):
+            try:
+                print(f"[{self.serial}] framework start "
+                      f"(attempt {attempt}/2)", file=sys.stderr)
+                transport.shell_root(self.serial, "start",
+                                     timeout_s=60, check=False)
+                if self._wait_system_server(
+                        present=True, timeout_s=_FW_START_TIMEOUT_S):
+                    self._framework_stop_active = False
+                    print(f"[{self.serial}] framework started: system_server "
+                          f"back (pid={self._system_server_pids()})",
+                          file=sys.stderr)
+                    return
+                last_exc = RuntimeError(
+                    "system_server did not come back after start")
+            except Exception as exc:
+                last_exc = exc
+            if attempt == 1:
+                time.sleep(2)
+        raise RuntimeError(
+            f"framework_stop: failed to restart framework: {last_exc}")
+
+    def device_residuals(self, serial: str) -> List[str]:
+        if getattr(self, "_framework_stop_active", False):
+            return ["framework 仍处于 stopped 状态（system_server 未恢复）"]
+        return []
 
     # ---------------- 工具 ----------------
 
@@ -170,26 +289,33 @@ class MadvisePagout(Experiment):
                                  timeout_s=15, check=False)
 
     @staticmethod
-    def _parse_bench(out: str) -> Optional[str]:
-        """bench 输出 -> 'write_s pageout_s orig_d compr_d huge_d'
-        round N fill=X pageout=Y orig_delta=A compr_delta=B huge_delta=C
-        parts: [round, N, fill=X, pageout=Y, orig_delta=A, compr_delta=B, huge_delta=C]"""
+    def _parse_bench(out: str) -> List[Dict[str, str]]:
+        """bench 输出 -> 每轮一行 dict。
+
+        行格式（bench --rounds N，N 为 0 基）：
+        round 0 fill=X pageout=Y orig_delta=A compr_delta=B huge_delta=C
+        返回的 round 统一为 1 基。
+        """
+        rows: List[Dict[str, str]] = []
         for ln in out.splitlines():
             if not ln.startswith("round "):
                 continue
             parts = ln.split()
-            if len(parts) < 7:
-                return None
+            if len(parts) < 3:
+                continue
             try:
-                write_s = parts[2].split("=")[1]
-                pageout_s = parts[3].split("=")[1]
-                vals = {p.split("=")[0]: p.split("=")[1]
-                        for p in parts[4:] if "=" in p}
-                return (f"{write_s} {pageout_s} "
-                        f"{vals.get('orig_delta', '-1')} "
-                        f"{vals.get('compr_delta', '-1')} "
-                        f"{vals.get('huge_delta', '-1')}")
-            except (IndexError, ValueError):
-                return None
-        return None
+                r = int(parts[1]) + 1
+            except ValueError:
+                continue
+            vals = {p.split("=", 1)[0]: p.split("=", 1)[1]
+                    for p in parts[2:] if "=" in p}
+            rows.append({
+                "round": str(r),
+                "write_s": vals.get("fill", "-1"),
+                "pageout_s": vals.get("pageout", "-1"),
+                "orig_delta": vals.get("orig_delta", "-1"),
+                "compr_delta": vals.get("compr_delta", "-1"),
+                "huge_delta": vals.get("huge_delta", "-1"),
+            })
+        return rows
 

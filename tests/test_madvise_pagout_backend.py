@@ -1,0 +1,166 @@
+"""madvise_pagout 后端 framework_stop 单测（adb 全 mock）。"""
+from __future__ import annotations
+
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+sys.path.insert(0, str(SRC))
+
+import exp_framework.backend  # noqa: E402,F401  (register side effect)
+from exp_framework.backend import madvise_pagout as mp  # noqa: E402
+from exp_framework.experiment.experiment import create_experiment  # noqa: E402
+
+
+class FakeDevice:
+    """记录 shell_root 命令；system_server 状态可模拟消失/恢复。"""
+
+    def __init__(self):
+        self.cmds = []
+        self.bench_cmds = []
+        self.bench_output = ""
+        self.running = True
+        self.ignore_stop = False
+        self.start_restores = True
+
+    def __call__(self, serial, cmd, timeout_s=30, check=False, **kwargs):
+        self.cmds.append(cmd)
+        if "madvise_pagout_bench" in cmd:
+            self.bench_cmds.append(cmd)
+            return self.bench_output
+        if cmd == "stop":
+            if not self.ignore_stop:
+                self.running = False
+            return ""
+        if cmd == "start":
+            if self.start_restores:
+                self.running = True
+            return ""
+        if cmd == "pidof system_server":
+            return "1572\n" if self.running else ""
+        if cmd.startswith("cat /sys/block/zram0/multi_pages_stat"):
+            return "0 0\n"
+        return ""
+
+
+class FrameworkStopTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(
+            tempfile.TemporaryDirectory(prefix="expf_madvise_")))
+        self.stop = threading.Event()
+        self.exp = create_experiment("madvise_pagout", {}, {}, "S",
+                                     self.tmp, self.stop)
+        self.dev = FakeDevice()
+        for patcher in (
+                mock.patch.object(mp.transport, "shell_root",
+                                  side_effect=self.dev),
+                mock.patch.object(mp.time, "sleep"),
+                mock.patch.object(self.exp, "_lock_max"),
+                mock.patch.object(self.exp, "_build_and_push_bench")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.exp.backend_config = {
+            "group": "16k_kcompressd", "rounds": 1, "pin_cpu": "80"}
+
+    def _prepare(self, **extra):
+        self.exp.backend_config.update(extra)
+        return self.exp.prepare()
+
+    def test_default_off_does_not_touch_framework(self):
+        meta = self._prepare()
+        self.assertIs(meta["framework_stopped"], False)
+        self.assertNotIn("stop", self.dev.cmds)
+        self.exp.cleanup()
+        self.assertNotIn("start", self.dev.cmds)
+        self.assertTrue(self.dev.running)
+
+    def test_stop_after_prepare_and_cleanup_starts(self):
+        meta = self._prepare(framework_stop=True)
+        self.assertIs(meta["framework_stopped"], True)
+        self.assertIn("stop", self.dev.cmds)
+        self.assertFalse(self.dev.running)
+        self.assertLess(self.dev.cmds.index(
+            "cat /sys/block/zram0/multi_pages_stat"), self.dev.cmds.index("stop"))
+        self.exp.cleanup()
+        self.assertIn("start", self.dev.cmds)
+        self.assertTrue(self.dev.running)
+        self.assertFalse(getattr(self.exp, "_framework_stop_active", False))
+        self.assertEqual(self.exp.device_residuals("S"), [])
+
+    def test_stop_failure_fails_fast_then_cleanup_restores(self):
+        self.dev.ignore_stop = True
+        with self.assertRaises(RuntimeError):
+            self._prepare(framework_stop=True)
+        self.assertTrue(getattr(self.exp, "_framework_stop_active", False))
+        self.exp.cleanup()
+        self.assertIn("start", self.dev.cmds)
+        self.assertTrue(self.dev.running)
+        self.assertFalse(getattr(self.exp, "_framework_stop_active", False))
+
+    def test_stop_wait_aborted_by_stop_event(self):
+        self.stop.set()
+        meta = self._prepare(framework_stop=True)
+        self.assertEqual(meta["framework_stopped"],
+                         "aborted_by_stop_request")
+        self.exp.cleanup()
+        self.assertIn("start", self.dev.cmds)
+        self.assertTrue(self.dev.running)
+
+    def test_cleanup_restart_failure_raises_and_reports_residual(self):
+        self._prepare(framework_stop=True)
+        self.dev.start_restores = False
+        with self.assertRaises(RuntimeError):
+            self.exp.cleanup()
+        self.assertTrue(getattr(self.exp, "_framework_stop_active", False))
+        self.assertTrue(self.exp.device_residuals("S"))
+
+    def test_framework_stop_must_be_boolean(self):
+        with self.assertRaises(RuntimeError):
+            self._prepare(framework_stop="yes")
+        self.assertNotIn("stop", self.dev.cmds)
+
+    def test_run_uses_one_bench_process_with_internal_rounds(self):
+        self.exp.group = "16k_singlepage"
+        self.exp.rounds = 3
+        self.exp.pin_cpu = "80"
+        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
+        self.dev.bench_output = (
+            "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
+            "compr_delta=40 huge_delta=0\n"
+            "round 1 fill=0.02 pageout=0.21 orig_delta=101 "
+            "compr_delta=41 huge_delta=1\n"
+            "round 2 fill=0.03 pageout=0.22 orig_delta=102 "
+            "compr_delta=42 huge_delta=2\n"
+            "avg fill=0.02 pageout=0.21 (n=3)\n")
+        meta = self.exp.run()
+        self.assertEqual(
+            self.dev.bench_cmds,
+            ["taskset 80 /data/local/tmp/madvise_pagout_bench --rounds 3"])
+        self.assertEqual(meta["rounds_done"], 3)
+        tsv = (self.exp.work_dir / "16k_singlepage.tsv").read_text()
+        self.assertEqual(
+            tsv.splitlines()[0],
+            "group round write_s pageout_s orig_delta compr_delta huge_delta")
+        self.assertIn("16k_singlepage 1 0.01 0.20 100 40 0", tsv)
+        self.assertIn("16k_singlepage 3 0.03 0.22 102 42 2", tsv)
+        self.assertFalse(any(c.startswith("awk ") for c in self.dev.cmds))
+
+    def test_run_raises_on_incomplete_bench_output(self):
+        self.exp.group = "16k_singlepage"
+        self.exp.rounds = 2
+        self.exp.pin_cpu = "80"
+        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
+        self.dev.bench_output = (
+            "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
+            "compr_delta=40 huge_delta=0\n")
+        with self.assertRaises(RuntimeError):
+            self.exp.run()
+
+
+if __name__ == "__main__":
+    unittest.main()
