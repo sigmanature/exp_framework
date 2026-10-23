@@ -11,6 +11,7 @@
                                   #    内核事件(:k)用 fp：dwarf 只展开用户栈，
                                   #    且其后处理在有样本时会失败（mv: bad <out>）
       "duration_s": 0,            # >0 -> --duration N；0 -> 跟随本轮（stop 时 SIGINT）
+      "wait_s": 0,                # >0: 目标进程还没出现时最多等这么多秒再 attach
       "out": "simpleperf.data",   # -> -o，并被 pull 到 round_N/<out>
       "extra_args": ""            # 原样透传给 simpleperf record
     }
@@ -80,6 +81,7 @@ def _build_script(cfg: Dict[str, Any]) -> str:
     event = str(cfg.get("event") or "cpu-clock:k")
     callgraph = str(cfg.get("callgraph") or "")
     duration = int(cfg.get("duration_s") or 0)
+    wait_s = int(cfg.get("wait_s") or 0)
     extra = str(cfg.get("extra_args") or "")
 
     args = [f'-e {event}']
@@ -93,6 +95,21 @@ def _build_script(cfg: Dict[str, Any]) -> str:
 
     if target.isdigit():
         pid_line = f'PID={target}'
+    elif wait_s > 0:
+        # 目标进程可能在 sampler.start() 之后才由 backend 拉起：先等它出现，
+        # 再 exec simpleperf attach。pidfile 记录的是本 wrapper 的 $$，exec 后
+        # 仍是 simpleperf 的 PID，stop 的 SIGINT 语义不变。
+        pid_line = (
+            f'PID=""\n'
+            f'i=0\n'
+            f'while [ "$i" -lt {wait_s * 5} ]; do\n'
+            f'    PID=$(/system/bin/pgrep -x {target} 2>/dev/null | head -1)\n'
+            f'    [ -n "$PID" ] && break\n'
+            f'    sleep 0.2\n'
+            f'    i=$((i + 1))\n'
+            f'done\n'
+            f'if [ -z "$PID" ]; then echo "target {target} not running '
+            f'after {wait_s}s" >> {LOGF}; exit 1; fi')
     else:
         # NOTE: pidof can't see kernel threads on Android; pgrep -x can.
         pid_line = (f'PID=$(/system/bin/pgrep -x {target} 2>/dev/null | head -1)\n'
