@@ -258,9 +258,10 @@ class MadvisePagout(Experiment):
                 same_sum += int(row["same_delta"])
             except (TypeError, ValueError):
                 pass
-        if self.pattern == "ones" and same_sum > 0:
-            print(f"[{self.serial}] WARN: pattern=ones 命中 zram same-filled "
-                  f"快路径 same_delta={same_sum} pages；这部分没有走压缩算法",
+        if same_sum > 0:
+            print(f"[{self.serial}] WARN: pattern={self.pattern} 命中 zram "
+                  f"same-filled 快路径 same_delta={same_sum} pages；"
+                  f"这部分没有走压缩算法",
                   file=sys.stderr)
 
         mp_after = self._read_multi_pages()
