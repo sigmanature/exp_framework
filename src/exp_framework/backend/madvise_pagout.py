@@ -100,6 +100,8 @@ class MadvisePagout(Experiment):
         self.pattern = self._resolve_pattern()
         self.size_mb = self._resolve_size_mb()
         self.seed = self._resolve_seed()
+        self.defeat_same_filled = self._resolve_bool(
+            "defeat_same_filled", False)
         framework_stop = self._framework_stop_enabled()
         framework_restore = (self._framework_restore_enabled()
                              if framework_stop else True)
@@ -129,7 +131,8 @@ class MadvisePagout(Experiment):
             self.serial, f"cat {MP_STAT}", timeout_s=15, check=False).strip()
         print(f"[{self.serial}] group={group} mode={self.mode} "
               f"pattern={self.pattern} size_mb={self.size_mb} "
-              f"seed={self.seed} rounds={self.rounds} "
+              f"seed={self.seed} defeat_same_filled={self.defeat_same_filled} "
+              f"rounds={self.rounds} "
               f"pin={self.pin_cpu} baseline_mp={baseline}", file=sys.stderr)
 
         # 4) 可选：进测试前停 Android framework（放在所有设备命令之后，
@@ -140,7 +143,9 @@ class MadvisePagout(Experiment):
             stop_fields["framework_restore"] = framework_restore
         return {"group": group, "mode": self.mode,
                 "pattern": self.pattern, "size_mb": self.size_mb,
-                "seed": self.seed, "rounds": self.rounds,
+                "seed": self.seed,
+                "defeat_same_filled": self.defeat_same_filled,
+                "rounds": self.rounds,
                 "pin_cpu": self.pin_cpu,
                 "bench_pid_file": self.bench_pid_file,
                 "bench_start_delay_s": self.bench_start_delay_s,
@@ -206,6 +211,12 @@ class MadvisePagout(Experiment):
             raise RuntimeError(f"seed 不能为负，得到 {seed}")
         return seed
 
+    def _resolve_bool(self, key: str, default: bool) -> bool:
+        value = self._cfg(key, default)
+        if not isinstance(value, bool):
+            raise RuntimeError(f"{key} 必须是 boolean，得到 {value!r}")
+        return value
+
     # ---------------- run ----------------
 
     def run(self) -> Dict[str, Any]:
@@ -215,6 +226,7 @@ class MadvisePagout(Experiment):
         (self.work_dir / f"{self.group}_env.txt").write_text(
             f"mode: {self.mode}\npattern: {self.pattern}\n"
             f"size_mb: {self.size_mb}\nseed: {self.seed}\n"
+            f"defeat_same_filled: {self.defeat_same_filled}\n"
             f"zram_alg: {env['zram_alg']}\n"
             f"multi_pages_bypass: {env['bypass']}\n"
             f"thp16k: {env['thp16k']}\n", encoding="utf-8")
@@ -281,6 +293,7 @@ class MadvisePagout(Experiment):
         return {"rounds_done": rounds_done, "tsv": str(tsv),
                 "mode": self.mode, "pattern": self.pattern,
                 "size_mb": self.size_mb, "seed": self.seed,
+                "defeat_same_filled": self.defeat_same_filled,
                 "zram_env": env,
                 "multi_pages_before": mp_before,
                 "multi_pages_after": mp_after}
@@ -297,6 +310,9 @@ class MadvisePagout(Experiment):
             self.size_mb = self._resolve_size_mb()
         if not hasattr(self, "seed"):
             self.seed = self._resolve_seed()
+        if not hasattr(self, "defeat_same_filled"):
+            self.defeat_same_filled = self._resolve_bool(
+                "defeat_same_filled", False)
         if not hasattr(self, "rounds"):
             self.rounds = int(self._cfg("rounds", 100))
         if not hasattr(self, "pin_cpu"):
@@ -354,6 +370,8 @@ class MadvisePagout(Experiment):
                 f"--size-mb {self.size_mb} --pattern {self.pattern}")
         if self.seed is not None:
             base += f" --seed {self.seed}"
+        if self.defeat_same_filled:
+            base += " --defeat-same-filled"
         pid_file = getattr(self, "bench_pid_file", "")
         delay = float(getattr(self, "bench_start_delay_s", 0) or 0)
         if not pid_file and delay <= 0:

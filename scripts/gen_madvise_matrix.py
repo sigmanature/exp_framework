@@ -63,6 +63,7 @@ def build_config(args, *, algorithm: str, mode: str, pattern: str,
         "pattern": pattern,
         "size_mb": args.size_mb,
         "seed": args.seed,
+        "defeat_same_filled": args.defeat_same_filled,
         "bench_src": args.bench_src,
         "bench_out": args.bench_out,
         "bench_remote": args.bench_remote,
@@ -140,6 +141,8 @@ def main() -> int:
     ap.add_argument("--size-mb", type=int, default=100)
     ap.add_argument("--seed", type=lambda x: int(x, 0), default=0x5EED1234,
                     help="random pattern 的种子，支持 0x")
+    ap.add_argument("--defeat-same-filled", action="store_true",
+                    help="每 4K 页最后一个 word 写页号，绕开 zram same-filled 快路径")
     ap.add_argument("--disksize", type=int, default=8589934592)
     ap.add_argument("--pin-cpu", default="80")
     ap.add_argument("--thp-defrag", default="",
@@ -222,6 +225,7 @@ def main() -> int:
             "rounds": args.rounds,
             "size_mb": args.size_mb,
             "seed": args.seed,
+            "defeat_same_filled": args.defeat_same_filled,
         },
         "cells": cells,
         "notes": [

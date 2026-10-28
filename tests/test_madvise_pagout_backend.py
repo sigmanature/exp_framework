@@ -240,6 +240,21 @@ class FrameworkStopTest(unittest.TestCase):
         self.assertIn("mode: 4k_bypass", env)
         self.assertIn("zram_alg: lzo-rle", env)
 
+    def test_run_passes_defeat_same_filled(self):
+        self.exp.group = "16k_singlepage"
+        self.exp.rounds = 1
+        self.exp.pin_cpu = "80"
+        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
+        self.exp.defeat_same_filled = True
+        self.dev.bench_output = (
+            "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
+            "compr_delta=40 huge_delta=0 same_delta=0\n")
+        self.exp.run()
+        self.assertEqual(
+            self.dev.bench_cmds,
+            ["taskset 80 /data/local/tmp/madvise_pagout_bench --rounds 1 "
+             "--size-mb 100 --pattern legacy --defeat-same-filled"])
+
     def test_mode_mismatch_fails_before_bench(self):
         self.exp.group = "16k_singlepage"   # mode=4k_bypass，要求 thp16k=always
         self.exp.rounds = 1
