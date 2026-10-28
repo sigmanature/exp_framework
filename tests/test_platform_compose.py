@@ -83,7 +83,7 @@ class TestPlatformCompose(unittest.TestCase):
             self.assertEqual(pixel.prepare_device(), {})
             m_prep.assert_called_once_with(
                 SERIAL, out_dir=pixel.out_dir, retries=3, retry_sleep_s=2,
-                stop_event=pixel.stop_event)
+                stop_event=pixel.stop_event, lock_freq_percent=75)
             pixel.teardown()
             m_shell.assert_any_call(SERIAL, LOCK_FREQ_UNLOCK_CMD, timeout_s=10, check=False)
             m_shell.assert_any_call(SERIAL, "start lmkd", timeout_s=10, check=False)
@@ -210,7 +210,8 @@ class TestBootParams(unittest.TestCase):
                         return_value="/vb/new.img") as repack, \
              mock.patch("exp_framework.platform.pixel.boot.flash_and_reboot") as flash:
             res = pixel.apply_boot_params(self.PARAMS)
-        repack.assert_called_once_with(SERIAL, self.PARAMS, "/vb", dist_dir="/dist")
+        repack.assert_called_once_with(SERIAL, self.PARAMS, "/vb", dist_dir="/dist",
+                                       drop_bootargs=[])
         flash.assert_called_once_with(SERIAL, "/vb/new.img")
         self.assertTrue(res[0]["ok"])
 

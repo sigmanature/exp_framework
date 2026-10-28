@@ -93,22 +93,123 @@ def _read_table(path: Path) -> str:
     return "\n".join(lines)
 
 
-def build_bootconfig_text(params: Sequence[Dict[str, str]]) -> str:
-    """官方 bootconfig 键 + kernel{param=value...}。"""
-    text = _read_table(official_table("bootconfig.txt")) + "\n"
+def build_bootconfig_text(params: Sequence[Dict[str, str]],
+                         overrides: Optional[Dict[str, str]] = None) -> str:
+    """官方 bootconfig 键 + kernel{param=value...}。
+
+    overrides：直接改官方表里的键（同键覆盖，不在表里的追加）。用于
+    androidboot.* 这类必须唯一、不能靠 kernel{} 追加的键——两处同时出现时
+    init 取哪个值没有保证。
+    """
+    lines = _read_table(official_table("bootconfig.txt")).splitlines()
+    left = dict(overrides or {})
+    out = []
+    for ln in lines:
+        key = ln.split("=", 1)[0].strip()
+        if key in left:
+            out.append(f"{key}={left.pop(key)}")
+        else:
+            out.append(ln)
+    out.extend(f"{k}={v}" for k, v in left.items())
+    text = "\n".join(out) + "\n"
     if params:
         body = "\n".join(f"{p['param']} = {p['expected']}" for p in params)
         text += f"kernel {{\n{body}\n}}\n"
     return text
 
 
+def _dtb_tool(name: str) -> str:
+    """dtc 配套工具（fdtget/fdtput）定位：PATH 优先，缺了直接报错。"""
+    found = shutil.which(name)
+    if not found:
+        raise RuntimeError(f"找不到 {name}（需要 device-tree-compiler 提供的 fdt 工具）")
+    return found
+
+
+def drop_bootargs_tokens(text: str, drop: Sequence[str]) -> tuple[str, list[str]]:
+    """从 cmdline 文本里按 token 删除参数（`foo` 同时匹配 `foo=...`）。
+
+    返回 (新文本, 实际删掉的 token)。只按整 token 匹配，避免误删前缀相同的别的参数。
+    """
+    drops = [d for d in drop if d]
+    keep, removed = [], []
+    for tok in text.split():
+        if any(tok == d or tok.startswith(d + "=") for d in drops):
+            removed.append(tok)
+        else:
+            keep.append(tok)
+    return " ".join(keep), removed
+
+
+def split_fdt_blobs(data: bytes) -> list[bytes]:
+    """把可能由多个 FDT 拼接的 dtb.img 拆成 blobs（Pixel 的 dtb.img 常含 2 份，
+    按 soc_id 区分 EVT；只改第一份会丢掉第二份，bootloader 会选错 DT）。"""
+    import struct
+    blobs, off = [], 0
+    while True:
+        off = data.find(b"\xd0\x0d\xfe\xed", off)
+        if off < 0:
+            break
+        size = struct.unpack(">I", data[off + 4:off + 8])[0]
+        if size <= 0 or off + size > len(data):
+            raise RuntimeError(f"dtb blob @{off} 长度非法: {size}")
+        blobs.append(data[off:off + size])
+        off += size
+    if not blobs:
+        raise RuntimeError("dtb.img 里找不到 FDT magic")
+    return blobs
+
+
+def patch_dtb_bootargs(dtb_in: Path, drop: Sequence[str], out: Path) -> Path:
+    """删掉 DTB(可能多份) chosen/bootargs 里指定 token；无匹配时原样返回。"""
+    fdtget, fdtput = _dtb_tool("fdtget"), _dtb_tool("fdtput")
+    data = Path(dtb_in).read_bytes()
+    blobs = split_fdt_blobs(data)
+    patched, removed_all = [], []
+    with tempfile.TemporaryDirectory() as td:
+        for idx, blob in enumerate(blobs):
+            src = Path(td) / f"blob{idx}.dtb"
+            dst = Path(td) / f"blob{idx}_patched.dtb"
+            src.write_bytes(blob)
+            cur = subprocess.run([fdtget, "-t", "s", str(src), "/chosen", "bootargs"],
+                                 capture_output=True, text=True, check=False)
+            if cur.returncode != 0:
+                patched.append(blob)
+                continue
+            new, removed = drop_bootargs_tokens(cur.stdout.strip(), drop)
+            if not removed:
+                patched.append(blob)
+                continue
+            dst.write_bytes(blob)
+            subprocess.run([fdtput, "-t", "s", str(dst), "/chosen", "bootargs", new],
+                           check=True, timeout=60)
+            patched.append(dst.read_bytes())
+            removed_all.append(f"blob{idx}:{removed}")
+    if not removed_all:
+        print(f"  dtb bootargs 无需删除（{list(drop)} 未出现）: {dtb_in}", flush=True)
+        return dtb_in
+    out.write_bytes(b"".join(patched))
+    print(f"  dtb bootargs 删除 {removed_all}（{len(patched)} 份 blob 已拼接保留）", flush=True)
+    return out
+
+
 def assemble(dtb: Path, ramdisk_main: Path, ramdisk_dlkm: Path,
-             params: Sequence[Dict[str, str]], out: Path) -> Path:
+             params: Sequence[Dict[str, str]], out: Path,
+             drop_bootargs: Sequence[str] = (),
+             bootconfig_overrides: Optional[Dict[str, str]] = None,
+             drop_vendor_cmdline: Sequence[str] = ()) -> Path:
     """官方表 + 三个输入片段 → mkbootimg 组装。"""
     cmdline = _read_table(official_table("vendor_cmdline.txt")).strip()
+    if drop_vendor_cmdline:
+        cmdline, removed = drop_bootargs_tokens(cmdline, list(drop_vendor_cmdline))
+        print(f"  vendor_cmdline 删除 {removed}", flush=True)
     with tempfile.TemporaryDirectory() as td:
         bc = Path(td) / "bootconfig"
-        bc.write_text(build_bootconfig_text(params), encoding="utf-8")
+        bc.write_text(build_bootconfig_text(params, bootconfig_overrides),
+                      encoding="utf-8")
+        if drop_bootargs:
+            dtb = patch_dtb_bootargs(Path(dtb), list(drop_bootargs),
+                                     Path(td) / "dtb_patched.img")
         cmd = ([_host_tool("mkbootimg")] + MKBOOTIMG_BASE_ARGS
                + ["--vendor_cmdline", cmdline,
                   "--board", "",
@@ -163,7 +264,8 @@ def repackage_boot_params(serial: str,
                           params: Sequence[Dict[str, str]],
                           out_img: Path,
                           dist_dir: Optional[Path] = None,
-                          archive: Optional[Path] = None) -> Path:
+                          archive: Optional[Path] = None,
+                          drop_bootargs: Sequence[str] = ()) -> Path:
     """框架 boot_params 校验链路后端：官方表 + 自编译片段组装新 vendor_boot。
 
     params: [{"param", "expected"}, ...]（bootconfig kernel 块注入）。
@@ -184,7 +286,8 @@ def repackage_boot_params(serial: str,
     if not dtb.exists() or not dlkm.exists():
         raise RuntimeError(f"自编译片段缺失: {dist_dir} 需要 dtb.img + initramfs.img")
     main = ensure_ramdisk_main(serial, archive=archive)
-    return assemble(dtb, main, dlkm, params, out_img)
+    return assemble(dtb, main, dlkm, params, out_img,
+                    drop_bootargs=drop_bootargs)
 
 
 def main(argv: Sequence[str] = None) -> int:
@@ -199,6 +302,12 @@ def main(argv: Sequence[str] = None) -> int:
     a.add_argument("--ramdisk-dlkm", required=True)
     a.add_argument("--param", action="append", default=[], metavar="K=V",
                    help="bootconfig kernel 注入参数，可多次（如 fs_disable_large_folio=0）")
+    a.add_argument("--bootconfig-set", action="append", default=[], metavar="K=V",
+                   help="覆盖官方 bootconfig 表里的键（如 androidboot.load_modules_parallel=false）")
+    a.add_argument("--drop-vendor-cmdline", action="append", default=[], metavar="ARG",
+                   help="从官方 vendor_cmdline 表删除的 token，可多次（如 cgroup.memory）")
+    a.add_argument("--drop-bootarg", action="append", default=[], metavar="ARG",
+                   help="从 DTB chosen/bootargs 删除的内核参数名，可多次（如 cgroup_disable）")
     a.add_argument("--out", required=True)
 
     d = sub.add_parser("dump-ramdisk-main")
@@ -211,8 +320,14 @@ def main(argv: Sequence[str] = None) -> int:
         for kv in args.param:
             k, _, v = kv.partition("=")
             params.append({"param": k, "expected": v})
+        overrides = {}
+        for kv in args.bootconfig_set:
+            k, _, val = kv.partition("=")
+            overrides[k] = val
         assemble(Path(args.dtb), Path(args.ramdisk_main), Path(args.ramdisk_dlkm),
-                 params, Path(args.out))
+                 params, Path(args.out), drop_bootargs=args.drop_bootarg,
+                 bootconfig_overrides=overrides,
+                 drop_vendor_cmdline=args.drop_vendor_cmdline)
     else:
         dump_ramdisk_main(args.serial, Path(args.out))
     return 0

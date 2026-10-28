@@ -30,11 +30,18 @@ class Pixel(Platform):
         "cooldown": {"type": "boolean", "default": False,
                      "description": "每轮 prepare 前冷却：停 framework、空转降温到 VIRTUAL-SKIN 阈值、再锁频（需要 root）"},
         "lock_freq": {"type": "boolean", "default": False,
-                      "description": "每轮 prepare 前锁频到最大频率的约 75%（global_freq_lock，需要 root）"},
+                      "description": "每轮 prepare 前锁频（global_freq_lock，需要 root）"},
+        "lock_freq_percent": {"type": "integer", "default": 75,
+                              "enum": [30, 40, 50, 75, 100],
+                              "description": "锁频到各 cluster 最大频率的百分比；仅 lock_freq/cooldown 生效时使用"},
         "vendor_boot_dist_dir": {
             "type": "string",
             "description": "自编译 Kleaf 产物目录（含 dtb 与 dlkm ramdisk）。boot_params 与设备不一致、需要重打包 vendor_boot "
                            "刷机时才用；也可用环境变量 SELF_BUILT_VENDOR_BOOT_DIST 提供"},
+        "vendor_boot_drop_bootargs": {
+            "type": "string",
+            "description": "重打包 vendor_boot 时从 DTB chosen/bootargs 删除的内核参数名（空格或逗号分隔），"
+                           "如 'cgroup_disable'（整 token 匹配，foo 同时匹配 foo=...）"},
         "vendor_boot_dir": {
             "type": "string",
             "description": "组装出的 vendor_boot 镜像输出目录；缺省 ~/.worklog/vendor_boot_images（或环境变量 VENDOR_BOOT_ARCHIVE_DIR）"},
@@ -49,7 +56,8 @@ class Pixel(Platform):
         if self._needs_device_prep():
             prep.prepare_cooldown_and_lock(
                 self.serial, out_dir=self.out_dir, retries=3,
-                retry_sleep_s=2, stop_event=self.stop_event)
+                retry_sleep_s=2, stop_event=self.stop_event,
+                lock_freq_percent=int(self.cfg.get("lock_freq_percent", 75)))
         return {}
 
     def before_nodes_applied(self, nodes) -> None:
@@ -82,6 +90,9 @@ class Pixel(Platform):
         """读回 → 不匹配则重打包 vendor_boot → fastboot 刷入 → 重启 → 回读。
         **会刷机并重启设备**；只想看当前值请用 check_boot_params。"""
         from exp_framework.platform.pixel import boot
+        drop = str(self.cfg.get("vendor_boot_drop_bootargs") or "")
+        drops = drop.replace(",", " ").split()
         return boot.read_params_and_repair(
             self.serial, list(boot_params),
-            self.cfg.get("vendor_boot_dir"), self.cfg.get("vendor_boot_dist_dir"))
+            self.cfg.get("vendor_boot_dir"), self.cfg.get("vendor_boot_dist_dir"),
+            drop_bootargs=drops)

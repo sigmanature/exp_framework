@@ -137,16 +137,38 @@ FRAMEWORK_SETTLE_S = 15
 GFL = "/sys/devices/system/cpu/cpu$i/cpufreq/global_freq_lock"
 
 
-LOCK_FREQ_75PCT_CMD = (
-    "for i in 0 1 2 3; do "
-    f"echo 1328000 > {GFL} 2>/dev/null; "
-    "done; "
-    "for i in 4 5; do "
-    f"echo 1663000 > {GFL} 2>/dev/null; "
-    "done; "
-    "for i in 6 7; do "
-    f"echo 2048000 > {GFL} 2>/dev/null; "
-    "done")
+LOCK_FREQ_TABLE = {
+    30: (574000, 696000, 851000),
+    40: (738000, 910000, 1106000),
+    50: (930000, 1197000, 1426000),
+    75: (1328000, 1663000, 2048000),
+    100: (1803000, 2253000, 2802000),
+}
+
+
+def lock_freq_cmd(percent: int) -> str:
+    """Return global_freq_lock command for a supported percentage.
+
+    The table is intentionally explicit: these are the nearest available OPPs
+    used in previous Pixel 6 experiments, not a runtime frequency calculation.
+    """
+    if percent not in LOCK_FREQ_TABLE:
+        raise ValueError("unsupported lock_freq_percent=%r; choose one of %s"
+                         % (percent, sorted(LOCK_FREQ_TABLE)))
+    little, mid, big = LOCK_FREQ_TABLE[percent]
+    return (
+        "for i in 0 1 2 3; do "
+        f"echo {little} > {GFL} 2>/dev/null; "
+        "done; "
+        "for i in 4 5; do "
+        f"echo {mid} > {GFL} 2>/dev/null; "
+        "done; "
+        "for i in 6 7; do "
+        f"echo {big} > {GFL} 2>/dev/null; "
+        "done")
+
+
+LOCK_FREQ_75PCT_CMD = lock_freq_cmd(75)
 
 
 # 冷却最低频：framework-stop 后锁到各核 cpuinfo_min（每 cluster 不同：
@@ -264,6 +286,7 @@ def cool_down_with_framework_stop(
     stop_event=None,
     max_wait_s: Optional[float] = None,  # None = 无限冷却，直到达标
     log_path: Optional[Path] = None,
+    lock_freq_percent: int = 75,
 ) -> dict:
     """保持 framework 运行，锁最低频，冷却到 VIRTUAL-SKIN 硬阈值（39°C）。
 
@@ -271,7 +294,8 @@ def cool_down_with_framework_stop(
     后台重新加载影响冷启动一致性；用户确认）。framework 运行态 idle 时
     VIRTUAL-SKIN 基线随设备热状态漂移（凉时 ~38-39，热时 44+）——冷却到
     阈值可能需要较长时间（设备热时无限等待，stop_event 可中断）。
-    锁 min 期间 framework 在跑（系统慢但可用），冷却达标后锁 75% 返回。
+    锁 min 期间 framework 在跑（系统慢但可用），冷却达标后按
+    lock_freq_percent 锁频返回。
     """
     def _log(msg: str) -> None:
         print(f"[cool_down] {msg}", flush=True)
@@ -289,8 +313,11 @@ def cool_down_with_framework_stop(
     temps = wait_for_cool_down(serial, stop_event=stop_event,
                                max_wait_s=max_wait_s)
 
-    _log("[lock_cpu_freq_75pct] global_freq_lock=1328/1663/2048MHz")
-    transport.shell_root(serial, LOCK_FREQ_75PCT_CMD, timeout_s=10,
+    freq = LOCK_FREQ_TABLE[lock_freq_percent]
+    _log("[lock_cpu_freq_%dpct] global_freq_lock=%d/%d/%dMHz"
+         % (lock_freq_percent, freq[0] // 1000, freq[1] // 1000,
+            freq[2] // 1000))
+    transport.shell_root(serial, lock_freq_cmd(lock_freq_percent), timeout_s=10,
                              tty=True, check=False)
     return temps
 
@@ -302,13 +329,14 @@ def prepare_cooldown_and_lock(
     retries: int,
     retry_sleep_s: int,
     stop_event=None,
+    lock_freq_percent: int = 75,
 ) -> None:
     """每轮 prepare：环境准备 + 冷却 + 锁频（不含解锁；解锁在 precondition 重启链）。
 
     每轮采样前的设备准备（幂等，可每轮重跑）：
     - 系统环境：SELinux permissive、防热降频 trip、dexopt skip、飞行模式
     - cleanup_after_boot + am kill-all：干净内存基线
-    - cool_down_with_framework_stop：冷却到 VIRTUAL-SKIN 阈值 + 锁频 75%
+    - cool_down_with_framework_stop：冷却到 VIRTUAL-SKIN 阈值 + 按百分比锁频
     - post_framework_cleanup：framework 重启后二次清理
     解锁（wake/keyguard）不在本函数——由 unlock_and_stay_awake 在
     precondition 的重启链中执行。
@@ -392,7 +420,8 @@ def prepare_cooldown_and_lock(
         temps: dict = {}
         try:
             temps = cool_down_with_framework_stop(
-                serial, stop_event=stop_event, log_path=log_path)
+                serial, stop_event=stop_event, log_path=log_path,
+                lock_freq_percent=lock_freq_percent)
         finally:
             f.write(f"[cool_down] done BIG={temps.get('thermal_zone0', -1):.1f}°C "
                     f"LITTLE={temps.get('thermal_zone2', -1):.1f}°C "

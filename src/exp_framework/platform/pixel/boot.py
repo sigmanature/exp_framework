@@ -15,14 +15,16 @@ from exp_framework.utils.kernel_boot_utils import read_params
 
 def read_params_and_repair(serial: str, params: List[Dict[str, Any]],
                            vendor_boot_dir: Optional[str] = None,
-                           dist_dir: Optional[str] = None) -> List[Dict[str, Any]]:
+                           dist_dir: Optional[str] = None,
+                           drop_bootargs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Pixel 的 apply：读回；有不匹配 → 重打包 vendor_boot → 刷入 → 重启 → 回读。
     **会刷机并重启设备**。"""
     results = read_params(serial, params)
     if all(r["ok"] for r in results):
         return results
     print("  boot 参数不匹配 → 重打包 vendor_boot 并刷入重启", flush=True)
-    img = repackage_vendor_boot(serial, params, vendor_boot_dir, dist_dir=dist_dir)
+    img = repackage_vendor_boot(serial, params, vendor_boot_dir, dist_dir=dist_dir,
+                                drop_bootargs=drop_bootargs)
     flash_and_reboot(serial, img)
     print("  重启完成，回读自检 boot 参数", flush=True)
     return read_params(serial, params)
@@ -31,7 +33,8 @@ def read_params_and_repair(serial: str, params: List[Dict[str, Any]],
 def repackage_vendor_boot(serial: str, params: List[Dict[str, Any]],
                           vendor_boot_dir: str | None = None,
                           dist_dir: str | None = None,
-                          archive_dir: str | None = None) -> str:
+                          archive_dir: str | None = None,
+                          drop_bootargs: Optional[List[str]] = None) -> str:
     """boot 参数不匹配时的修复链：官方表 + 自编译片段组装新 vendor_boot。
 
     委托 exp_framework.platform.pixel.vendor_boot.repackage_boot_params：
@@ -48,6 +51,10 @@ def repackage_vendor_boot(serial: str, params: List[Dict[str, Any]],
     out_dir = Path(vendor_boot_dir) if vendor_boot_dir else default_archive()
     out_dir.mkdir(parents=True, exist_ok=True)
     names = "_".join(f"{p['param']}{p['expected']}" for p in params)
+    if drop_bootargs:
+        # 把删除项写进镜像名，避免和未删/删不同参数的镜像混淆
+        names += "_drop_" + "_".join("".join(c if c.isalnum() else "_" for c in a)
+                                     for a in drop_bootargs)
     # Include the serial: concurrent experiments on different devices used to
     # write the same path and overwrite each other's vendor_boot image.
     serial_tag = "".join(c if c.isalnum() else "_" for c in serial)
@@ -58,7 +65,8 @@ def repackage_vendor_boot(serial: str, params: List[Dict[str, Any]],
     from exp_framework.platform.pixel.vendor_boot import repackage_boot_params
     repackage_boot_params(serial, list(params), new_img,
                           dist_dir=Path(dist_dir) if dist_dir else None,
-                          archive=archive_file)
+                          archive=archive_file,
+                          drop_bootargs=list(drop_bootargs or []))
     return str(new_img)
 
 

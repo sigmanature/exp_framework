@@ -323,10 +323,36 @@ def stop_cycle_probes(serial: str, out_dir: Path, cycle_cfg: Dict[str, Any],
             continue
         raw_text = _adb(serial, f"cat {probe_dir(serial)}/raw/{p['name']}.log 2>/dev/null",
                         timeout_s=30)
+        if p["name"] == "vmstat":
+            # 原始 /proc/vmstat 全文（带 TS 分隔）与按声明 keys 过滤后的文本都留档：
+            # CSV 只保留声明列，事后再想换指标/看全量时不必重跑实验。
+            (out_dir / "vmstat_raw.txt").write_text(raw_text, encoding="utf-8")
+            (out_dir / "vmstat_filtered.txt").write_text(
+                filter_vmstat_text(raw_text, p.get("keys") or []), encoding="utf-8")
         n = _parse_raw_to_csv(raw_text, p, out_dir / p["out"], warnings)
         result[p["name"]] = n
     _adb(serial, f"rm -f {_stop_file(serial)} {_pid_file(serial)}")
     return result
+
+
+def filter_vmstat_text(raw_text: str, keys: Sequence[str]) -> str:
+    """按 keys 过滤原始 vmstat 采样文本，保留 TS 分隔行。
+
+    keys 为空 = 未声明过滤（采全量），原样返回——避免“过滤后啥也不剩”的误解。
+    """
+    if not keys:
+        return raw_text
+    keep = set(keys)
+    out: List[str] = []
+    for line in raw_text.splitlines():
+        s = line.strip()
+        if not s or _TS_RE.match(s):
+            out.append(line)
+            continue
+        key = s.replace("=", " ").split(None, 1)[0]
+        if key in keep:
+            out.append(line)
+    return "\n".join(out) + "\n"
 
 
 # ---------------------------------------------------------------- host 解析

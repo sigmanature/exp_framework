@@ -44,7 +44,8 @@ class DeclarationTest(unittest.TestCase):
         for name in ("pixel", "cvd"):
             self.assertIsNotNone(PLATFORM_REGISTRY[name].declared_params(), name)
         self.assertEqual(sorted(PLATFORM_REGISTRY["pixel"].declared_params()),
-                         ["cooldown", "lock_freq", "vendor_boot_dir", "vendor_boot_dist_dir"])
+                         ["cooldown", "lock_freq", "lock_freq_percent",
+                          "vendor_boot_dir", "vendor_boot_dist_dir"])
 
     def test_every_declared_setting_has_a_description(self):
         for name, cls in PLATFORM_REGISTRY.items():
@@ -88,6 +89,13 @@ class ValidationTest(unittest.TestCase):
         err = _errors(_cfg(platform={"lock_freq": "yes", "vendor_boot_dir": 5}))
         self.assertIn("lock_freq: 应为 boolean", err)
         self.assertIn("vendor_boot_dir: 应为 string", err)
+
+    def test_lock_freq_percent_enum(self):
+        self.assertEqual(_errors(_cfg(platform={"lock_freq": True,
+                                                "lock_freq_percent": 50})), "")
+        err = _errors(_cfg(platform={"lock_freq_percent": 60}))
+        self.assertIn("lock_freq_percent", err)
+        self.assertIn("30, 40, 50, 75, 100", err)
 
     def test_valid_pixel_and_cvd_settings_pass(self):
         self.assertEqual(_errors(_cfg(platform={"cooldown": True, "lock_freq": True, "vendor_boot_dist_dir": "/d"})), "")

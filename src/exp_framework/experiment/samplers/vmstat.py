@@ -49,6 +49,7 @@ class VmstatSampler(Sampler):
     config_key = "vmstat"
     outputs = {
         "vmstat_start.json": "sample", "vmstat_end.json": "sample",
+        "vmstat_raw.txt": "sample", "vmstat_filtered.txt": "sample",
         "vmstat_derived.csv": "result", "derived.csv": "result", "summary.md": "result",
         "derive_stdout.txt": "log", "derive_stderr.txt": "log",
     }
