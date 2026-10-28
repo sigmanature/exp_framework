@@ -5,9 +5,9 @@
   python3 scripts/gen_madvise_matrix.py \
     --serial SERIAL_PLACEHOLDER \
     --algorithms lzo-rle,lzo,lz4,zstd \
-    --modes 4k,4k_bypass,4k_largeblock \
+    --modes 4k,16k_bypass,16k_no_bypass \
     --patterns ones,repeat1234,random \
-    --rounds 10 --size-mb 100
+    --bench-rounds 10 --size-mb 100
 
 输出：<out-dir>/configs/*.json、matrix_manifest.json、queue.sh
 不自动跑实验；检查 queue.sh 后再执行。
@@ -62,7 +62,7 @@ def build_config(args, *, algorithm: str, mode: str, pattern: str,
     backend_cfg = {
         "mode": mode,
         "group": mode,
-        "rounds": args.rounds,
+        "bench_rounds": args.bench_rounds,
         "pattern": pattern,
         "size_mb": args.size_mb,
         "seed": args.seed,
@@ -72,7 +72,6 @@ def build_config(args, *, algorithm: str, mode: str, pattern: str,
         "bench_remote": args.bench_remote,
         "pin_cpu": args.pin_cpu,
         "framework_stop": args.framework_stop,
-        "framework_restore": args.framework_restore,
     }
     sysctl_nodes = [
         {
@@ -138,9 +137,10 @@ def main() -> int:
     ap.add_argument("--platform", default="pixel")
     ap.add_argument("--algorithms", default="lzo-rle,lzo,lz4,zstd",
                     help="逗号分隔，例如 lzo-rle,lzo,lz4,zstd")
-    ap.add_argument("--modes", default="4k,4k_bypass,4k_largeblock")
+    ap.add_argument("--modes", default="4k,16k_bypass,16k_no_bypass")
     ap.add_argument("--patterns", default="ones,repeat1234,random")
-    ap.add_argument("--rounds", type=int, default=10)
+    ap.add_argument("--bench-rounds", type=int, default=10,
+                    help="bench 二进制内部 --rounds；框架顶层 rounds 固定为 1")
     ap.add_argument("--size-mb", type=int, default=100)
     ap.add_argument("--seed", type=lambda x: int(x, 0), default=0x5EED1234,
                     help="random pattern 的种子，支持 0x")
@@ -153,9 +153,8 @@ def main() -> int:
     ap.add_argument("--restart-each", action="store_true",
                     help="每个 cell 前重启（更干净但慢）")
     ap.add_argument("--framework-stop", action=argparse.BooleanOptionalAction,
-                    default=True)
-    ap.add_argument("--framework-restore", action=argparse.BooleanOptionalAction,
-                    default=False)
+                    default=True,
+                    help="stop Android framework before bench; never auto-start")
     ap.add_argument("--bench-src", default=DEFAULT_BENCH_SRC)
     ap.add_argument("--bench-out", default=DEFAULT_BENCH_OUT)
     ap.add_argument("--bench-remote",
@@ -177,8 +176,8 @@ def main() -> int:
     bad_patterns = [p for p in patterns if p not in PATTERNS]
     if bad_patterns:
         raise SystemExit(f"bad patterns {bad_patterns}; expect {list(PATTERNS)}")
-    if args.rounds < 1 or args.size_mb < 1:
-        raise SystemExit("--rounds/--size-mb 必须 > 0")
+    if args.bench_rounds < 1 or args.size_mb < 1:
+        raise SystemExit("--bench-rounds/--size-mb 必须 > 0")
     if not os.path.exists(args.bench_src):
         raise SystemExit(f"bench_src 不存在: {args.bench_src}")
 
@@ -206,7 +205,7 @@ def main() -> int:
             for pattern in patterns:
                 index += 1
                 exp_name = (f"madvise_{sanitize(algorithm)}_{mode}_"
-                            f"{pattern}_{args.rounds}r_{ts}_{index:02d}")
+                            f"{pattern}_{args.bench_rounds}r_{ts}_{index:02d}")
                 cfg = build_config(
                     args, algorithm=algorithm, mode=mode, pattern=pattern,
                     exp_name=exp_name, index=index)
@@ -240,7 +239,8 @@ def main() -> int:
             "algorithms": algorithms,
             "modes": modes,
             "patterns": patterns,
-            "rounds": args.rounds,
+            "framework_rounds": 1,
+            "bench_rounds": args.bench_rounds,
             "size_mb": args.size_mb,
             "seed": args.seed,
             "defeat_same_filled": args.defeat_same_filled,
@@ -248,10 +248,12 @@ def main() -> int:
         "cells": cells,
         "notes": [
             "4k: THP16K=never, bypass=1",
-            "4k_bypass: THP16K=always, bypass=1 (16K folio split 4K)",
-            "4k_largeblock: THP16K=always, bypass=0 (16K object)",
-            "ones 可能命中 zram same-filled 快路径，看 same_delta / WARN",
-            "每 cell reset zram；算法在 disksize 之前写入",
+            "16k_bypass: THP16K=always, bypass=1 (16K folio split 4K, no large block)",
+            "16k_no_bypass: THP16K=always, bypass=0 (16K large block)",
+            "framework_rounds=1; rounds are bench-internal (bench_rounds)",
+            "framework is stopped once and never auto-started",
+            "ones/repeat1234 may hit zram same-filled; see same_delta/WARN",
+            "each cell resets zram; algorithm is written before disksize",
         ],
     }
     manifest_path = out_dir / "matrix_manifest.json"
@@ -273,7 +275,8 @@ def main() -> int:
             f"--out-base {cell['out_base']}")
     lines += [
         "",
-        "# 跑完 framework 可能是 stopped（framework_restore=false），手动恢复：",
+        "# framework 只在第一个 cell stop，之后一直保持 stopped；不会自动 start。",
+        "# 整个矩阵结束后手动恢复：",
         f"# adb -s {args.serial} shell su -c start",
         "",
     ]

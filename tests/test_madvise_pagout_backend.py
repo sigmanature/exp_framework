@@ -95,7 +95,7 @@ class FrameworkStopTest(unittest.TestCase):
         self.assertNotIn("start", self.dev.cmds)
         self.assertTrue(self.dev.running)
 
-    def test_stop_after_prepare_and_cleanup_starts(self):
+    def test_stop_after_prepare_cleanup_leaves_framework_stopped(self):
         meta = self._prepare(framework_stop=True)
         self.assertIs(meta["framework_stopped"], True)
         self.assertIn("stop", self.dev.cmds)
@@ -103,64 +103,43 @@ class FrameworkStopTest(unittest.TestCase):
         self.assertLess(self.dev.cmds.index(
             "cat /sys/block/zram0/multi_pages_stat"), self.dev.cmds.index("stop"))
         self.exp.cleanup()
-        self.assertIn("start", self.dev.cmds)
-        self.assertTrue(self.dev.running)
+        self.assertNotIn("start", self.dev.cmds)
+        self.assertFalse(self.dev.running)
         self.assertFalse(getattr(self.exp, "_framework_stop_active", False))
         self.assertEqual(self.exp.device_residuals("S"), [])
+        manual = self.tmp / "framework_manual_start.txt"
+        self.assertEqual(
+            manual.read_text().strip(), "adb -s S shell su -c start")
 
-    def test_stop_failure_fails_fast_then_cleanup_restores(self):
+    def test_stop_failure_fails_fast_then_cleanup_never_starts(self):
         self.dev.ignore_stop = True
         with self.assertRaises(RuntimeError):
             self._prepare(framework_stop=True)
-        self.assertTrue(getattr(self.exp, "_framework_stop_active", False))
         self.exp.cleanup()
-        self.assertIn("start", self.dev.cmds)
-        self.assertTrue(self.dev.running)
-        self.assertFalse(getattr(self.exp, "_framework_stop_active", False))
+        self.assertNotIn("start", self.dev.cmds)
 
-    def test_stop_wait_aborted_by_stop_event(self):
+    def test_stop_wait_aborted_by_stop_event_never_starts(self):
         self.stop.set()
         meta = self._prepare(framework_stop=True)
         self.assertEqual(meta["framework_stopped"],
                          "aborted_by_stop_request")
         self.exp.cleanup()
-        self.assertIn("start", self.dev.cmds)
-        self.assertTrue(self.dev.running)
-
-    def test_cleanup_restart_failure_raises_and_reports_residual(self):
-        self._prepare(framework_stop=True)
-        self.dev.start_restores = False
-        with self.assertRaises(RuntimeError):
-            self.exp.cleanup()
-        self.assertTrue(getattr(self.exp, "_framework_stop_active", False))
-        self.assertTrue(self.exp.device_residuals("S"))
+        self.assertNotIn("start", self.dev.cmds)
+        self.assertFalse(self.dev.running)
 
     def test_framework_stop_must_be_boolean(self):
         with self.assertRaises(RuntimeError):
             self._prepare(framework_stop="yes")
         self.assertNotIn("stop", self.dev.cmds)
 
-    def test_framework_restore_false_leaves_framework_stopped(self):
-        meta = self._prepare(framework_stop=True, framework_restore=False)
-        self.assertIs(meta["framework_restore"], False)
-        self.exp.cleanup()
-        self.assertNotIn("start", self.dev.cmds)
-        self.assertFalse(self.dev.running)
-        self.assertTrue(getattr(self.exp, "_framework_stop_active", False))
-        self.assertEqual(self.exp.device_residuals("S"), [])
-        restore_file = self.tmp / "framework_restore.txt"
-        self.assertEqual(
-            restore_file.read_text().strip(),
-            "adb -s S shell su -c start")
-
-    def test_framework_restore_must_be_boolean(self):
+    def test_framework_rounds_must_be_one(self):
+        self.exp.global_config = {"rounds": 2}
         with self.assertRaises(RuntimeError):
-            self._prepare(framework_stop=True, framework_restore="no")
-        self.assertNotIn("stop", self.dev.cmds)
+            self._prepare()
 
-    def test_run_uses_one_bench_process_with_internal_rounds(self):
+    def test_bench_rounds_are_not_framework_rounds(self):
         self.exp.group = "16k_singlepage"
-        self.exp.rounds = 3
+        self.exp.bench_rounds = 3
         self.exp.pin_cpu = "80"
         self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
         self.dev.bench_output = (
@@ -176,25 +155,24 @@ class FrameworkStopTest(unittest.TestCase):
             self.dev.bench_cmds,
             ["taskset 80 /data/local/tmp/madvise_pagout_bench --rounds 3 "
              "--size-mb 100 --pattern legacy"])
-        self.assertEqual(meta["rounds_done"], 3)
+        self.assertEqual(meta["bench_rounds_done"], 3)
+        self.assertEqual(meta["bench_rounds"], 3)
         tsv = (self.exp.work_dir / "16k_singlepage.tsv").read_text()
         self.assertEqual(
             tsv.splitlines()[0],
             "group round pattern size_mb write_s pageout_s orig_delta "
-            "compr_delta huge_delta same_delta mp_write_delta "
-            "mp_write_partial_delta mp_failed_writes_delta zram_alg bypass "
-            "thp16k")
+            "compr_delta huge_delta same_delta zram_alg bypass thp16k")
         self.assertIn(
-            "16k_singlepage 1 legacy 100 0.01 0.20 100 40 0 0 0 0 0 "
+            "16k_singlepage 1 legacy 100 0.01 0.20 100 40 0 0 "
             "lzo-rle 1 always", tsv)
         self.assertIn(
-            "16k_singlepage 3 legacy 100 0.03 0.22 102 42 2 0 0 0 0 "
+            "16k_singlepage 3 legacy 100 0.03 0.22 102 42 2 0 "
             "lzo-rle 1 always", tsv)
         self.assertFalse(any(c.startswith("awk ") for c in self.dev.cmds))
 
     def test_run_injects_pid_file_and_start_delay_wrapper(self):
         self.exp.group = "16k_singlepage"
-        self.exp.rounds = 1
+        self.exp.bench_rounds = 1
         self.exp.pin_cpu = "80"
         self.exp.bench_remote = "/data/local/tmp/apbench"
         self.exp.bench_pid_file = "/data/local/tmp/apbench.pid"
@@ -211,7 +189,7 @@ class FrameworkStopTest(unittest.TestCase):
 
     def test_run_raises_on_incomplete_bench_output(self):
         self.exp.group = "16k_singlepage"
-        self.exp.rounds = 2
+        self.exp.bench_rounds = 2
         self.exp.pin_cpu = "80"
         self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
         self.dev.bench_output = (
@@ -222,7 +200,7 @@ class FrameworkStopTest(unittest.TestCase):
 
     def test_run_passes_pattern_size_seed_and_records_env(self):
         self.exp.group = "16k_singlepage"
-        self.exp.rounds = 1
+        self.exp.bench_rounds = 1
         self.exp.pin_cpu = "80"
         self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
         self.exp.pattern = "random"
@@ -239,12 +217,12 @@ class FrameworkStopTest(unittest.TestCase):
         tsv = (self.exp.work_dir / "16k_singlepage.tsv").read_text()
         self.assertIn("16k_singlepage 1 random 200 0.01 0.20", tsv)
         env = (self.exp.work_dir / "16k_singlepage_env.txt").read_text()
-        self.assertIn("mode: 4k_bypass", env)
+        self.assertIn("mode: 16k_bypass", env)
         self.assertIn("zram_alg: lzo-rle", env)
 
     def test_run_passes_defeat_same_filled(self):
         self.exp.group = "16k_singlepage"
-        self.exp.rounds = 1
+        self.exp.bench_rounds = 1
         self.exp.pin_cpu = "80"
         self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
         self.exp.defeat_same_filled = True
@@ -258,8 +236,8 @@ class FrameworkStopTest(unittest.TestCase):
              "--size-mb 100 --pattern legacy --defeat-same-filled"])
 
     def test_mode_mismatch_fails_before_bench(self):
-        self.exp.group = "16k_singlepage"   # mode=4k_bypass，要求 thp16k=always
-        self.exp.rounds = 1
+        self.exp.group = "16k_singlepage"   # mode=16k_bypass，要求 thp16k=always
+        self.exp.bench_rounds = 1
         self.exp.pin_cpu = "80"
         self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
         self.dev.thp16k = "never"
@@ -276,22 +254,9 @@ class FrameworkStopTest(unittest.TestCase):
             self._prepare(pattern="zeros")
 
 
-    def test_largeblock_requires_and_accepts_multi_pages_writes(self):
-        self.exp.group = "4k_largeblock"
-        self.exp.rounds = 1
-        self.exp.pin_cpu = "80"
-        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
-        self.dev.bypass = "0"
-        self.dev.bench_output = (
-            "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
-            "compr_delta=40 huge_delta=0 same_delta=0 mp_write_delta=4096 "
-            "mp_write_partial_delta=0 mp_failed_writes_delta=0\n")
-        meta = self.exp.run()
-        self.assertEqual(meta["mode"], "4k_largeblock")
-
-    def test_largeblock_rejects_zero_multi_pages_writes(self):
-        self.exp.group = "4k_largeblock"
-        self.exp.rounds = 1
+    def test_16k_no_bypass_runs_without_counter_gate(self):
+        self.exp.group = "16k_no_bypass"
+        self.exp.bench_rounds = 1
         self.exp.pin_cpu = "80"
         self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
         self.dev.bypass = "0"
@@ -299,20 +264,8 @@ class FrameworkStopTest(unittest.TestCase):
             "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
             "compr_delta=40 huge_delta=0 same_delta=0 mp_write_delta=0 "
             "mp_write_partial_delta=0 mp_failed_writes_delta=0\n")
-        with self.assertRaises(RuntimeError):
-            self.exp.run()
-
-    def test_bypass_rejects_multi_pages_writes(self):
-        self.exp.group = "16k_singlepage"
-        self.exp.rounds = 1
-        self.exp.pin_cpu = "80"
-        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
-        self.dev.bench_output = (
-            "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
-            "compr_delta=40 huge_delta=0 same_delta=0 mp_write_delta=1 "
-            "mp_write_partial_delta=0 mp_failed_writes_delta=0\n")
-        with self.assertRaises(RuntimeError):
-            self.exp.run()
+        meta = self.exp.run()
+        self.assertEqual(meta["mode"], "16k_no_bypass")
 
 
 if __name__ == "__main__":

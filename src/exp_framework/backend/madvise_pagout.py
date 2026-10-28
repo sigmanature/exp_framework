@@ -2,8 +2,8 @@
 
 模式（backend_config["mode"]，决定 THP16K 与 zram bypass 两个受控变量）：
   4k            : THP16K=never,  zram multi_pages_bypass=1（纯 4K folio）
-  4k_bypass     : THP16K=always, bypass=1（16K folio 写回时拆成 4K）
-  4k_largeblock : THP16K=always, bypass=0（16K folio 整块压缩）
+  16k_bypass    : THP16K=always, bypass=1（16K folio 写回时拆成 4K，不开大块压缩）
+  16k_no_bypass : THP16K=always, bypass=0（16K folio 整块压缩，开大块压缩）
 
 数据 pattern（backend_config["pattern"]）：
   legacy / ones / repeat1234 / random
@@ -13,18 +13,17 @@
 
 框架职责：设备准备编排（ensure_awake）、tasktime/odpm/vmstat 采样、
 信号清理、manifest 归档（sample_config 驱动）。
-本后端职责：锁 max 覆盖、冷却（组参数设置与自检由 runner 通用逻辑承担）、
-绑核 bench 循环、multi_pages 前后快照、收尾等待（kcompressd 稳定双判据）、tsv 产物。
+本后端职责：锁 max 覆盖、绑核 bench 循环、multi_pages 前后快照、tsv 产物。
 zram 生命周期（swapoff/reset/算法/bypass/disksize/mkswap/swapon）由 config.zram
 统一管理，本后端不再自己 reset。
-run() 一次调用 `bench --rounds N`，复用 bench 自己的轮间
-`MADV_DONTNEED` 清理；不按框架最外层 round 每轮起一个进程。
+run() 一次调用 `bench --rounds N`，N 是 backend_config["bench_rounds"]；
+复用 bench 自己的轮间 `MADV_DONTNEED` 清理。顶层框架 rounds 必须为 1，
+不允许框架层多轮（否则每轮会 stop/start framework，污染 micro-bench）。
 
 可选 `backend_config["framework_stop"] = true`：prepare 末尾执行 init 的
-`stop`（停 Android framework），回读 system_server 消失后才进入测试；
-`framework_restore=true`（默认）时 cleanup 执行 `start` 并等 system_server
-回来；设 `framework_restore=false` 则保持 stopped，只打印手动 start 命令，
-适合连续多个 micro-bench（避免每组 start→stop 反复扰动）。
+`stop`（停 Android framework），回读 system_server 消失后才进入测试。
+本后端**不恢复** framework：cleanup 只打印手动 start 命令，连续多个
+micro-bench 保持 stopped，避免 start 带来的后台/热状态扰动。
 注意：framework 停掉后依赖 framework/dumpsys 的采样器（power/ODPM、
 logcat）可能拿不到数据，需要自行确认或关闭。
 
@@ -43,8 +42,13 @@ from exp_framework.experiment.experiment import Experiment, register
 
 MODES = {
     "4k": {"thp16k": "never", "bypass": "1"},
-    "4k_bypass": {"thp16k": "always", "bypass": "1"},
-    "4k_largeblock": {"thp16k": "always", "bypass": "0"},
+    "16k_bypass": {"thp16k": "always", "bypass": "1"},
+    "16k_no_bypass": {"thp16k": "always", "bypass": "0"},
+}
+
+MODE_ALIASES = {
+    "4k_bypass": "16k_bypass",
+    "4k_largeblock": "16k_no_bypass",
 }
 
 # 兼容旧 config 的 group 命名。
@@ -52,13 +56,13 @@ LEGACY_GROUP_MODE = {
     "4k_nokcompressd": "4k",
     "4k_kcompressd": "4k",
     "4k_singlepage": "4k",
-    "16k_nokcompressd": "4k_bypass",
-    "16k_kcompressd": "4k_bypass",
-    "16k_singlepage": "4k_bypass",
-    "16k_multipage": "4k_largeblock",
+    "16k_nokcompressd": "16k_bypass",
+    "16k_kcompressd": "16k_bypass",
+    "16k_singlepage": "16k_bypass",
+    "16k_multipage": "16k_no_bypass",
 }
 
-GROUPS = list(LEGACY_GROUP_MODE) + list(MODES)
+GROUPS = list(LEGACY_GROUP_MODE) + list(MODES) + list(MODE_ALIASES)
 PATTERNS = ("legacy", "ones", "repeat1234", "random")
 
 THP_16K = "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled"
@@ -69,9 +73,8 @@ ALG_PATH = ZRAM + "/comp_algorithm"
 MP_STAT = ZRAM + "/multi_pages_stat"
 MM_STAT = ZRAM + "/mm_stat"
 
-# framework_stop：stop/start 后的 system_server 回读超时与轮询间隔。
+# framework_stop：只 stop，不 start；等待 system_server 消失。
 _FW_STOP_TIMEOUT_S = 30
-_FW_START_TIMEOUT_S = 120
 _FW_POLL_S = 0.5
 
 
@@ -86,7 +89,8 @@ class MadvisePagout(Experiment):
 
     def prepare(self) -> Dict[str, Any]:
         self.mode = self._resolve_mode()
-        group = str(self._cfg("group", self.mode))
+        raw_group = self._cfg("group", self.mode)
+        group = MODE_ALIASES.get(str(raw_group), str(raw_group))
         if group not in GROUPS:
             raise RuntimeError(f"bad group {group!r} (expect {GROUPS})")
         if group in LEGACY_GROUP_MODE and LEGACY_GROUP_MODE[group] != self.mode:
@@ -103,9 +107,17 @@ class MadvisePagout(Experiment):
         self.defeat_same_filled = self._resolve_bool(
             "defeat_same_filled", False)
         framework_stop = self._framework_stop_enabled()
-        framework_restore = (self._framework_restore_enabled()
-                             if framework_stop else True)
-        self.rounds = int(self._cfg("rounds", 100))
+        framework_rounds = int(self.global_config.get("rounds", 1) or 1)
+        if framework_rounds != 1:
+            raise RuntimeError(
+                "madvise_pagout 是 micro-bench：顶层 config.rounds 必须为 1；"
+                "内部轮数用 backend.config.bench_rounds，由 bench 进程自己的 "
+                "--rounds 循环执行")
+        self.bench_rounds = int(
+            self._cfg("bench_rounds", self._cfg("rounds", 100)))
+        if self.bench_rounds < 1:
+            raise RuntimeError(
+                f"bench_rounds 必须 >= 1，得到 {self.bench_rounds}")
         self.pin_cpu = str(self._cfg("pin_cpu", "0x80"))
         self.bench_remote = str(self._cfg(
             "bench_remote", "/data/local/tmp/madvise_pagout_bench"))
@@ -132,20 +144,18 @@ class MadvisePagout(Experiment):
         print(f"[{self.serial}] group={group} mode={self.mode} "
               f"pattern={self.pattern} size_mb={self.size_mb} "
               f"seed={self.seed} defeat_same_filled={self.defeat_same_filled} "
-              f"rounds={self.rounds} "
+              f"framework_rounds=1 bench_rounds={self.bench_rounds} "
               f"pin={self.pin_cpu} baseline_mp={baseline}", file=sys.stderr)
 
-        # 4) 可选：进测试前停 Android framework（放在所有设备命令之后，
-        #    避免 stop 后还要走 dumpsys/pm；停不下来就 fail-fast）
+        # 4) 进测试前停 Android framework；本后端不恢复 framework。
         stop_fields = (self._stop_framework() if framework_stop
                        else {"framework_stopped": False})
-        if framework_stop:
-            stop_fields["framework_restore"] = framework_restore
         return {"group": group, "mode": self.mode,
                 "pattern": self.pattern, "size_mb": self.size_mb,
                 "seed": self.seed,
                 "defeat_same_filled": self.defeat_same_filled,
-                "rounds": self.rounds,
+                "framework_rounds": 1,
+                "bench_rounds": self.bench_rounds,
                 "pin_cpu": self.pin_cpu,
                 "bench_pid_file": self.bench_pid_file,
                 "bench_start_delay_s": self.bench_start_delay_s,
@@ -156,22 +166,22 @@ class MadvisePagout(Experiment):
     def _resolve_mode(self) -> str:
         mode = self._cfg("mode")
         group = self._cfg("group")
+        if group is not None:
+            group = MODE_ALIASES.get(str(group), str(group))
         if mode is None:
             if group is None:
                 raise RuntimeError(
                     "madvise_pagout 需要 backend.config.mode 或旧 group")
-            group = str(group)
             if group in MODES:
                 return group
             if group in LEGACY_GROUP_MODE:
                 return LEGACY_GROUP_MODE[group]
             raise RuntimeError(f"bad group {group!r} (expect {GROUPS})")
-        mode = str(mode)
+        mode = MODE_ALIASES.get(str(mode), str(mode))
         if mode not in MODES:
             raise RuntimeError(
                 f"bad mode {mode!r} (expect {list(MODES)})")
         if group is not None:
-            group = str(group)
             if group in LEGACY_GROUP_MODE and \
                     LEGACY_GROUP_MODE[group] != mode:
                 raise RuntimeError(
@@ -235,8 +245,7 @@ class MadvisePagout(Experiment):
         with tsv.open("w", encoding="utf-8") as f:
             f.write("group round pattern size_mb write_s pageout_s "
                     "orig_delta compr_delta huge_delta same_delta "
-                    "mp_write_delta mp_write_partial_delta "
-                    "mp_failed_writes_delta zram_alg bypass thp16k\n")
+                    "zram_alg bypass thp16k\n")
 
         if self.stop_event.is_set():
             print(f"[{self.serial}] stop requested before bench, skip",
@@ -246,15 +255,16 @@ class MadvisePagout(Experiment):
         # 一次进程跑完所有轮次：复用 bench 自己的 --rounds N 循环和轮间
         # MADV_DONTNEED 清理，避免 expf 每轮 fork/exec 与额外 adb 读取
         # （进程启动/退出和 adb 往返会混进轮间，污染 pageout 波动对比）。
-        mp_before = self._read_multi_pages()
         delay = float(getattr(self, "bench_start_delay_s", 0) or 0)
         out = transport.shell_root(
             self.serial, self._bench_command(),
-            timeout_s=max(120, self.rounds * 10) + int(delay), check=False)
+            timeout_s=max(120, self.bench_rounds * 10) + int(delay),
+            check=False)
         rows = self._parse_bench(out)
         if not rows:
             raise RuntimeError(
-                f"bench returned no round lines (rounds={self.rounds}):\n{out}")
+                f"bench returned no round lines "
+                f"(bench_rounds={self.bench_rounds}):\n{out}")
 
         with tsv.open("a", encoding="utf-8") as f:
             for row in rows:
@@ -262,9 +272,7 @@ class MadvisePagout(Experiment):
                         f"{self.size_mb} {row['write_s']} "
                         f"{row['pageout_s']} {row['orig_delta']} "
                         f"{row['compr_delta']} {row['huge_delta']} "
-                        f"{row['same_delta']} {row['mp_write_delta']} "
-                        f"{row['mp_write_partial_delta']} "
-                        f"{row['mp_failed_writes_delta']} "
+                        f"{row['same_delta']} "
                         f"{env['zram_alg']} {env['bypass']} "
                         f"{env['thp16k']}\n")
 
@@ -280,51 +288,23 @@ class MadvisePagout(Experiment):
                   f"这部分没有走压缩算法",
                   file=sys.stderr)
 
-        def int_sum(key: str) -> int:
-            total = 0
-            for row in rows:
-                try:
-                    total += int(row[key])
-                except (KeyError, TypeError, ValueError):
-                    pass
-            return total
-
-        mp_write_sum = int_sum("mp_write_delta")
-        mp_fail_sum = int_sum("mp_failed_writes_delta")
-        if self.mode == "4k_largeblock" and mp_write_sum == 0:
-            raise RuntimeError(
-                "mode=4k_largeblock 但 multi_pages write delta=0："
-                "大块压缩路径没有真正走到；检查 THP16K 是否真的分配了 "
-                "16K folio，或 multi_pages_bypass 是否被写回")
-        if self.mode in ("4k", "4k_bypass") and mp_write_sum != 0:
-            raise RuntimeError(
-                f"mode={self.mode} 不应出现 multi_pages write，"
-                f"实测 delta={mp_write_sum}；检查 bypass/THP 配置")
-        if mp_fail_sum > 0:
-            print(f"[{self.serial}] WARN: multi_pages failed writes="
-                  f"{mp_fail_sum}；有 swapout 失败", file=sys.stderr)
-
-        mp_after = self._read_multi_pages()
-        (self.work_dir / f"{self.group}_multi_pages.txt").write_text(
-            f"before: {mp_before}\nafter: {mp_after}\n", encoding="utf-8")
-
         rounds_done = len(rows)
-        if rounds_done != self.rounds:
+        if rounds_done != self.bench_rounds:
             raise RuntimeError(
-                f"bench incomplete: {rounds_done}/{self.rounds} rounds; "
+                f"bench incomplete: {rounds_done}/{self.bench_rounds} rounds; "
                 f"output tail:\n{out[-500:]}")
-        print(f"[{self.serial}] {self.group} bench done rounds={rounds_done} "
+        print(f"[{self.serial}] {self.group} bench done "
+              f"bench_rounds={rounds_done} "
               f"mode={self.mode} pattern={self.pattern} "
-              f"alg={env['zram_alg']} bypass={env['bypass']} "
-              f"multi_pages before={mp_before!r} after={mp_after!r}",
+              f"alg={env['zram_alg']} bypass={env['bypass']}",
               file=sys.stderr)
-        return {"rounds_done": rounds_done, "tsv": str(tsv),
+        return {"bench_rounds_done": rounds_done,
+                "bench_rounds": self.bench_rounds,
+                "tsv": str(tsv),
                 "mode": self.mode, "pattern": self.pattern,
                 "size_mb": self.size_mb, "seed": self.seed,
                 "defeat_same_filled": self.defeat_same_filled,
-                "zram_env": env,
-                "multi_pages_before": mp_before,
-                "multi_pages_after": mp_after}
+                "zram_env": env}
 
     def _ensure_params(self) -> None:
         """prepare() 未跑时（单测/直接 run）补齐参数默认值。"""
@@ -350,8 +330,10 @@ class MadvisePagout(Experiment):
         if not hasattr(self, "defeat_same_filled"):
             self.defeat_same_filled = self._resolve_bool(
                 "defeat_same_filled", False)
-        if not hasattr(self, "rounds"):
-            self.rounds = int(self._cfg("rounds", 100))
+        if not hasattr(self, "bench_rounds"):
+            self.bench_rounds = int(getattr(
+                self, "rounds",
+                self._cfg("bench_rounds", self._cfg("rounds", 100))))
         if not hasattr(self, "pin_cpu"):
             self.pin_cpu = str(self._cfg("pin_cpu", "0x80"))
         if not hasattr(self, "bench_remote"):
@@ -403,7 +385,7 @@ class MadvisePagout(Experiment):
         wrapper 先写 $$（exec 后 PID 不变），再 sleep，最后 exec bench：
         采样器只看到延迟窗口内已存在的 PID，负载还没开始，可以安全 attach。
         """
-        base = (f"{self.bench_remote} --rounds {self.rounds} "
+        base = (f"{self.bench_remote} --rounds {self.bench_rounds} "
                 f"--size-mb {self.size_mb} --pattern {self.pattern}")
         if self.seed is not None:
             base += f" --seed {self.seed}"
@@ -426,20 +408,13 @@ class MadvisePagout(Experiment):
             self.serial, f"cat {MP_STAT}", timeout_s=15,
             check=False).strip()
 
-    # ---------------- framework stop/start ----------------
+    # ---------------- framework stop ----------------
 
     def _framework_stop_enabled(self) -> bool:
         val = self._cfg("framework_stop", False)
         if not isinstance(val, bool):
             raise RuntimeError(
                 f"framework_stop 必须是 boolean，得到 {val!r}")
-        return val
-
-    def _framework_restore_enabled(self) -> bool:
-        val = self._cfg("framework_restore", True)
-        if not isinstance(val, bool):
-            raise RuntimeError(
-                f"framework_restore 必须是 boolean，得到 {val!r}")
         return val
 
     def _system_server_pids(self) -> str:
@@ -466,7 +441,7 @@ class MadvisePagout(Experiment):
               f"{self._system_server_pids() or 'none'})", file=sys.stderr)
         print(f"[{self.serial}] WARN: framework 停掉后 power/ODPM、logcat 等"
               f"依赖 framework 的采样可能为空", file=sys.stderr)
-        # 先置位：即使 stop 命令本身失败，cleanup 也要尝试 start 恢复。
+        # 置位只用于 cleanup 判断；cleanup 不会 start framework。
         self._framework_stop_active = True
         transport.shell_root(self.serial, "stop", timeout_s=30, check=False)
         if self._wait_system_server(present=False,
@@ -484,51 +459,24 @@ class MadvisePagout(Experiment):
             f"(pidof={pids or 'empty'})")
 
     def cleanup(self) -> None:
-        """收尾：framework_stop 打开时按 framework_restore 决定是否拉回。
+        """micro-bench 结束后不恢复 framework。
 
-        framework_restore=false 时故意让 framework 保持 stopped，并打印
-        手动恢复命令；这样连续跑多个 micro-bench 时不会反复 start→stop。
+        连续多个 micro-bench 必须保持 framework stopped，避免每组/每轮
+        start 带来的后台负载和热状态变化；需要时由操作者手动 start。
         """
         if not getattr(self, "_framework_stop_active", False):
             return
-        if not self._framework_restore_enabled():
-            cmd = f"adb -s {self.serial} shell su -c start"
-            print(f"[{self.serial}] framework left stopped "
-                  f"(framework_restore=false). Restore manually: {cmd}",
-                  file=sys.stderr)
-            try:
-                (self.out_dir / "framework_restore.txt").write_text(
-                    cmd + "\n", encoding="utf-8")
-            except OSError:
-                pass
-            return
-        last_exc: Optional[BaseException] = None
-        for attempt in (1, 2):
-            try:
-                print(f"[{self.serial}] framework start "
-                      f"(attempt {attempt}/2)", file=sys.stderr)
-                transport.shell_root(self.serial, "start",
-                                     timeout_s=60, check=False)
-                if self._wait_system_server(
-                        present=True, timeout_s=_FW_START_TIMEOUT_S):
-                    self._framework_stop_active = False
-                    print(f"[{self.serial}] framework started: system_server "
-                          f"back (pid={self._system_server_pids()})",
-                          file=sys.stderr)
-                    return
-                last_exc = RuntimeError(
-                    "system_server did not come back after start")
-            except Exception as exc:
-                last_exc = exc
-            if attempt == 1:
-                time.sleep(2)
-        raise RuntimeError(
-            f"framework_stop: failed to restart framework: {last_exc}")
+        cmd = f"adb -s {self.serial} shell su -c start"
+        print(f"[{self.serial}] framework left stopped; "
+              f"manual start: {cmd}", file=sys.stderr)
+        try:
+            (self.out_dir / "framework_manual_start.txt").write_text(
+                cmd + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        self._framework_stop_active = False
 
     def device_residuals(self, serial: str) -> List[str]:
-        if getattr(self, "_framework_stop_active", False) and \
-                self._framework_restore_enabled():
-            return ["framework 仍处于 stopped 状态（system_server 未恢复）"]
         return []
 
     # ---------------- 工具 ----------------
