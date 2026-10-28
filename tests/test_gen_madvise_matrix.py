@@ -19,7 +19,9 @@ def make_args():
         bench_src=gen.DEFAULT_BENCH_SRC, bench_out=gen.DEFAULT_BENCH_OUT,
         bench_remote="/data/local/tmp/bench", pin_cpu="80",
         framework_stop=True, thp_defrag="",
-        disksize=8589934592, restart_each=False, defeat_same_filled=False)
+        disksize=8589934592, restart_each=False, defeat_same_filled=False,
+        lock_freq_little=1803000, lock_freq_mid=2253000,
+        lock_freq_big=2630000)
 
 
 class MatrixConfigTest(unittest.TestCase):

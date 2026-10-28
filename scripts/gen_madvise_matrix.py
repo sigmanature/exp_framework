@@ -72,6 +72,11 @@ def build_config(args, *, algorithm: str, mode: str, pattern: str,
         "bench_remote": args.bench_remote,
         "pin_cpu": args.pin_cpu,
         "framework_stop": args.framework_stop,
+        "lock_freq": {
+            "little": args.lock_freq_little,
+            "mid": args.lock_freq_mid,
+            "big": args.lock_freq_big,
+        },
     }
     sysctl_nodes = [
         {
@@ -148,6 +153,9 @@ def main() -> int:
                     help="每 4K 页最后一个 word 写页号，绕开 zram same-filled 快路径")
     ap.add_argument("--disksize", type=int, default=8589934592)
     ap.add_argument("--pin-cpu", default="80")
+    ap.add_argument("--lock-freq-little", type=int, default=1803000)
+    ap.add_argument("--lock-freq-mid", type=int, default=2253000)
+    ap.add_argument("--lock-freq-big", type=int, default=2630000)
     ap.add_argument("--thp-defrag", default="",
                     help="可选：写并回读 /sys/.../defrag，例如 madvise/always")
     ap.add_argument("--restart-each", action="store_true",

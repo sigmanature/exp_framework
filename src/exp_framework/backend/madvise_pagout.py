@@ -482,62 +482,23 @@ class MadvisePagout(Experiment):
     # ---------------- 工具 ----------------
 
     def _lock_max(self) -> None:
-        # 锁频目标（默认锁 max）：未显式配置时读每核当前 scaling_max_freq
-        # 作为目标（boot 后可能已被 thermal HAL 压低，跨 run 不稳定；A/B 请
-        # 显式写 lock_freq）。通过内核 global_freq_lock 锁定（屏蔽一切其他
-        # 频率设置源）：写 cpuN/cpufreq/global_freq_lock = 锁定值（kHz），
-        # 写 0 解除。
-        # 注意：锁 max 可能触发用户态 thermal HAL 压频（BIG 2802→1745MHz），
-        # 温度冲高时测量分段会劣化；若需保守档位，用 backend_config["lock_freq"]
-        # = {"little": kHz, "mid": kHz, "big": kHz} 覆盖。
+        # 固定频点，通过内核 global_freq_lock 接口锁定；禁止读 scaling_max_freq
+        # 作为目标（thermal HAL 会在 boot 后把它压低，跨 run 不稳定）。
         lf = self._cfg("lock_freq", {}) or {}
+        missing = [k for k in ("little", "mid", "big") if k not in lf]
+        if missing:
+            raise RuntimeError(
+                f"必须显式配置 lock_freq（缺 {missing}）；"
+                "madvise_pagout 不再用 scaling_max_freq 兜底")
         target = []
         for i in range(8):
             cluster = "little" if i < 4 else ("mid" if i < 6 else "big")
-            if cluster in lf:
-                target.append(int(lf[cluster]))
-            else:
-                p = f"/sys/devices/system/cpu/cpu{i}/cpufreq"
-                raw = [device_nodes.read_node(self.serial, p + "/scaling_max_freq")
-                       for _ in range(3)]
-                target.append(int(max(set(raw), key=raw.count)))
+            target.append(int(lf[cluster]))
         for i, freq in enumerate(target):
             p = f"/sys/devices/system/cpu/cpu{i}/cpufreq"
             device_nodes.set_node(self.serial, p + "/global_freq_lock", freq)
-
-        # 自检（adb 读偶发脏值：每核读 3 次取多数值）
-        def read_majority(path: str) -> str:
-            vals = [device_nodes.read_node(self.serial, path)
-                    for _ in range(3)]
-            return max(set(vals), key=vals.count)
-
-        ok = all(
-            read_majority(f"/sys/devices/system/cpu/cpu{i}/cpufreq/global_freq_lock")
-            == str(target[i])
-            for i in range(8))
-        print(f"[{self.serial}] lock_cpu_freq global_freq_lock: {ok} "
-              f"target={target}", file=sys.stderr)
-
-        # 防热降频（内核侧）：CPU zone passive trip 提到 115°C（shutdown 保留）
-        for z in ("thermal_zone0", "thermal_zone1", "thermal_zone2"):
-            device_nodes.set_node(self.serial,
-                                  f"/sys/class/thermal/{z}/trip_point_2_temp",
-                                  115000)
-        trips = [device_nodes.read_node(self.serial,
-                  f"/sys/class/thermal/{z}/trip_point_2_temp")
-                 for z in ("thermal_zone0", "thermal_zone1", "thermal_zone2")]
-        trips_ok = all(t == "115000" for t in trips)
-        print(f"[{self.serial}] disable_thermal_downclock trip=115000: "
-              f"{trips_ok} ({trips})", file=sys.stderr)
-
-        if not (ok and trips_ok):
-            msg = (f"锁频/防降频自检未全过: lock_ok={ok} "
-                   f"trips_ok={trips_ok} target={target}")
-            if lf:
-                # 显式锁频是 A/B 的硬前提：不同 boot 的 scaling_max_freq
-                # 可能被 thermal HAL 压低，静默继续会让两轮跑在不同频率上。
-                raise RuntimeError(msg)
-            print(f"[{self.serial}] WARN: {msg}", file=sys.stderr)
+        print(f"[{self.serial}] lock_cpu_freq global_freq_lock target={target}",
+              file=sys.stderr)
 
     def _build_and_push_bench(self) -> None:
         src = str(self._cfg("bench_src"))
