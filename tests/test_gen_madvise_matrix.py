@@ -21,7 +21,7 @@ def make_args():
         framework_stop=True, thp_defrag="",
         disksize=8589934592, restart_each=False, defeat_same_filled=False,
         lock_freq_little=1803000, lock_freq_mid=2253000,
-        lock_freq_big=2630000)
+        lock_freq_big=2802000)
 
 
 class MatrixConfigTest(unittest.TestCase):

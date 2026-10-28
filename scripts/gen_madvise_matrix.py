@@ -155,7 +155,7 @@ def main() -> int:
     ap.add_argument("--pin-cpu", default="80")
     ap.add_argument("--lock-freq-little", type=int, default=1803000)
     ap.add_argument("--lock-freq-mid", type=int, default=2253000)
-    ap.add_argument("--lock-freq-big", type=int, default=2630000)
+    ap.add_argument("--lock-freq-big", type=int, default=2802000)
     ap.add_argument("--thp-defrag", default="",
                     help="可选：写并回读 /sys/.../defrag，例如 madvise/always")
     ap.add_argument("--restart-each", action="store_true",
