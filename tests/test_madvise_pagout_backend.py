@@ -165,11 +165,11 @@ class FrameworkStopTest(unittest.TestCase):
         self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
         self.dev.bench_output = (
             "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
-            "compr_delta=40 huge_delta=0 same_delta=0\n"
+            "compr_delta=40 huge_delta=0 same_delta=0 mp_write_delta=0 mp_write_partial_delta=0 mp_failed_writes_delta=0\n"
             "round 1 fill=0.02 pageout=0.21 orig_delta=101 "
-            "compr_delta=41 huge_delta=1 same_delta=0\n"
+            "compr_delta=41 huge_delta=1 same_delta=0 mp_write_delta=0 mp_write_partial_delta=0 mp_failed_writes_delta=0\n"
             "round 2 fill=0.03 pageout=0.22 orig_delta=102 "
-            "compr_delta=42 huge_delta=2 same_delta=0\n"
+            "compr_delta=42 huge_delta=2 same_delta=0 mp_write_delta=0 mp_write_partial_delta=0 mp_failed_writes_delta=0\n"
             "avg fill=0.02 pageout=0.21 (n=3)\n")
         meta = self.exp.run()
         self.assertEqual(
@@ -181,12 +181,14 @@ class FrameworkStopTest(unittest.TestCase):
         self.assertEqual(
             tsv.splitlines()[0],
             "group round pattern size_mb write_s pageout_s orig_delta "
-            "compr_delta huge_delta same_delta zram_alg bypass thp16k")
+            "compr_delta huge_delta same_delta mp_write_delta "
+            "mp_write_partial_delta mp_failed_writes_delta zram_alg bypass "
+            "thp16k")
         self.assertIn(
-            "16k_singlepage 1 legacy 100 0.01 0.20 100 40 0 0 "
+            "16k_singlepage 1 legacy 100 0.01 0.20 100 40 0 0 0 0 0 "
             "lzo-rle 1 always", tsv)
         self.assertIn(
-            "16k_singlepage 3 legacy 100 0.03 0.22 102 42 2 0 "
+            "16k_singlepage 3 legacy 100 0.03 0.22 102 42 2 0 0 0 0 "
             "lzo-rle 1 always", tsv)
         self.assertFalse(any(c.startswith("awk ") for c in self.dev.cmds))
 
@@ -199,7 +201,7 @@ class FrameworkStopTest(unittest.TestCase):
         self.exp.bench_start_delay_s = 5.0
         self.dev.bench_output = (
             "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
-            "compr_delta=40 huge_delta=0 same_delta=0\n")
+            "compr_delta=40 huge_delta=0 same_delta=0 mp_write_delta=0 mp_write_partial_delta=0 mp_failed_writes_delta=0\n")
         self.exp.run()
         self.assertEqual(
             self.dev.bench_cmds,
@@ -214,7 +216,7 @@ class FrameworkStopTest(unittest.TestCase):
         self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
         self.dev.bench_output = (
             "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
-            "compr_delta=40 huge_delta=0 same_delta=0\n")
+            "compr_delta=40 huge_delta=0 same_delta=0 mp_write_delta=0 mp_write_partial_delta=0 mp_failed_writes_delta=0\n")
         with self.assertRaises(RuntimeError):
             self.exp.run()
 
@@ -228,7 +230,7 @@ class FrameworkStopTest(unittest.TestCase):
         self.exp.seed = 1234
         self.dev.bench_output = (
             "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
-            "compr_delta=40 huge_delta=0 same_delta=0\n")
+            "compr_delta=40 huge_delta=0 same_delta=0 mp_write_delta=0 mp_write_partial_delta=0 mp_failed_writes_delta=0\n")
         self.exp.run()
         self.assertEqual(
             self.dev.bench_cmds,
@@ -248,7 +250,7 @@ class FrameworkStopTest(unittest.TestCase):
         self.exp.defeat_same_filled = True
         self.dev.bench_output = (
             "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
-            "compr_delta=40 huge_delta=0 same_delta=0\n")
+            "compr_delta=40 huge_delta=0 same_delta=0 mp_write_delta=0 mp_write_partial_delta=0 mp_failed_writes_delta=0\n")
         self.exp.run()
         self.assertEqual(
             self.dev.bench_cmds,
@@ -272,6 +274,45 @@ class FrameworkStopTest(unittest.TestCase):
     def test_prepare_rejects_bad_pattern(self):
         with self.assertRaises(RuntimeError):
             self._prepare(pattern="zeros")
+
+
+    def test_largeblock_requires_and_accepts_multi_pages_writes(self):
+        self.exp.group = "4k_largeblock"
+        self.exp.rounds = 1
+        self.exp.pin_cpu = "80"
+        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
+        self.dev.bypass = "0"
+        self.dev.bench_output = (
+            "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
+            "compr_delta=40 huge_delta=0 same_delta=0 mp_write_delta=4096 "
+            "mp_write_partial_delta=0 mp_failed_writes_delta=0\n")
+        meta = self.exp.run()
+        self.assertEqual(meta["mode"], "4k_largeblock")
+
+    def test_largeblock_rejects_zero_multi_pages_writes(self):
+        self.exp.group = "4k_largeblock"
+        self.exp.rounds = 1
+        self.exp.pin_cpu = "80"
+        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
+        self.dev.bypass = "0"
+        self.dev.bench_output = (
+            "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
+            "compr_delta=40 huge_delta=0 same_delta=0 mp_write_delta=0 "
+            "mp_write_partial_delta=0 mp_failed_writes_delta=0\n")
+        with self.assertRaises(RuntimeError):
+            self.exp.run()
+
+    def test_bypass_rejects_multi_pages_writes(self):
+        self.exp.group = "16k_singlepage"
+        self.exp.rounds = 1
+        self.exp.pin_cpu = "80"
+        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
+        self.dev.bench_output = (
+            "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
+            "compr_delta=40 huge_delta=0 same_delta=0 mp_write_delta=1 "
+            "mp_write_partial_delta=0 mp_failed_writes_delta=0\n")
+        with self.assertRaises(RuntimeError):
+            self.exp.run()
 
 
 if __name__ == "__main__":

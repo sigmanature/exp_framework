@@ -235,7 +235,8 @@ class MadvisePagout(Experiment):
         with tsv.open("w", encoding="utf-8") as f:
             f.write("group round pattern size_mb write_s pageout_s "
                     "orig_delta compr_delta huge_delta same_delta "
-                    "zram_alg bypass thp16k\n")
+                    "mp_write_delta mp_write_partial_delta "
+                    "mp_failed_writes_delta zram_alg bypass thp16k\n")
 
         if self.stop_event.is_set():
             print(f"[{self.serial}] stop requested before bench, skip",
@@ -261,8 +262,11 @@ class MadvisePagout(Experiment):
                         f"{self.size_mb} {row['write_s']} "
                         f"{row['pageout_s']} {row['orig_delta']} "
                         f"{row['compr_delta']} {row['huge_delta']} "
-                        f"{row['same_delta']} {env['zram_alg']} "
-                        f"{env['bypass']} {env['thp16k']}\n")
+                        f"{row['same_delta']} {row['mp_write_delta']} "
+                        f"{row['mp_write_partial_delta']} "
+                        f"{row['mp_failed_writes_delta']} "
+                        f"{env['zram_alg']} {env['bypass']} "
+                        f"{env['thp16k']}\n")
 
         same_sum = 0
         for row in rows:
@@ -275,6 +279,30 @@ class MadvisePagout(Experiment):
                   f"same-filled 快路径 same_delta={same_sum} pages；"
                   f"这部分没有走压缩算法",
                   file=sys.stderr)
+
+        def int_sum(key: str) -> int:
+            total = 0
+            for row in rows:
+                try:
+                    total += int(row[key])
+                except (KeyError, TypeError, ValueError):
+                    pass
+            return total
+
+        mp_write_sum = int_sum("mp_write_delta")
+        mp_fail_sum = int_sum("mp_failed_writes_delta")
+        if self.mode == "4k_largeblock" and mp_write_sum == 0:
+            raise RuntimeError(
+                "mode=4k_largeblock 但 multi_pages write delta=0："
+                "大块压缩路径没有真正走到；检查 THP16K 是否真的分配了 "
+                "16K folio，或 multi_pages_bypass 是否被写回")
+        if self.mode in ("4k", "4k_bypass") and mp_write_sum != 0:
+            raise RuntimeError(
+                f"mode={self.mode} 不应出现 multi_pages write，"
+                f"实测 delta={mp_write_sum}；检查 bypass/THP 配置")
+        if mp_fail_sum > 0:
+            print(f"[{self.serial}] WARN: multi_pages failed writes="
+                  f"{mp_fail_sum}；有 swapout 失败", file=sys.stderr)
 
         mp_after = self._read_multi_pages()
         (self.work_dir / f"{self.group}_multi_pages.txt").write_text(
@@ -301,7 +329,16 @@ class MadvisePagout(Experiment):
     def _ensure_params(self) -> None:
         """prepare() 未跑时（单测/直接 run）补齐参数默认值。"""
         if not hasattr(self, "mode"):
-            self.mode = self._resolve_mode()
+            group = getattr(self, "group", None)
+            if group is None:
+                self.mode = self._resolve_mode()
+            elif group in MODES:
+                self.mode = group
+            elif group in LEGACY_GROUP_MODE:
+                self.mode = LEGACY_GROUP_MODE[group]
+            else:
+                raise RuntimeError(
+                    f"bad group {group!r} (expect {GROUPS})")
         if not hasattr(self, "group"):
             self.group = str(self._cfg("group", self.mode))
         if not hasattr(self, "pattern"):
@@ -598,6 +635,11 @@ class MadvisePagout(Experiment):
                 "compr_delta": vals.get("compr_delta", "-1"),
                 "huge_delta": vals.get("huge_delta", "-1"),
                 "same_delta": vals.get("same_delta", "-1"),
+                "mp_write_delta": vals.get("mp_write_delta", "-1"),
+                "mp_write_partial_delta":
+                    vals.get("mp_write_partial_delta", "-1"),
+                "mp_failed_writes_delta":
+                    vals.get("mp_failed_writes_delta", "-1"),
             })
         return rows
 
