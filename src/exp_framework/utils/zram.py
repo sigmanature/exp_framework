@@ -1,4 +1,4 @@
-"""zram 生命周期：swapoff -> reset -> disksize/algorithm/bypass -> mkswap -> swapon。
+"""zram 生命周期：swapoff -> reset -> algorithm/bypass -> disksize -> mkswap -> swapon。
 
 zram 不是普通 sysctl 节点：改 disksize/算法/bypass 前必须是空设备，swap 必须先
 关掉，设置完还要重新 mkswap/swapon。本模块是唯一所有者；配置写在 config.zram。
@@ -6,7 +6,7 @@ zram 不是普通 sysctl 节点：改 disksize/算法/bypass 前必须是空设�
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from exp_framework import transport
 
@@ -40,6 +40,11 @@ def _read_alg(serial: str, path: str) -> str:
         if token.startswith("[") and token.endswith("]"):
             return token[1:-1]
     return raw.split()[0]
+
+
+def _read_alg_list(serial: str, path: str) -> List[str]:
+    raw = _sh(serial, f"cat {path}/comp_algorithm")
+    return [token.strip("[]") for token in raw.split() if token]
 
 
 def _read_bypass(serial: str) -> Optional[str]:
@@ -116,6 +121,16 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
           f"bypass={cur_byp!r} swap={'yes' if active else 'no'}",
           flush=True)
 
+    # 破坏性 reset 之前先做可行性检查，避免 swapoff 之后才发现算法/节点不可用。
+    if want_alg is not None:
+        avail_algs = _read_alg_list(serial, zpath)
+        if want_alg not in avail_algs:
+            raise ZramError(
+                f"comp_algorithm {want_alg!r} 不在可用列表 {avail_algs} 中")
+    if want_byp is not None and cur_byp is None:
+        raise ZramError(
+            f"内核没有 {_BYPASS_PATH}，无法设置 multi_pages_bypass")
+
     reasons = []
     if cur_size != str(want_size):
         reasons.append(f"disksize {cur_size}->{want_size}")
@@ -144,12 +159,8 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
             raise ZramError(f"reset 后 {zpath}/disksize 不为 0: "
                             f"{_read_size(serial, zpath)!r}")
 
-        _sh(serial, f"echo {want_size} > {zpath}/disksize")
-        got_size = _read_size(serial, zpath)
-        if got_size != str(want_size):
-            raise ZramError(
-                f"写 disksize 失败: {got_size!r} != {want_size}")
-
+        # 顺序不能反：disksize 一旦写入，init_done() 置位，
+        # comp_algorithm_store() 会返回 -EBUSY。算法必须在 disksize 之前。
         if want_alg is not None:
             _sh(serial, f"echo {want_alg} > {zpath}/comp_algorithm")
             got_alg = _read_alg(serial, zpath)
@@ -163,6 +174,13 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
             if got_byp != str(want_byp):
                 raise ZramError(
                     f"写 multi_pages_bypass 失败: {got_byp!r} != {want_byp}")
+
+        _sh(serial, f"echo {want_size} > {zpath}/disksize")
+        got_size = _read_size(serial, zpath)
+        if got_size != str(want_size):
+            raise ZramError(
+                f"写 disksize 失败: {got_size!r} != {want_size}")
+
         did_reset = True
         print(f"[zram] {dev} reset: " + "; ".join(reasons or ["always"]),
               flush=True)
