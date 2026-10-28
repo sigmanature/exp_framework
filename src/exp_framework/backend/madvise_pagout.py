@@ -1,10 +1,21 @@
-"""madvise_pagout 实验后端：4K/16K × zram multi-page bypass 的 MADV_PAGEOUT 计时。
+"""madvise_pagout 实验后端：MADV_PAGEOUT micro-bench（压缩粒度 × 算法 × pattern）。
+
+模式（backend_config["mode"]，决定 THP16K 与 zram bypass 两个受控变量）：
+  4k            : THP16K=never,  zram multi_pages_bypass=1（纯 4K folio）
+  4k_bypass     : THP16K=always, bypass=1（16K folio 写回时拆成 4K）
+  4k_largeblock : THP16K=always, bypass=0（16K folio 整块压缩）
+
+数据 pattern（backend_config["pattern"]）：
+  legacy / ones / repeat1234 / random
+  其中 ones 是全 0x11；repeat1234 是 32-bit word 0x12341234；
+  random 是 xorshift64（可配 seed）。ones 可能命中 zram same-filled 快路径，
+  bench 会输出 same_delta 并告警。
 
 框架职责：设备准备编排（ensure_awake）、tasktime/odpm/vmstat 采样、
 信号清理、manifest 归档（sample_config 驱动）。
 本后端职责：锁 max 覆盖、冷却（组参数设置与自检由 runner 通用逻辑承担）、
 绑核 bench 循环、multi_pages 前后快照、收尾等待（kcompressd 稳定双判据）、tsv 产物。
-zram 生命周期（swapoff/reset/disksize/bypass/mkswap/swapon）由 config.zram
+zram 生命周期（swapoff/reset/算法/bypass/disksize/mkswap/swapon）由 config.zram
 统一管理，本后端不再自己 reset。
 run() 一次调用 `bench --rounds N`，复用 bench 自己的轮间
 `MADV_DONTNEED` 清理；不按框架最外层 round 每轮起一个进程。
@@ -30,13 +41,31 @@ from exp_framework.utils import device_nodes
 
 from exp_framework.experiment.experiment import Experiment, register
 
-GROUPS = ["4k_nokcompressd", "4k_kcompressd",
-          "16k_nokcompressd", "16k_kcompressd",
-          "4k_singlepage", "16k_singlepage", "16k_multipage"]
+MODES = {
+    "4k": {"thp16k": "never", "bypass": "1"},
+    "4k_bypass": {"thp16k": "always", "bypass": "1"},
+    "4k_largeblock": {"thp16k": "always", "bypass": "0"},
+}
+
+# 兼容旧 config 的 group 命名。
+LEGACY_GROUP_MODE = {
+    "4k_nokcompressd": "4k",
+    "4k_kcompressd": "4k",
+    "4k_singlepage": "4k",
+    "16k_nokcompressd": "4k_bypass",
+    "16k_kcompressd": "4k_bypass",
+    "16k_singlepage": "4k_bypass",
+    "16k_multipage": "4k_largeblock",
+}
+
+GROUPS = list(LEGACY_GROUP_MODE) + list(MODES)
+PATTERNS = ("legacy", "ones", "repeat1234", "random")
 
 THP_16K = "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled"
+BYPASS_PATH = "/proc/sys/vm/zram_multi_pages_bypass"
 KCD = "/sys/module/kcompressd/parameters/kcompressd_enabled"
 ZRAM = "/sys/block/zram0"
+ALG_PATH = ZRAM + "/comp_algorithm"
 MP_STAT = ZRAM + "/multi_pages_stat"
 MM_STAT = ZRAM + "/mm_stat"
 
@@ -56,13 +85,24 @@ class MadvisePagout(Experiment):
     # ---------------- prepare ----------------
 
     def prepare(self) -> Dict[str, Any]:
-        group = str(self._cfg("group", ""))
+        self.mode = self._resolve_mode()
+        group = str(self._cfg("group", self.mode))
         if group not in GROUPS:
             raise RuntimeError(f"bad group {group!r} (expect {GROUPS})")
+        if group in LEGACY_GROUP_MODE and LEGACY_GROUP_MODE[group] != self.mode:
+            raise RuntimeError(
+                f"group {group!r} 对应 mode "
+                f"{LEGACY_GROUP_MODE[group]!r}，与 mode {self.mode!r} 冲突")
+        if group in MODES and group != self.mode:
+            raise RuntimeError(
+                f"group {group!r} 与 mode {self.mode!r} 冲突")
+        self.group = group
+        self.pattern = self._resolve_pattern()
+        self.size_mb = self._resolve_size_mb()
+        self.seed = self._resolve_seed()
         framework_stop = self._framework_stop_enabled()
         framework_restore = (self._framework_restore_enabled()
                              if framework_stop else True)
-        self.group = group
         self.rounds = int(self._cfg("rounds", 100))
         self.pin_cpu = str(self._cfg("pin_cpu", "0x80"))
         self.bench_remote = str(self._cfg(
@@ -87,7 +127,9 @@ class MadvisePagout(Experiment):
 
         baseline = transport.shell_root(
             self.serial, f"cat {MP_STAT}", timeout_s=15, check=False).strip()
-        print(f"[{self.serial}] group={group} rounds={self.rounds} "
+        print(f"[{self.serial}] group={group} mode={self.mode} "
+              f"pattern={self.pattern} size_mb={self.size_mb} "
+              f"seed={self.seed} rounds={self.rounds} "
               f"pin={self.pin_cpu} baseline_mp={baseline}", file=sys.stderr)
 
         # 4) 可选：进测试前停 Android framework（放在所有设备命令之后，
@@ -96,19 +138,92 @@ class MadvisePagout(Experiment):
                        else {"framework_stopped": False})
         if framework_stop:
             stop_fields["framework_restore"] = framework_restore
-        return {"group": group, "rounds": self.rounds,
+        return {"group": group, "mode": self.mode,
+                "pattern": self.pattern, "size_mb": self.size_mb,
+                "seed": self.seed, "rounds": self.rounds,
                 "pin_cpu": self.pin_cpu,
                 "bench_pid_file": self.bench_pid_file,
                 "bench_start_delay_s": self.bench_start_delay_s,
                 **stop_fields}
 
+    # ---------------- 参数解析 ----------------
+
+    def _resolve_mode(self) -> str:
+        mode = self._cfg("mode")
+        group = self._cfg("group")
+        if mode is None:
+            if group is None:
+                raise RuntimeError(
+                    "madvise_pagout 需要 backend.config.mode 或旧 group")
+            group = str(group)
+            if group in MODES:
+                return group
+            if group in LEGACY_GROUP_MODE:
+                return LEGACY_GROUP_MODE[group]
+            raise RuntimeError(f"bad group {group!r} (expect {GROUPS})")
+        mode = str(mode)
+        if mode not in MODES:
+            raise RuntimeError(
+                f"bad mode {mode!r} (expect {list(MODES)})")
+        if group is not None:
+            group = str(group)
+            if group in LEGACY_GROUP_MODE and \
+                    LEGACY_GROUP_MODE[group] != mode:
+                raise RuntimeError(
+                    f"group {group!r} 对应 mode "
+                    f"{LEGACY_GROUP_MODE[group]!r}，与 mode {mode!r} 冲突")
+            if group in MODES and group != mode:
+                raise RuntimeError(
+                    f"group {group!r} 与 mode {mode!r} 冲突")
+        return mode
+
+    def _resolve_pattern(self) -> str:
+        pattern = str(self._cfg("pattern", "legacy"))
+        if pattern not in PATTERNS:
+            raise RuntimeError(
+                f"bad pattern {pattern!r} (expect {list(PATTERNS)})")
+        return pattern
+
+    def _resolve_size_mb(self) -> int:
+        try:
+            size_mb = int(self._cfg("size_mb", 100))
+        except (TypeError, ValueError):
+            raise RuntimeError(
+                f"size_mb 必须是整数，得到 {self._cfg('size_mb')!r}") from None
+        if size_mb < 1 or size_mb > 8192:
+            raise RuntimeError(f"size_mb 必须在 1..8192，得到 {size_mb}")
+        return size_mb
+
+    def _resolve_seed(self) -> Optional[int]:
+        raw = self._cfg("seed")
+        if raw is None:
+            return None
+        try:
+            seed = int(str(raw), 0)
+        except (TypeError, ValueError):
+            raise RuntimeError(f"seed 必须是整数，得到 {raw!r}") from None
+        if seed < 0:
+            raise RuntimeError(f"seed 不能为负，得到 {seed}")
+        return seed
+
     # ---------------- run ----------------
 
     def run(self) -> Dict[str, Any]:
+        self._ensure_params()
+        env = self._read_env()
+        self._verify_mode(env)
+        (self.work_dir / f"{self.group}_env.txt").write_text(
+            f"mode: {self.mode}\npattern: {self.pattern}\n"
+            f"size_mb: {self.size_mb}\nseed: {self.seed}\n"
+            f"zram_alg: {env['zram_alg']}\n"
+            f"multi_pages_bypass: {env['bypass']}\n"
+            f"thp16k: {env['thp16k']}\n", encoding="utf-8")
+
         tsv = self.work_dir / f"{self.group}.tsv"
         with tsv.open("w", encoding="utf-8") as f:
-            f.write("group round write_s pageout_s orig_delta "
-                    "compr_delta huge_delta\n")
+            f.write("group round pattern size_mb write_s pageout_s "
+                    "orig_delta compr_delta huge_delta same_delta "
+                    "zram_alg bypass thp16k\n")
 
         if self.stop_event.is_set():
             print(f"[{self.serial}] stop requested before bench, skip",
@@ -130,9 +245,23 @@ class MadvisePagout(Experiment):
 
         with tsv.open("a", encoding="utf-8") as f:
             for row in rows:
-                f.write(f"{self.group} {row['round']} {row['write_s']} "
+                f.write(f"{self.group} {row['round']} {self.pattern} "
+                        f"{self.size_mb} {row['write_s']} "
                         f"{row['pageout_s']} {row['orig_delta']} "
-                        f"{row['compr_delta']} {row['huge_delta']}\n")
+                        f"{row['compr_delta']} {row['huge_delta']} "
+                        f"{row['same_delta']} {env['zram_alg']} "
+                        f"{env['bypass']} {env['thp16k']}\n")
+
+        same_sum = 0
+        for row in rows:
+            try:
+                same_sum += int(row["same_delta"])
+            except (TypeError, ValueError):
+                pass
+        if self.pattern == "ones" and same_sum > 0:
+            print(f"[{self.serial}] WARN: pattern=ones 命中 zram same-filled "
+                  f"快路径 same_delta={same_sum} pages；这部分没有走压缩算法",
+                  file=sys.stderr)
 
         mp_after = self._read_multi_pages()
         (self.work_dir / f"{self.group}_multi_pages.txt").write_text(
@@ -144,11 +273,75 @@ class MadvisePagout(Experiment):
                 f"bench incomplete: {rounds_done}/{self.rounds} rounds; "
                 f"output tail:\n{out[-500:]}")
         print(f"[{self.serial}] {self.group} bench done rounds={rounds_done} "
+              f"mode={self.mode} pattern={self.pattern} "
+              f"alg={env['zram_alg']} bypass={env['bypass']} "
               f"multi_pages before={mp_before!r} after={mp_after!r}",
               file=sys.stderr)
         return {"rounds_done": rounds_done, "tsv": str(tsv),
+                "mode": self.mode, "pattern": self.pattern,
+                "size_mb": self.size_mb, "seed": self.seed,
+                "zram_env": env,
                 "multi_pages_before": mp_before,
                 "multi_pages_after": mp_after}
+
+    def _ensure_params(self) -> None:
+        """prepare() 未跑时（单测/直接 run）补齐参数默认值。"""
+        if not hasattr(self, "mode"):
+            self.mode = self._resolve_mode()
+        if not hasattr(self, "group"):
+            self.group = str(self._cfg("group", self.mode))
+        if not hasattr(self, "pattern"):
+            self.pattern = self._resolve_pattern()
+        if not hasattr(self, "size_mb"):
+            self.size_mb = self._resolve_size_mb()
+        if not hasattr(self, "seed"):
+            self.seed = self._resolve_seed()
+        if not hasattr(self, "rounds"):
+            self.rounds = int(self._cfg("rounds", 100))
+        if not hasattr(self, "pin_cpu"):
+            self.pin_cpu = str(self._cfg("pin_cpu", "0x80"))
+        if not hasattr(self, "bench_remote"):
+            self.bench_remote = str(self._cfg(
+                "bench_remote", "/data/local/tmp/madvise_pagout_bench"))
+        if not hasattr(self, "bench_pid_file"):
+            self.bench_pid_file = str(
+                self._cfg("bench_pid_file", "") or "").strip()
+        if not hasattr(self, "bench_start_delay_s"):
+            self.bench_start_delay_s = float(
+                self._cfg("bench_start_delay_s", 0) or 0)
+
+    @staticmethod
+    def _current_token(text: str) -> str:
+        tokens = (text or "").split()
+        for token in tokens:
+            if token.startswith("[") and token.endswith("]"):
+                return token[1:-1]
+        return tokens[0] if tokens else "?"
+
+    def _read_env(self) -> Dict[str, str]:
+        alg = transport.shell_root(
+            self.serial, f"cat {ALG_PATH}", timeout_s=15, check=False)
+        bypass = transport.shell_root(
+            self.serial, f"cat {BYPASS_PATH}", timeout_s=15, check=False)
+        thp = transport.shell_root(
+            self.serial, f"cat {THP_16K}", timeout_s=15, check=False)
+        return {"zram_alg": self._current_token(alg),
+                "bypass": (bypass or "").strip() or "?",
+                "thp16k": self._current_token(thp)}
+
+    def _verify_mode(self, env: Dict[str, str]) -> None:
+        expect = MODES[self.mode]
+        got_thp = env["thp16k"]
+        got_byp = env["bypass"]
+        if got_thp != expect["thp16k"]:
+            raise RuntimeError(
+                f"mode={self.mode!r} 要求 thp16k={expect['thp16k']!r}，"
+                f"实测 {got_thp!r}；检查 config.sysctl_nodes 的 mthp_16k")
+        if got_byp != expect["bypass"]:
+            raise RuntimeError(
+                f"mode={self.mode!r} 要求 multi_pages_bypass="
+                f"{expect['bypass']!r}，实测 {got_byp!r}；"
+                f"检查 config.zram.multi_pages_bypass")
 
     def _bench_command(self) -> str:
         """bench 启动命令；有 pid_file/delay 时注入 wrapper。
@@ -156,7 +349,10 @@ class MadvisePagout(Experiment):
         wrapper 先写 $$（exec 后 PID 不变），再 sleep，最后 exec bench：
         采样器只看到延迟窗口内已存在的 PID，负载还没开始，可以安全 attach。
         """
-        base = f"{self.bench_remote} --rounds {self.rounds}"
+        base = (f"{self.bench_remote} --rounds {self.rounds} "
+                f"--size-mb {self.size_mb} --pattern {self.pattern}")
+        if self.seed is not None:
+            base += f" --seed {self.seed}"
         pid_file = getattr(self, "bench_pid_file", "")
         delay = float(getattr(self, "bench_start_delay_s", 0) or 0)
         if not pid_file and delay <= 0:
@@ -359,7 +555,7 @@ class MadvisePagout(Experiment):
         """bench 输出 -> 每轮一行 dict。
 
         行格式（bench --rounds N，N 为 0 基）：
-        round 0 fill=X pageout=Y orig_delta=A compr_delta=B huge_delta=C
+        round 0 fill=X pageout=Y orig_delta=A compr_delta=B huge_delta=C same_delta=D
         返回的 round 统一为 1 基。
         """
         rows: List[Dict[str, str]] = []
@@ -382,6 +578,7 @@ class MadvisePagout(Experiment):
                 "orig_delta": vals.get("orig_delta", "-1"),
                 "compr_delta": vals.get("compr_delta", "-1"),
                 "huge_delta": vals.get("huge_delta", "-1"),
+                "same_delta": vals.get("same_delta", "-1"),
             })
         return rows
 

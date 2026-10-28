@@ -25,6 +25,9 @@ class FakeDevice:
         self.bench_output = ""
         self.running = True
         self.zram_size = "8589934592"
+        self.thp16k = "always"
+        self.bypass = "1"
+        self.zram_alg = "lzo-rle"
         self.ignore_stop = False
         self.start_restores = True
 
@@ -45,6 +48,13 @@ class FakeDevice:
             return "1572\n" if self.running else ""
         if cmd.startswith("cat /sys/block/zram0/disksize"):
             return self.zram_size + "\n"
+        if cmd.startswith("cat /sys/block/zram0/comp_algorithm"):
+            return f"[{self.zram_alg}] lzo lz4 zstd\n"
+        if cmd.startswith("cat /proc/sys/vm/zram_multi_pages_bypass"):
+            return self.bypass + "\n"
+        if cmd.startswith("cat /sys/kernel/mm/transparent_hugepage/"
+                          "hugepages-16kB/enabled"):
+            return f"always inherit madvise [{self.thp16k}]\n"
         if cmd.startswith("echo 1 > /sys/block/zram0/reset"):
             self.zram_size = "0"
             return ""
@@ -155,23 +165,29 @@ class FrameworkStopTest(unittest.TestCase):
         self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
         self.dev.bench_output = (
             "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
-            "compr_delta=40 huge_delta=0\n"
+            "compr_delta=40 huge_delta=0 same_delta=0\n"
             "round 1 fill=0.02 pageout=0.21 orig_delta=101 "
-            "compr_delta=41 huge_delta=1\n"
+            "compr_delta=41 huge_delta=1 same_delta=0\n"
             "round 2 fill=0.03 pageout=0.22 orig_delta=102 "
-            "compr_delta=42 huge_delta=2\n"
+            "compr_delta=42 huge_delta=2 same_delta=0\n"
             "avg fill=0.02 pageout=0.21 (n=3)\n")
         meta = self.exp.run()
         self.assertEqual(
             self.dev.bench_cmds,
-            ["taskset 80 /data/local/tmp/madvise_pagout_bench --rounds 3"])
+            ["taskset 80 /data/local/tmp/madvise_pagout_bench --rounds 3 "
+             "--size-mb 100 --pattern legacy"])
         self.assertEqual(meta["rounds_done"], 3)
         tsv = (self.exp.work_dir / "16k_singlepage.tsv").read_text()
         self.assertEqual(
             tsv.splitlines()[0],
-            "group round write_s pageout_s orig_delta compr_delta huge_delta")
-        self.assertIn("16k_singlepage 1 0.01 0.20 100 40 0", tsv)
-        self.assertIn("16k_singlepage 3 0.03 0.22 102 42 2", tsv)
+            "group round pattern size_mb write_s pageout_s orig_delta "
+            "compr_delta huge_delta same_delta zram_alg bypass thp16k")
+        self.assertIn(
+            "16k_singlepage 1 legacy 100 0.01 0.20 100 40 0 0 "
+            "lzo-rle 1 always", tsv)
+        self.assertIn(
+            "16k_singlepage 3 legacy 100 0.03 0.22 102 42 2 0 "
+            "lzo-rle 1 always", tsv)
         self.assertFalse(any(c.startswith("awk ") for c in self.dev.cmds))
 
     def test_run_injects_pid_file_and_start_delay_wrapper(self):
@@ -183,12 +199,13 @@ class FrameworkStopTest(unittest.TestCase):
         self.exp.bench_start_delay_s = 5.0
         self.dev.bench_output = (
             "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
-            "compr_delta=40 huge_delta=0\n")
+            "compr_delta=40 huge_delta=0 same_delta=0\n")
         self.exp.run()
         self.assertEqual(
             self.dev.bench_cmds,
             ["taskset 80 sh -c 'echo $$ > /data/local/tmp/apbench.pid; "
-             "sleep 5; exec /data/local/tmp/apbench --rounds 1'"])
+             "sleep 5; exec /data/local/tmp/apbench --rounds 1 "
+             "--size-mb 100 --pattern legacy'"])
 
     def test_run_raises_on_incomplete_bench_output(self):
         self.exp.group = "16k_singlepage"
@@ -197,9 +214,49 @@ class FrameworkStopTest(unittest.TestCase):
         self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
         self.dev.bench_output = (
             "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
-            "compr_delta=40 huge_delta=0\n")
+            "compr_delta=40 huge_delta=0 same_delta=0\n")
         with self.assertRaises(RuntimeError):
             self.exp.run()
+
+    def test_run_passes_pattern_size_seed_and_records_env(self):
+        self.exp.group = "16k_singlepage"
+        self.exp.rounds = 1
+        self.exp.pin_cpu = "80"
+        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
+        self.exp.pattern = "random"
+        self.exp.size_mb = 200
+        self.exp.seed = 1234
+        self.dev.bench_output = (
+            "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
+            "compr_delta=40 huge_delta=0 same_delta=0\n")
+        self.exp.run()
+        self.assertEqual(
+            self.dev.bench_cmds,
+            ["taskset 80 /data/local/tmp/madvise_pagout_bench --rounds 1 "
+             "--size-mb 200 --pattern random --seed 1234"])
+        tsv = (self.exp.work_dir / "16k_singlepage.tsv").read_text()
+        self.assertIn("16k_singlepage 1 random 200 0.01 0.20", tsv)
+        env = (self.exp.work_dir / "16k_singlepage_env.txt").read_text()
+        self.assertIn("mode: 4k_bypass", env)
+        self.assertIn("zram_alg: lzo-rle", env)
+
+    def test_mode_mismatch_fails_before_bench(self):
+        self.exp.group = "16k_singlepage"   # mode=4k_bypass，要求 thp16k=always
+        self.exp.rounds = 1
+        self.exp.pin_cpu = "80"
+        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
+        self.dev.thp16k = "never"
+        with self.assertRaises(RuntimeError):
+            self.exp.run()
+        self.assertEqual(self.dev.bench_cmds, [])
+
+    def test_prepare_rejects_mode_group_conflict(self):
+        with self.assertRaises(RuntimeError):
+            self._prepare(mode="4k", group="16k_singlepage")
+
+    def test_prepare_rejects_bad_pattern(self):
+        with self.assertRaises(RuntimeError):
+            self._prepare(pattern="zeros")
 
 
 if __name__ == "__main__":

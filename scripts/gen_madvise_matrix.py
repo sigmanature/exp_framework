@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""生成 madvise_pagout 压缩算法 × 压缩粒度 × 数据 pattern 的配置矩阵。
+
+示例：
+  python3 scripts/gen_madvise_matrix.py \
+    --serial SERIAL_PLACEHOLDER \
+    --algorithms lzo-rle,lzo,lz4,zstd \
+    --modes 4k,4k_bypass,4k_largeblock \
+    --patterns ones,repeat1234,random \
+    --rounds 10 --size-mb 100
+
+输出：<out-dir>/configs/*.json、matrix_manifest.json、queue.sh
+不自动跑实验；检查 queue.sh 后再执行。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from exp_framework.backend.madvise_pagout import MODES, PATTERNS  # noqa: E402
+
+DEFAULT_BENCH_SRC = (
+    "/home/user/workspace/.worklog/madvise_pagout_bench/src/bench.c")
+DEFAULT_BENCH_OUT = (
+    "/home/user/workspace/.worklog/madvise_pagout_bench/out/"
+    "madvise_pagout_bench")
+DEFAULT_OUT_DIR = (
+    "/home/user/workspace/.worklog/zram_compress_matrix_20261028/configs")
+DEFAULT_RUN_BASE = (
+    "/home/user/workspace/.worklog/zram_compress_matrix_20261028/runs")
+
+THP16K = "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled"
+THP_DEFRAG = "/sys/kernel/mm/transparent_hugepage/defrag"
+
+
+def split_csv(raw: str):
+    return [x.strip() for x in raw.split(",") if x.strip()]
+
+
+def sanitize(name: str) -> str:
+    return name.replace("-", "_").replace("/", "_")
+
+
+def refuse_tmp(path: Path, what: str) -> None:
+    if str(path).startswith("/tmp"):
+        raise SystemExit(f"{what} 不能放 /tmp（实验配置/数据需保留）：{path}")
+
+
+def build_config(args, *, algorithm: str, mode: str, pattern: str,
+                 exp_name: str, index: int):
+    mode_cfg = MODES[mode]
+    backend_cfg = {
+        "mode": mode,
+        "group": mode,
+        "rounds": args.rounds,
+        "pattern": pattern,
+        "size_mb": args.size_mb,
+        "seed": args.seed,
+        "bench_src": args.bench_src,
+        "bench_out": args.bench_out,
+        "bench_remote": args.bench_remote,
+        "pin_cpu": args.pin_cpu,
+        "framework_stop": args.framework_stop,
+        "framework_restore": args.framework_restore,
+    }
+    sysctl_nodes = [
+        {
+            "param": "kfragd_enabled",
+            "path": "/proc/sys/vm/kfragd_enabled",
+            "expected": "0",
+        },
+        {
+            "param": "mthp_16k",
+            "path": THP16K,
+            "expected": f"[{mode_cfg['thp16k']}]",
+        },
+    ]
+    if args.thp_defrag:
+        sysctl_nodes.append({
+            "param": "thp_defrag",
+            "path": THP_DEFRAG,
+            "expected": f"[{args.thp_defrag}]",
+        })
+
+    cfg = {
+        "config_version": 2,
+        "config": {
+            "exp_ctx": {
+                "serial": args.serial,
+                "platform": args.platform,
+                "exp_name": exp_name,
+            },
+            "sysctl_nodes": sysctl_nodes,
+            "backend": {
+                "name": "madvise_pagout",
+                "config": backend_cfg,
+            },
+            "platform": {
+                "cooldown": False,
+                "lock_freq": False,
+            },
+            "zram": {
+                "device": "zram0",
+                "disksize": args.disksize,
+                "comp_algorithm": algorithm,
+                "multi_pages_bypass": int(mode_cfg["bypass"]),
+                "swap_priority": 100,
+                "reset": "always",
+            },
+        },
+        "sample_config": {
+            "enabled": False,
+        },
+    }
+    if args.restart_each:
+        cfg["config"]["precondition"] = {
+            "mode": "per_round",
+            "restart": True,
+        }
+    return cfg
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="generate madvise_pagout compression matrix configs")
+    ap.add_argument("--serial", required=True)
+    ap.add_argument("--platform", default="pixel")
+    ap.add_argument("--algorithms", default="lzo-rle,lzo,lz4,zstd",
+                    help="逗号分隔，例如 lzo-rle,lzo,lz4,zstd")
+    ap.add_argument("--modes", default="4k,4k_bypass,4k_largeblock")
+    ap.add_argument("--patterns", default="ones,repeat1234,random")
+    ap.add_argument("--rounds", type=int, default=10)
+    ap.add_argument("--size-mb", type=int, default=100)
+    ap.add_argument("--seed", type=lambda x: int(x, 0), default=0x5EED1234,
+                    help="random pattern 的种子，支持 0x")
+    ap.add_argument("--disksize", type=int, default=8589934592)
+    ap.add_argument("--pin-cpu", default="80")
+    ap.add_argument("--thp-defrag", default="",
+                    help="可选：写并回读 /sys/.../defrag，例如 madvise/always")
+    ap.add_argument("--restart-each", action="store_true",
+                    help="每个 cell 前重启（更干净但慢）")
+    ap.add_argument("--framework-stop", action=argparse.BooleanOptionalAction,
+                    default=True)
+    ap.add_argument("--framework-restore", action=argparse.BooleanOptionalAction,
+                    default=False)
+    ap.add_argument("--bench-src", default=DEFAULT_BENCH_SRC)
+    ap.add_argument("--bench-out", default=DEFAULT_BENCH_OUT)
+    ap.add_argument("--bench-remote",
+                    default="/data/local/tmp/madvise_pagout_bench")
+    ap.add_argument("--out-dir", default=DEFAULT_OUT_DIR)
+    ap.add_argument("--run-base", default=DEFAULT_RUN_BASE)
+    ap.add_argument("--enqueue", action="store_true",
+                    help="生成后直接按顺序 expf enqueue（默认只生成）")
+    args = ap.parse_args()
+
+    algorithms = split_csv(args.algorithms)
+    modes = split_csv(args.modes)
+    patterns = split_csv(args.patterns)
+    if not algorithms:
+        raise SystemExit("--algorithms 不能为空")
+    bad_modes = [m for m in modes if m not in MODES]
+    if bad_modes:
+        raise SystemExit(f"bad modes {bad_modes}; expect {list(MODES)}")
+    bad_patterns = [p for p in patterns if p not in PATTERNS]
+    if bad_patterns:
+        raise SystemExit(f"bad patterns {bad_patterns}; expect {list(PATTERNS)}")
+    if args.rounds < 1 or args.size_mb < 1:
+        raise SystemExit("--rounds/--size-mb 必须 > 0")
+    if not os.path.exists(args.bench_src):
+        raise SystemExit(f"bench_src 不存在: {args.bench_src}")
+
+    out_dir = Path(args.out_dir).resolve()
+    run_base = Path(args.run_base).resolve()
+    refuse_tmp(out_dir, "out-dir")
+    refuse_tmp(run_base, "run-base")
+    cfg_dir = out_dir / "configs"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    cells = []
+    index = 0
+    for algorithm in algorithms:
+        for mode in modes:
+            for pattern in patterns:
+                index += 1
+                exp_name = (f"madvise_{sanitize(algorithm)}_{mode}_"
+                            f"{pattern}_{args.rounds}r_{ts}_{index:02d}")
+                cfg = build_config(
+                    args, algorithm=algorithm, mode=mode, pattern=pattern,
+                    exp_name=exp_name, index=index)
+                fname = (f"{index:02d}_{sanitize(algorithm)}_{mode}_"
+                         f"{pattern}.json")
+                path = cfg_dir / fname
+                path.write_text(
+                    json.dumps(cfg, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8")
+                cells.append({
+                    "index": index,
+                    "config": str(path),
+                    "exp_name": exp_name,
+                    "algorithm": algorithm,
+                    "mode": mode,
+                    "pattern": pattern,
+                    "out_base": str(run_base),
+                })
+
+    manifest = {
+        "generated_at": ts,
+        "serial": args.serial,
+        "platform": args.platform,
+        "dimensions": {
+            "algorithms": algorithms,
+            "modes": modes,
+            "patterns": patterns,
+            "rounds": args.rounds,
+            "size_mb": args.size_mb,
+            "seed": args.seed,
+        },
+        "cells": cells,
+        "notes": [
+            "4k: THP16K=never, bypass=1",
+            "4k_bypass: THP16K=always, bypass=1 (16K folio split 4K)",
+            "4k_largeblock: THP16K=always, bypass=0 (16K object)",
+            "ones 可能命中 zram same-filled 快路径，看 same_delta / WARN",
+            "每 cell reset zram；算法在 disksize 之前写入",
+        ],
+    }
+    manifest_path = out_dir / "matrix_manifest.json"
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8")
+
+    queue = out_dir / "queue.sh"
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "# 顺序 enqueue；expf 调度器会按设备串行执行。",
+    ]
+    for cell in cells:
+        lines.append(
+            "expf enqueue "
+            f"--serial {args.serial} "
+            f"--config {cell['config']} "
+            f"--out-base {cell['out_base']}")
+    lines += [
+        "",
+        "# 跑完 framework 可能是 stopped（framework_restore=false），手动恢复：",
+        f"# adb -s {args.serial} shell su -c start",
+        "",
+    ]
+    queue.write_text("\n".join(lines), encoding="utf-8")
+    queue.chmod(0o755)
+
+    print(f"generated {len(cells)} configs -> {cfg_dir}")
+    print(f"manifest: {manifest_path}")
+    print(f"queue:    {queue}")
+    print(f"restore:  adb -s {args.serial} shell su -c start")
+    if args.enqueue:
+        import subprocess
+        for cell in cells:
+            cmd = ["expf", "enqueue", "--serial", args.serial,
+                   "--config", cell["config"],
+                   "--out-base", cell["out_base"]]
+            print("+", " ".join(cmd), flush=True)
+            subprocess.run(cmd, check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
