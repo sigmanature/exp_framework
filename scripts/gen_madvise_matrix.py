@@ -15,8 +15,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -185,6 +188,15 @@ def main() -> int:
     refuse_tmp(run_base, "run-base")
     cfg_dir = out_dir / "configs"
     cfg_dir.mkdir(parents=True, exist_ok=True)
+    bench_snapshot = out_dir / "bench.c.snapshot"
+    shutil.copyfile(args.bench_src, bench_snapshot)
+    bench_sha256 = hashlib.sha256(bench_snapshot.read_bytes()).hexdigest()
+    try:
+        framework_commit = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+            text=True, stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        framework_commit = ""
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     cells = []
@@ -218,6 +230,12 @@ def main() -> int:
         "generated_at": ts,
         "serial": args.serial,
         "platform": args.platform,
+        "exp_framework_commit": framework_commit,
+        "bench": {
+            "src": args.bench_src,
+            "snapshot": str(bench_snapshot),
+            "sha256": bench_sha256,
+        },
         "dimensions": {
             "algorithms": algorithms,
             "modes": modes,
@@ -265,9 +283,9 @@ def main() -> int:
     print(f"generated {len(cells)} configs -> {cfg_dir}")
     print(f"manifest: {manifest_path}")
     print(f"queue:    {queue}")
+    print(f"bench:    {bench_snapshot} sha256={bench_sha256[:16]}…")
     print(f"restore:  adb -s {args.serial} shell su -c start")
     if args.enqueue:
-        import subprocess
         for cell in cells:
             cmd = ["expf", "enqueue", "--serial", args.serial,
                    "--config", cell["config"],
