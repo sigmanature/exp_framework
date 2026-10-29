@@ -39,7 +39,8 @@ _RUNTIME_KEYS = ("start_host_ts", "end_host_ts", "status", "packages_resolved", 
 
 
 # config 层与 exp_ctx 层的合法键。同样的道理：未知键以前被静默忽略（拼错 `sysctl_node` 实验照跑、什么都没设）。
-CONFIG_KEYS = ("exp_ctx", "backend", "platform", "transport", "sysctl_nodes", "boot_params", "precondition", "rounds", "zram")
+CONFIG_KEYS = ("exp_ctx", "backend", "platform", "transport", "sysctl_nodes", "boot_params", "precondition", "rounds", "zram",
+               "vendor_hooks")
 EXP_CTX_KEYS = ("exp_name", "platform", "serial")
 ZRAM_KEYS = ("device", "disksize", "comp_algorithm", "multi_pages_bypass",
              "swap_priority", "reset")
@@ -63,6 +64,60 @@ def _unknown_key_errors(obj: Dict[str, Any], allowed: Sequence[str], where: str,
         hint = difflib.get_close_matches(str(k), list(allowed), n=1)
         errs.append(f"{where}: 未知键 {k!r}" + (f"（是不是 {hint[0]!r}？）" if hint else "")
                     + f"；允许: {list(allowed)}")
+    return errs
+
+
+def _vendor_hook_errors(hooks: Any, nodes: Sequence[Dict[str, Any]]) -> List[str]:
+    """config.vendor_hooks 形状校验：以模块名为键的对象；并禁止和 sysctl_nodes 里同一模块的参数节点混用
+    （和 zram 一样：同一个东西只能有一个所有者，免得两处都能改、谁先谁后说不清）。"""
+    from exp_framework.utils import vendor_hook as vh
+    if hooks is None:
+        return []
+    if not isinstance(hooks, dict):
+        return [f"config.vendor_hooks 必须是以模块名为键的对象（如 {{\"vendor_hook_b\": {{...}}}}），得到 {type(hooks).__name__}"]
+    errs: List[str] = []
+    for mod, item in hooks.items():
+        where = f"config.vendor_hooks.{mod}"
+        if not isinstance(mod, str) or not vh.NAME_RE.match(mod):
+            errs.append(f"config.vendor_hooks 的模块名 {mod!r} 不合法：只能含字母、数字、下划线"
+                        f"（内核把 `-` 当 `_`，/proc/modules 里显示的是下划线）")
+            continue
+        if not isinstance(item, dict):
+            errs.append(f"{where} 必须是对象，得到 {type(item).__name__}")
+            continue
+        errs += _unknown_key_errors(item, vh.ITEM_KEYS, where)
+        state = item.get("state", "loaded")
+        if state not in vh.STATES:
+            errs.append(f"{where}.state 必须是 {' / '.join(vh.STATES)}，得到 {state!r}")
+        params = item.get("params")
+        if params is not None:
+            if not isinstance(params, dict):
+                errs.append(f"{where}.params 必须是 {{参数名: 值}} 对象，得到 {type(params).__name__}")
+            else:
+                if state == "unloaded" and params:
+                    errs.append(f"{where}：state=unloaded 时没有参数可写，请删掉 params（或把 state 改成 loaded）")
+                for p, v in params.items():
+                    if not isinstance(p, str) or not vh.NAME_RE.match(p):
+                        errs.append(f"{where}.params 的参数名 {p!r} 不合法：只能含字母、数字、下划线")
+                    if isinstance(v, bool) or isinstance(v, (int, str)):
+                        if isinstance(v, str) and ("\n" in v or "\r" in v):
+                            errs.append(f"{where}.params.{p} 的值不能含换行")
+                    else:
+                        errs.append(f"{where}.params.{p} 必须是字符串 / 整数 / 布尔，得到 {type(v).__name__}")
+        ko = item.get("ko")
+        if ko is not None and (not isinstance(ko, str) or not ko.startswith("/")):
+            errs.append(f"{where}.ko 必须是设备上 .ko 文件的绝对路径（以 / 开头），得到 {ko!r}")
+        for key in ("description", "patch"):
+            if key in item and not isinstance(item[key], str):
+                errs.append(f"{where}.{key} 必须是字符串，得到 {type(item[key]).__name__}")
+    owned = [m for m in hooks if isinstance(m, str)]
+    for n in nodes or []:
+        path = str((n or {}).get("path", ""))
+        for m in owned:
+            if path.startswith(f"/sys/module/{m}/parameters/"):
+                errs.append(f"config.vendor_hooks 与 sysctl_nodes 冲突：模块 {m} 由 config.vendor_hooks 管理，"
+                            f"请把 sysctl_nodes 里的 {path} 改成 vendor_hooks.{m}.params."
+                            f"{path.rsplit('/', 1)[-1]}")
     return errs
 
 
@@ -142,6 +197,7 @@ def validate_config(cfg: Dict[str, Any]) -> None:
     conf = cfg["config"]
     shape_errs = _unknown_key_errors(conf, CONFIG_KEYS, "config", special=_DEAD_CONFIG_KEYS)
     shape_errs += _zram_errors(conf.get("zram"), conf.get("sysctl_nodes") or [])
+    shape_errs += _vendor_hook_errors(conf.get("vendor_hooks"), conf.get("sysctl_nodes") or [])
 
     # 注册表由 import 副作用填充；放在函数内以避免 CLI 无谓地提前加载后端模块。
     import exp_framework.backend  # noqa: F401

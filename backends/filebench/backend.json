@@ -7,9 +7,18 @@
   "params": {
     "mode": {
       "type": "string",
-      "enum": ["dd", "read_file", "mmap_anon", "mmap_file", "mmap_file_random", "all"],
+      "enum": [
+        "dd",
+        "read_file",
+        "micro",
+        "mmap_anon",
+        "mmap_file",
+        "mmap_existing",
+        "mmap_file_random",
+        "all"
+      ],
       "default": "all",
-      "description": "dd=create+read f2fs file; read_file=read existing path (e.g. ext4 ro); mmap_anon=anonymous fault/swapin; mmap_file=readahead mmap; mmap_file_random=MADV_RANDOM mmap; all=all"
+      "description": "dd=create+read; read_file=read existing path; micro=mmap_file+dd; ..."
     },
     "cap": {
       "type": "integer",
@@ -28,7 +37,10 @@
     },
     "mthp": {
       "type": "string",
-      "enum": ["16k", "4k"],
+      "enum": [
+        "16k",
+        "4k"
+      ],
       "default": "16k",
       "description": "anonymous 16K mTHP enabled/disabled"
     },
@@ -76,6 +88,46 @@
       "type": "string",
       "default": "/data/local/tmp/filebench.stop",
       "description": "stop token; checked before each dd block and during mmap runs"
+    },
+    "android_stop": {
+      "type": "integer",
+      "default": 0,
+      "description": "1=Android stop before run, start on exit"
+    },
+    "stop_settle": {
+      "type": "integer",
+      "default": 10,
+      "description": "seconds to wait after Android stop"
+    },
+    "strip_dr": {
+      "type": "integer",
+      "default": -1,
+      "description": "readahead_strip_dr; -1=leave untouched"
+    },
+    "eexist_skip": {
+      "type": "integer",
+      "default": -1,
+      "description": "readahead_eexist_skip; -1=leave untouched"
+    },
+    "retry_min": {
+      "type": "integer",
+      "default": -1,
+      "description": "readahead_retry_min; -1=leave untouched"
+    },
+    "no_kswapd": {
+      "type": "integer",
+      "default": -1,
+      "description": "readahead_no_kswapd; -1=leave untouched"
+    },
+    "reps": {
+      "type": "integer",
+      "default": 1,
+      "description": "micro mode internal repetitions"
+    },
+    "pre_stop_settle": {
+      "type": "integer",
+      "default": 0,
+      "description": "seconds to wait before Android stop"
     }
   }
 }

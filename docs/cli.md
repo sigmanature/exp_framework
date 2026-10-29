@@ -66,12 +66,13 @@ expf enqueue --config <path> --serial <s> [--out-base <dir>] [--exp-name <n>]
 ### `expf validate <config>`
 
 离线形状校验（不连设备、不入队），通过后打印这份配置**实际会做什么**：后端与参数、平台与设置、
-rounds / precondition、`sysctl_nodes` / `boot_params` 数量，以及启用 / 未启用的采样器和它们合并后的参数。
+rounds / precondition、`vendor_hooks`（每个模块的目标状态与参数个数）、`sysctl_nodes` / `boot_params` 数量，以及启用 / 未启用的采样器和它们合并后的参数。
 
 ### `expf check <config> [--serial <s>]`
 
 设备**只读**检查：**绝不写节点、绝不刷机**，全量回读、全量打印。
 
+- `vendor_hooks`（见 [spec/vendor_hooks.md](spec/vendor_hooks.md)）：对比每个模块当前的加载状态与参数值；期望卸载而模块是 `[permanent]` / 被占用时**提前**说明“卸不掉”。不加载、不卸载、不写参数。
 - `sysctl_nodes`：逐项回读并与期望比较（期望值写 `[never]` 这种带方括号的，按“当前选中项”比较）。
 - `boot_params`：调用平台的只读 `check_boot_params`（Pixel 读设备上的值；Cuttlefish 读 `/proc/cmdline`），**不匹配也不重打包、不刷机**。
 - 采样器前置条件：`vmstat` 的 keys 在设备 `/proc/vmstat` 里是否存在、`tasktime` 的进程是否在跑、`trace` 的事件是否存在。
@@ -80,7 +81,7 @@ rounds / precondition、`sysctl_nodes` / `boot_params` 数量，以及启用 / �
 
 ### `expf apply <config> [--serial <s>] [--boot-params]`
 
-把配置里的 `sysctl_nodes`（含 zram）写到设备并**逐项回读**，然后什么都不跑。
+把配置里的 `vendor_hooks`（加载/卸载模块、写模块参数）、`zram`、`sysctl_nodes` 写到设备并**逐项回读**，然后什么都不跑。执行顺序同 runner：vendor_hooks → zram → sysctl_nodes；**不还原**。
 
 - **不入队**，没有 `--force`，没有 `--dry-run`（只读预览用 `check`）。
 - 设备上有 **running** 的实验就**拒绝**（返回 1，不写任何节点）——写节点会污染它的变量。只有 queued 的不拦。
@@ -93,7 +94,7 @@ rounds / precondition、`sysctl_nodes` / `boot_params` 数量，以及启用 / �
 
 只启动采样器，不跑工作负载。走队列（占用设备要互斥）+ 内置 `idle` 后端，前台跟随。
 
-- 把配置派生成“只采样”：后端换成 `idle`，剥掉 `sysctl_nodes`、`boot_params`、`precondition`、`platform` 设置和 `rounds`；`sample_config` 原样保留。没有启用任何采样器 → 返回 2。
+- 把配置派生成“只采样”：后端换成 `idle`，剥掉 `sysctl_nodes`、`boot_params`、`precondition`、`platform` 设置、`rounds`、`zram` 和 `vendor_hooks`；`sample_config` 原样保留。没有启用任何采样器 → 返回 2。
 - 不给 `--duration` 就一直采到 **Ctrl-C**；Ctrl-C 等价于 `expf cancel`，随后等采样器停止并落盘；再按一次 Ctrl-C 放弃等待（退出码 130）。
 - 前台转播 runner 日志；结束打印终态、产物目录与文件、产物索引（`artifacts.json`，见 [spec/artifacts.md](spec/artifacts.md)）、manifest 摘要。
 

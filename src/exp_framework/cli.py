@@ -682,7 +682,7 @@ def build_parser() -> argparse.ArgumentParser:
     ck.set_defaults(func=lambda a: __import__("exp_framework.modes", fromlist=["x"]).run_check(
         a.config, a.serial))
 
-    ap = sub.add_parser("apply", help="写 sysctl 节点（含 zram）并回读，然后什么都不跑；不入队；"
+    ap = sub.add_parser("apply", help="写 vendor_hooks / zram / sysctl 节点并回读，然后什么都不跑；不入队；"
                                       "设备上有 running 实验就拒绝")
     ap.add_argument("config")
     ap.add_argument("--serial", default=None, help="缺省取配置 exp_ctx.serial")

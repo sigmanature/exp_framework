@@ -6,7 +6,7 @@
     --serial SERIAL_PLACEHOLDER \
     --algorithms lzo-rle,lzo,lz4,zstd \
     --modes 4k,16k_bypass,16k_no_bypass \
-    --patterns ones,repeat1234,random \
+    --patterns period2k \
     --bench-rounds 10 --size-mb 100
 
 输出：<out-dir>/configs/*.json、matrix_manifest.json、queue.sh
@@ -66,7 +66,6 @@ def build_config(args, *, algorithm: str, mode: str, pattern: str,
         "pattern": pattern,
         "size_mb": args.size_mb,
         "seed": args.seed,
-        "defeat_same_filled": args.defeat_same_filled,
         "bench_src": args.bench_src,
         "bench_out": args.bench_out,
         "bench_remote": args.bench_remote,
@@ -143,14 +142,12 @@ def main() -> int:
     ap.add_argument("--algorithms", default="lzo-rle,lzo,lz4,zstd",
                     help="逗号分隔，例如 lzo-rle,lzo,lz4,zstd")
     ap.add_argument("--modes", default="4k,16k_bypass,16k_no_bypass")
-    ap.add_argument("--patterns", default="ones,repeat1234,random")
+    ap.add_argument("--patterns", default="period2k")
     ap.add_argument("--bench-rounds", type=int, default=10,
                     help="bench 二进制内部 --rounds；框架顶层 rounds 固定为 1")
     ap.add_argument("--size-mb", type=int, default=100)
     ap.add_argument("--seed", type=lambda x: int(x, 0), default=0x5EED1234,
                     help="random pattern 的种子，支持 0x")
-    ap.add_argument("--defeat-same-filled", action="store_true",
-                    help="每 4K 页最后一个 word 写页号，绕开 zram same-filled 快路径")
     ap.add_argument("--disksize", type=int, default=8589934592)
     ap.add_argument("--pin-cpu", default="80")
     ap.add_argument("--lock-freq-little", type=int, default=1803000)
@@ -251,7 +248,6 @@ def main() -> int:
             "bench_rounds": args.bench_rounds,
             "size_mb": args.size_mb,
             "seed": args.seed,
-            "defeat_same_filled": args.defeat_same_filled,
         },
         "cells": cells,
         "notes": [
@@ -260,7 +256,7 @@ def main() -> int:
             "16k_no_bypass: THP16K=always, bypass=0 (16K large block)",
             "framework_rounds=1; rounds are bench-internal (bench_rounds)",
             "framework is stopped once and never auto-started",
-            "ones/repeat1234 may hit zram same-filled; see same_delta/WARN",
+            "period2k: 2KB random block repeated; same pattern for 4k and 16k",
             "each cell resets zram; algorithm is written before disksize",
         ],
     }

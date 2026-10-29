@@ -5,7 +5,7 @@
   validate  离线形状校验，不连设备、不入队。打印这份配置“实际会做什么”。
   check     设备**只读**检查：读回 sysctl_nodes / boot_params 的当前值并比较，
             检查所列采样器的前置条件。永不写节点、永不刷机。
-  apply     写 sysctl_nodes（含 zram）并回读，然后什么都不跑。不入队——它本质不是实验；
+  apply     写 vendor_hooks / zram / sysctl_nodes 并回读，然后什么都不跑。不入队——它本质不是实验；
             但会改设备状态，所以设备上有 running 的实验就拒绝（没有 --force）。
             --boot-params 才会执行配置里的 boot_params 处理逻辑（由平台决定：pixel 会
             重打包/刷机/重启，cvd 只读 cmdline）。顺序：先 boot_params 后节点。
@@ -109,6 +109,11 @@ def describe(cfg: Dict[str, Any]) -> List[str]:
              f"rounds: {resolve_rounds(glob)}  precondition: {resolve_precondition_mode(glob) or '无'}",
              f"sysctl_nodes: {len(glob.get('sysctl_nodes') or [])} 项  "
              f"boot_params: {len(glob.get('boot_params') or [])} 项"]
+    if glob.get("vendor_hooks"):
+        lines.append("vendor_hooks: {" + ", ".join(
+            f"{m}={(it or {}).get('state', 'loaded')}"
+            + (f"+{len((it or {}).get('params') or {})}参数" if (it or {}).get("params") else "")
+            for m, it in glob["vendor_hooks"].items()) + "}")
     if glob.get("zram"):
         lines.append("zram: {" + ", ".join(
             f"{k}={_brief(v)}" for k, v in glob["zram"].items()) + "}")
@@ -214,6 +219,17 @@ def run_check(path: str, serial: Optional[str]) -> int:
     if nodes:
         ok, n = _print_results("  汇总", sysctl_util.check(glob))
         bad, total = bad + n - ok, total + n
+
+    hooks = glob.get("vendor_hooks") or {}
+    if hooks:
+        from exp_framework.utils import vendor_hook
+        print(f"\n[vendor_hooks] {len(hooks)} 个模块（只读：不加载、不卸载、不写参数）")
+        try:
+            ok, n = _print_results("  汇总", vendor_hook.check(serial, hooks))
+            bad, total = bad + n - ok, total + n
+        except Exception as exc:
+            _err(f"  vendor_hooks 读取失败: {exc}")
+            bad, total = bad + 1, total + 1
 
     zcfg = glob.get("zram")
     if zcfg:
@@ -328,15 +344,25 @@ def run_apply(path: str, serial: Optional[str], boot_params: bool = False) -> in
     nodes = glob.get("sysctl_nodes") or []
     bp = glob.get("boot_params") or []
     zcfg = glob.get("zram")
+    hooks = glob.get("vendor_hooks") or {}
     print(f"apply  {path}  设备 {serial}  平台 {pname}")
     print(f"  将处理: boot_params {len(bp)} 项（{'执行' if boot_params else '不处理，加 --boot-params 才执行'}）；"
-          f"zram {'1 块' if zcfg else '无'}；sysctl_nodes {len(nodes)} 项（写入并回读）")
+          f"vendor_hooks {len(hooks)} 个模块；zram {'1 块' if zcfg else '无'}；sysctl_nodes {len(nodes)} 项（写入并回读）")
     bad = total = 0
     if boot_params and bp:
         print("\n[boot_params]（由平台决定怎么处理；pixel 不匹配会重打包/刷机/重启）")
         platform = _make_platform(cfg, serial, glob)
         ok, n = _print_results("  汇总", platform.apply_boot_params(bp))
         bad, total = bad + n - ok, total + n
+    if hooks:
+        from exp_framework.utils import vendor_hook
+        print(f"\n[vendor_hooks] {len(hooks)} 个模块：调状态 → 写参数 → 回读（不还原）")
+        try:
+            ok, n = _print_results("  汇总", vendor_hook.apply(serial, hooks))
+            bad, total = bad + n - ok, total + n
+        except Exception as exc:
+            _err(f"  vendor_hooks 设置失败: {exc}")
+            bad, total = bad + 1, total + 1
     if zcfg:
         print("\n[zram] swapoff/reset/disksize/bypass/mkswap/swapon")
         try:
@@ -368,7 +394,7 @@ def sample_config_for(cfg: Dict[str, Any], serial: str,
     c = new["config"]
     c["backend"] = {"name": "idle", "config": {"duration_s": duration_s} if duration_s else {}}
     for k in ("sysctl_nodes", "boot_params", "precondition", "platform",
-              "rounds", "zram"):
+              "rounds", "zram", "vendor_hooks"):
         c.pop(k, None)
     ctx = c.setdefault("exp_ctx", {})
     ctx["serial"] = serial
@@ -408,7 +434,7 @@ def run_sample(path: str, serial: Optional[str], duration_s: Optional[float],
         return 2
     print(f"sample  采样器 {', '.join(listed)}  设备 {serial}  "
           f"{'持续 %ss' % duration_s if duration_s else '直到 Ctrl-C'}")
-    print("  已剥离: sysctl_nodes / boot_params / precondition / platform 设置 / rounds；后端 = idle")
+    print("  已剥离: sysctl_nodes / boot_params / precondition / platform 设置 / rounds / zram / vendor_hooks；后端 = idle")
     rc, exp_id, run_dir = enqueue_config(new, serial, agent_tool="expf-sample")
     if rc != 0:
         return rc

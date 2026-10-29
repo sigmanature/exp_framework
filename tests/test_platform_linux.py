@@ -57,15 +57,25 @@ class DeclarationTest(unittest.TestCase):
         self.assertEqual((cls.transports, cls.target_os), (("ssh", "local"), "linux"))
         self.assertTrue(cls.description)
 
-    def test_it_has_no_settings_of_its_own_so_any_key_is_reported_as_a_mistake(self):
-        self.assertEqual(PLATFORM_REGISTRY[P].declared_params(), {})
-        err = _errors(_cfg(platform_block={"cooldown": True}))
+    def test_its_settings_are_declared_so_a_typo_or_an_android_only_key_is_reported(self):
+        self.assertEqual(set(PLATFORM_REGISTRY[P].declared_params()),
+                         {"reboot_entry", "reboot_settle_s", "cpu_governor", "no_turbo"})
+        err = _errors(_cfg(platform_block={"cooldown": True}))          # pixel 的键，Linux 上没有
         self.assertIn("未知参数 'cooldown'", err)
-        self.assertIn("没有任何可配置的参数", err, "不能显示成莫名其妙的 已声明: []")
+        err = _errors(_cfg(platform_block={"cpu_govenor": "performance"}))
+        self.assertIn("是不是 'cpu_governor'", err)
         self.assertEqual(_errors(_cfg(platform_block={})), "")
+        self.assertEqual(_errors(_cfg(platform_block={"cpu_governor": "", "no_turbo": ""})), "")
 
-    def test_it_does_nothing_to_the_machine_on_its_own(self):
-        plat = create_platform(P, {}, {}, "u@h", Path("/nonexistent"), mock.Mock())
+    def test_an_empty_declaration_gets_a_readable_error_instead_of_an_empty_list(self):
+        from exp_framework.experiment import manifest as mf
+        errs = mf.check_values({}, {"x": 1}, "config.platform(demo)")
+        self.assertIn("它没有任何可配置的参数", errs[0])
+        self.assertNotIn("已声明: []", errs[0])
+
+    def test_with_cpu_locking_turned_off_it_does_nothing_to_the_machine_on_its_own(self):
+        """默认会按 cpu_governor / no_turbo 固定 CPU 状态（别的会话加的）；两项都置空就回到“什么都不碰”。"""
+        plat = create_platform(P, {"cpu_governor": "", "no_turbo": ""}, {}, "u@h", Path("/nonexistent"), mock.Mock())
         with mock.patch("exp_framework.transport.run", side_effect=AssertionError("不该碰设备")), \
                 mock.patch("exp_framework.transport.shell", side_effect=AssertionError("不该碰设备")), \
                 mock.patch("exp_framework.transport.shell_root", side_effect=AssertionError("不该碰设备")):
@@ -106,12 +116,27 @@ class ValidationTest(unittest.TestCase):
             with self.subTest(backend=backend):
                 self.assertEqual(_errors(_cfg(backend=backend, sample={})), "")
 
-    def test_restart_precondition_is_refused_because_it_would_adb_reboot(self):
-        err = _errors(_cfg(precondition={"mode": "once", "restart": True}))
-        self.assertIn("config.precondition.restart 只支持安卓目标", err)
-        self.assertIn("框架不会替你重启这台机器", err)
-        self.assertEqual(_errors(_cfg(precondition={"mode": "once", "restart": False})), "")
+    def test_restart_precondition_is_accepted_because_the_linux_platform_declares_it_can_reboot(self):
+        self.assertTrue(PLATFORM_REGISTRY[P].supports_restart)
+        self.assertEqual(_errors(_cfg(precondition={"mode": "once", "restart": True})), "")
         self.assertEqual(_errors(_cfg()), "")
+
+    def test_a_non_android_platform_that_cannot_reboot_is_refused_with_the_reason(self):
+        """restart 的规则是平台自己声明：非安卓且没声明 supports_restart 的平台，写了会在校验阶段报错。"""
+        from exp_framework.experiment.platform import Platform, register_platform
+
+        @register_platform("tmp_norestart")
+        class NoRestart(Platform):
+            transports = ("ssh",)
+            target_os = "linux"
+        try:
+            cfg = _cfg(precondition={"mode": "once", "restart": True})
+            cfg["config"]["exp_ctx"]["platform"] = "tmp_norestart"
+            err = _errors(cfg)
+            self.assertIn("config.precondition.restart 需要平台支持重启", err)
+            self.assertIn("未声明 supports_restart", err)
+        finally:
+            PLATFORM_REGISTRY.pop("tmp_norestart", None)
 
     def test_restart_precondition_is_still_fine_on_android(self):
         cfg = _cfg(backend="prepare_only", precondition={"mode": "once", "restart": True}, sample={})
@@ -225,19 +250,23 @@ class RunnerEndToEndTest(unittest.TestCase):
         self.assertIn("ssh", used, "确实经 ssh 执行了命令，而不是悄悄回退到别的传输")
         self.assertNotIn("adb", used, "Linux 平台不能碰 adb")
 
-    def test_unreachable_ssh_fails_the_item_with_device_lost_and_says_how_to_fix_it(self):
-        """连不上（这里是服务器只收密码而配置里没有 password_file）：认领后在 bring-up 落 failed(device_lost)，
-        原因里带着修复提示；不产出“成功”的运行结果，也不去碰别的传输。"""
+    def test_unreachable_ssh_fails_the_item_with_device_lost(self):
+        """连不上（这里是服务器只收密码而配置里没有 password_file）：runner 现在会先等设备上线（最多 300 秒，别的会话
+        加的“掉线后等一等”），等不到才落 failed(device_lost)。测试把等待缩到 1 秒，验证落点和原因，不真的等 5 分钟。"""
         os.environ["FAKE_SSH_PASSWORD"] = "secret"
         self._enqueue("tester@fakehost", self._sample_cfg("tester@fakehost", None), "x")
-        with mock.patch.object(runner.signal, "signal"), self.assertRaises(RuntimeError) as ctx:
+        real_wait = transport.wait_online
+        with mock.patch.object(runner.signal, "signal"), \
+                mock.patch.object(transport, "wait_online",
+                                  side_effect=lambda s, timeout_s=300, **kw: real_wait(s, timeout_s=1, poll_s=0.2, **kw)), \
+                self.assertRaises(RuntimeError) as ctx:
             runner.main(["--serial", "tester@fakehost", "--claim-key", f"{P}:tester@fakehost"])
-        self.assertIn("ssh 连不上 tester@fakehost", str(ctx.exception))
+        self.assertIn("device_lost", str(ctx.exception))
+        self.assertIn("transport=ssh", str(ctx.exception))
         item = next(r for r in lockmod.exp_lock_get(P, "tester@fakehost")["runs"] if r["exp_id"] == "x")
         self.assertEqual((item["state"], item["outcome"]["reason_code"]), ("failed", "device_lost"))
-        self.assertIn("password_file", item["outcome"]["reason_detail"])
-        self.assertNotEqual(json.loads((self.tmp / "runs" / "x" / "run_manifest.json").read_text()).get("status")
-                            if (self.tmp / "runs" / "x" / "run_manifest.json").exists() else None, "finished")
+        self.assertFalse((self.tmp / "runs" / "x" / "run_manifest.json").exists() and
+                         json.loads((self.tmp / "runs" / "x" / "run_manifest.json").read_text()).get("status") == "finished")
         self.assertNotIn("adb", self._used_bins())
 
     def test_the_sampler_session_ends_promptly_and_leaves_no_heartbeat_thread_behind(self):

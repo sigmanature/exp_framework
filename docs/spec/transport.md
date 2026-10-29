@@ -183,8 +183,8 @@ class DockerExec(Transport):
 
 ## 8. 内置的 `linux` 平台
 
-ssh 和本机传输需要一个声明了它们的平台，框架内置了最小的一个：`exp_ctx.platform: "linux"`（`platform/linux.py`，不到三十行）。
-它**只做你明确配置的事**，不替你准备或重启这台机器：
+ssh 和本机传输需要一个声明了它们的平台，框架内置了最小的一个：`exp_ctx.platform: "linux"`（`platform/linux.py`）。
+它很小：不拉起机器，只做你配置的事，外加每轮固定 CPU 调频状态（见下表 `config.platform`）：
 
 | | 行为 |
 |---|---|
@@ -192,9 +192,10 @@ ssh 和本机传输需要一个声明了它们的平台，框架内置了最小�
 | 目标系统 | `linux`：安卓专用的采样器（simpleperf / power / tasktime）和后端（memstress / douyin_swipe / frag_ab / madvise_pagout）在校验阶段就被拒绝，并说明原因 |
 | 通用采样器与后端 | vmstat / buddyinfo / counters / thermal / pagetypeinfo / cpufreq / drop_caches / lock_stat / trace …；`idle` / `prepare_only`，以及你自己的后端插件（如编译内核） |
 | `config.sysctl_nodes` | 照常写入并回读 |
-| `config.boot_params` | **只读检查**，不匹配就中止实验；框架不会改启动参数，也不会重启机器 |
-| `config.precondition.restart` | **不支持**，写了在校验阶段报错（它执行的是 `adb reboot`） |
-| `config.platform` | 没有任何设置；写任何键都会被报为拼错 |
+| `config.boot_params` | **只读检查**，不匹配就中止实验；框架不会改启动参数 |
+| `config.precondition.restart` | **支持**：平台声明了 `supports_restart`，用 `grub-reboot`（`reboot_entry` 非空时）+ `systemctl reboot` 重启并等回来。非安卓且没声明 `supports_restart` 的平台写了会在校验阶段报错 |
+| `config.platform` | `reboot_entry`（一次性 GRUB 条目）、`reboot_settle_s`（重启回来后等几秒）、`cpu_governor`（默认 `performance`）、`no_turbo`（默认 `1`）；后两项每轮写入并回读记录，置空串 = 不碰 CPU。写别的键会被报为拼错 |
+| `config.vendor_hooks` | 可用，见 [vendor_hooks.md](vendor_hooks.md) |
 | 设备标识 | ssh：`user@host`（或 `~/.ssh/config` 里的别名）；local：任意名字（UI 里固定为 `local`） |
 
 起手模板：`config/linux_host_sample.json`（空等 60 秒，每 5 秒采 vmstat 和 buddyinfo，不改任何状态）。在 UI 里选这个模板，
@@ -205,7 +206,7 @@ expf validate config/linux_host_sample.json
 expf sample config/linux_host_sample.json --serial user@host --duration 120
 ```
 
-需要比它多做点事（比如实验前后固定 CPU 频率、进入某个 cgroup、重启主机），就复制它的写法写一个自己的平台插件
+需要比它多做点事（比如进入某个 cgroup、挂载某个文件系统），就复制它的写法写一个自己的平台插件
 （`~/.config/expf/platforms/xxx.py` 或 `EXPF_PLUGIN_DIRS`），覆盖 `prepare_device` / `teardown` 等钩子即可。
 
 ## 9. 已知边界

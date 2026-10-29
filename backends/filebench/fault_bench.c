@@ -142,10 +142,50 @@ static int file_test(const char *path, size_t mb, int iters, int random)
 	return 0;
 }
 
+static int file_existing_test(const char *path, size_t mb, int iters)
+{
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		perror("open");
+		return 1;
+	}
+	struct stat st;
+	if (fstat(fd, &st)) {
+		perror("fstat");
+		close(fd);
+		return 1;
+	}
+	size_t len = (size_t)st.st_size;
+	if (mb && (mb << 20) < len)
+		len = mb << 20;
+
+	for (int it = 0; it < iters; it++) {
+		long m0, M0, m1, M1;
+		faults(&m0, &M0);
+		uint64_t t0 = ns_now();
+		char *p = mmap(NULL, len, PROT_READ, MAP_SHARED, fd, 0);
+		if (p == MAP_FAILED) {
+			perror("mmap file");
+			close(fd);
+			return 1;
+		}
+		volatile uint64_t sum = 0;
+		for (size_t i = 0; i < len; i += PAGE)
+			sum += (unsigned char)p[i];
+		munmap(p, len);
+		uint64_t t1 = ns_now();
+		faults(&m1, &M1);
+		printf("file_existing fault iter=%d ms=%.3f minflt=%ld majflt=%ld bytes=%zu sum=%" PRIu64 "\n",
+		       it, (t1 - t0) / 1e6, m1 - m0, M1 - M0, len, sum);
+	}
+	close(fd);
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 4) {
-		fprintf(stderr, "usage: %s anon <mb> <iters> | file <mb> <iters> [path]\n", argv[0]);
+		fprintf(stderr, "usage: %s anon <mb> <iters> | file <mb> <iters> [path] | file_existing <mb|0> <iters> <path>\n", argv[0]);
 		return 2;
 	}
 	size_t mb = strtoul(argv[2], NULL, 0);
@@ -166,6 +206,9 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "file_random"))
 		return file_test(argc > 4 ? argv[4] : "/data/local/tmp/fault_bench_file",
 				 mb, iters, 1);
+	if (!strcmp(argv[1], "file_existing"))
+		return file_existing_test(argc > 4 ? argv[4] : "/data/local/tmp/fault_bench_file",
+					  mb, iters);
 	fprintf(stderr, "unknown mode\n");
 	return 2;
 }

@@ -19,7 +19,7 @@ def make_args():
         bench_src=gen.DEFAULT_BENCH_SRC, bench_out=gen.DEFAULT_BENCH_OUT,
         bench_remote="/data/local/tmp/bench", pin_cpu="80",
         framework_stop=True, thp_defrag="",
-        disksize=8589934592, restart_each=False, defeat_same_filled=False,
+        disksize=8589934592, restart_each=False,
         lock_freq_little=1803000, lock_freq_mid=2253000,
         lock_freq_big=2802000)
 
@@ -29,7 +29,7 @@ class MatrixConfigTest(unittest.TestCase):
     def test_16k_bypass_keeps_16k_thp_but_bypasses_large_block(self):
         cfg = gen.build_config(make_args(), algorithm="lz4",
                                mode="16k_bypass",
-                               pattern="repeat1234", exp_name="x", index=1)
+                               pattern="period2k", exp_name="x", index=1)
         zram = cfg["config"]["zram"]
         self.assertEqual(zram["comp_algorithm"], "lz4")
         self.assertEqual(zram["multi_pages_bypass"], 1)
@@ -38,14 +38,14 @@ class MatrixConfigTest(unittest.TestCase):
         self.assertEqual(nodes["mthp_16k"], "[always]")
         backend = cfg["config"]["backend"]["config"]
         self.assertEqual(backend["mode"], "16k_bypass")
-        self.assertEqual(backend["pattern"], "repeat1234")
+        self.assertEqual(backend["pattern"], "period2k")
         self.assertEqual(backend["size_mb"], 50)
         self.assertEqual(backend["bench_rounds"], 2)
         self.assertFalse(cfg["sample_config"]["enabled"])
 
     def test_16k_no_bypass_uses_16k_thp_and_enables_multipage(self):
         cfg = gen.build_config(make_args(), algorithm="zstd",
-                               mode="16k_no_bypass", pattern="random",
+                               mode="16k_no_bypass", pattern="period2k",
                                exp_name="x", index=1)
         zram = cfg["config"]["zram"]
         self.assertEqual(zram["comp_algorithm"], "zstd")
@@ -58,7 +58,7 @@ class MatrixConfigTest(unittest.TestCase):
 
     def test_4k_mode_uses_4k_thp(self):
         cfg = gen.build_config(make_args(), algorithm="lzo", mode="4k",
-                               pattern="ones", exp_name="x", index=1)
+                               pattern="period2k", exp_name="x", index=1)
         nodes = {n["param"]: n["expected"]
                  for n in cfg["config"]["sysctl_nodes"]}
         self.assertEqual(nodes["mthp_16k"], "[never]")

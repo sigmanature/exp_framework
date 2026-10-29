@@ -67,6 +67,23 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _apply_vendor_hooks(serial: str, global_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """config.vendor_hooks（唯一所有者；未配置则 noop）：调模块状态、写模块参数、回读自检。
+
+    不还原（框架一贯做法，靠重启复位）。任何一项不符就 fail-fast：失败的原因（卸不掉 / 没有这个参数 /
+    insmod 报错…）已经在每行里打印，这里把它们汇总成一个异常，实验在采样前就终止。
+    """
+    hooks = global_cfg.get("vendor_hooks")
+    if not hooks:
+        return {}
+    from exp_framework.utils import vendor_hook
+    rows = vendor_hook.apply(serial, hooks)
+    bad = [f"{r['param']}（{r['note'] or '期望 ' + r['expected'] + '，实际 ' + r['actual']}）" for r in rows if not r["ok"]]
+    if bad:
+        raise RuntimeError(f"vendor_hooks verify failed: {bad}")
+    return {"vendor_hooks": vendor_hook.summarize(rows)}
+
+
 def _apply_zram(serial: str, global_cfg: Dict[str, Any]) -> Dict[str, Any]:
     """config.zram 生命周期（唯一 zram 所有者；未配置则 noop）。"""
     zcfg = global_cfg.get("zram")
@@ -185,6 +202,12 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
     if need_pc:
         pre_result = backend.precondition() or {}
         manifest.update(pre_result)
+
+    # 4a) vendor_hooks：加载/卸载挂钩模块、写模块参数。必须最先——模块加载后才有它的参数节点，
+    #     而后面的 zram / sysctl_nodes 可能要用到。
+    vh_fields = _apply_vendor_hooks(serial, global_cfg)
+    if vh_fields:
+        manifest.update(vh_fields)
 
     # 4) zram 生命周期（swapoff/reset/disksize/bypass/mkswap/swapon）：
     #    config.zram 是唯一所有者，必须在普通 sysctl 和采样之前一次完成。

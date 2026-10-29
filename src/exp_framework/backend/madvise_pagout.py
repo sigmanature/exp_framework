@@ -6,10 +6,10 @@
   16k_no_bypass : THP16K=always, bypass=0（16K folio 整块压缩，开大块压缩）
 
 数据 pattern（backend_config["pattern"]）：
-  legacy / ones / repeat1234 / random
-  其中 ones 是全 0x11；repeat1234 是 32-bit word 0x12341234；
-  random 是 xorshift64（可配 seed）。ones 可能命中 zram same-filled 快路径，
-  bench 会输出 same_delta 并告警。
+  legacy   / period2k
+  legacy   = 原始 i & 0xfff 递增序列（可压缩，非 same-filled）
+  period2k = 一个 2KB 随机块反复重复（4K 里 2 份，16K 里 8 份）
+  两种 pattern 在 4K/16K 下必须使用同一个值，不能按模式换 pattern。
 
 框架职责：设备准备编排（ensure_awake）、tasktime/odpm/vmstat 采样、
 信号清理、manifest 归档（sample_config 驱动）。
@@ -63,7 +63,7 @@ LEGACY_GROUP_MODE = {
 }
 
 GROUPS = list(LEGACY_GROUP_MODE) + list(MODES) + list(MODE_ALIASES)
-PATTERNS = ("legacy", "ones", "repeat1234", "random")
+PATTERNS = ("legacy", "period2k", "counter4k")
 
 THP_16K = "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled"
 BYPASS_PATH = "/proc/sys/vm/zram_multi_pages_bypass"
@@ -104,8 +104,6 @@ class MadvisePagout(Experiment):
         self.pattern = self._resolve_pattern()
         self.size_mb = self._resolve_size_mb()
         self.seed = self._resolve_seed()
-        self.defeat_same_filled = self._resolve_bool(
-            "defeat_same_filled", False)
         framework_stop = self._framework_stop_enabled()
         framework_rounds = int(self.global_config.get("rounds", 1) or 1)
         if framework_rounds != 1:
@@ -143,7 +141,7 @@ class MadvisePagout(Experiment):
             self.serial, f"cat {MP_STAT}", timeout_s=15, check=False).strip()
         print(f"[{self.serial}] group={group} mode={self.mode} "
               f"pattern={self.pattern} size_mb={self.size_mb} "
-              f"seed={self.seed} defeat_same_filled={self.defeat_same_filled} "
+              f"seed={self.seed} "
               f"framework_rounds=1 bench_rounds={self.bench_rounds} "
               f"pin={self.pin_cpu} baseline_mp={baseline}", file=sys.stderr)
 
@@ -153,7 +151,6 @@ class MadvisePagout(Experiment):
         return {"group": group, "mode": self.mode,
                 "pattern": self.pattern, "size_mb": self.size_mb,
                 "seed": self.seed,
-                "defeat_same_filled": self.defeat_same_filled,
                 "framework_rounds": 1,
                 "bench_rounds": self.bench_rounds,
                 "pin_cpu": self.pin_cpu,
@@ -193,7 +190,7 @@ class MadvisePagout(Experiment):
         return mode
 
     def _resolve_pattern(self) -> str:
-        pattern = str(self._cfg("pattern", "legacy"))
+        pattern = str(self._cfg("pattern", "period2k"))
         if pattern not in PATTERNS:
             raise RuntimeError(
                 f"bad pattern {pattern!r} (expect {list(PATTERNS)})")
@@ -236,7 +233,6 @@ class MadvisePagout(Experiment):
         (self.work_dir / f"{self.group}_env.txt").write_text(
             f"mode: {self.mode}\npattern: {self.pattern}\n"
             f"size_mb: {self.size_mb}\nseed: {self.seed}\n"
-            f"defeat_same_filled: {self.defeat_same_filled}\n"
             f"zram_alg: {env['zram_alg']}\n"
             f"multi_pages_bypass: {env['bypass']}\n"
             f"thp16k: {env['thp16k']}\n", encoding="utf-8")
@@ -303,7 +299,6 @@ class MadvisePagout(Experiment):
                 "tsv": str(tsv),
                 "mode": self.mode, "pattern": self.pattern,
                 "size_mb": self.size_mb, "seed": self.seed,
-                "defeat_same_filled": self.defeat_same_filled,
                 "zram_env": env}
 
     def _ensure_params(self) -> None:
@@ -327,9 +322,6 @@ class MadvisePagout(Experiment):
             self.size_mb = self._resolve_size_mb()
         if not hasattr(self, "seed"):
             self.seed = self._resolve_seed()
-        if not hasattr(self, "defeat_same_filled"):
-            self.defeat_same_filled = self._resolve_bool(
-                "defeat_same_filled", False)
         if not hasattr(self, "bench_rounds"):
             self.bench_rounds = int(getattr(
                 self, "rounds",
@@ -389,8 +381,6 @@ class MadvisePagout(Experiment):
                 f"--size-mb {self.size_mb} --pattern {self.pattern}")
         if self.seed is not None:
             base += f" --seed {self.seed}"
-        if self.defeat_same_filled:
-            base += " --defeat-same-filled"
         pid_file = getattr(self, "bench_pid_file", "")
         delay = float(getattr(self, "bench_start_delay_s", 0) or 0)
         if not pid_file and delay <= 0:

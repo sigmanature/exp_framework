@@ -154,7 +154,7 @@ class FrameworkStopTest(unittest.TestCase):
         self.assertEqual(
             self.dev.bench_cmds,
             ["taskset 80 /data/local/tmp/madvise_pagout_bench --rounds 3 "
-             "--size-mb 100 --pattern legacy"])
+             "--size-mb 100 --pattern period2k"])
         self.assertEqual(meta["bench_rounds_done"], 3)
         self.assertEqual(meta["bench_rounds"], 3)
         tsv = (self.exp.work_dir / "16k_singlepage.tsv").read_text()
@@ -163,10 +163,10 @@ class FrameworkStopTest(unittest.TestCase):
             "group round pattern size_mb write_s pageout_s orig_delta "
             "compr_delta huge_delta same_delta zram_alg bypass thp16k")
         self.assertIn(
-            "16k_singlepage 1 legacy 100 0.01 0.20 100 40 0 0 "
+            "16k_singlepage 1 period2k 100 0.01 0.20 100 40 0 0 "
             "lzo-rle 1 always", tsv)
         self.assertIn(
-            "16k_singlepage 3 legacy 100 0.03 0.22 102 42 2 0 "
+            "16k_singlepage 3 period2k 100 0.03 0.22 102 42 2 0 "
             "lzo-rle 1 always", tsv)
         self.assertFalse(any(c.startswith("awk ") for c in self.dev.cmds))
 
@@ -185,7 +185,7 @@ class FrameworkStopTest(unittest.TestCase):
             self.dev.bench_cmds,
             ["taskset 80 sh -c 'echo $$ > /data/local/tmp/apbench.pid; "
              "sleep 5; exec /data/local/tmp/apbench --rounds 1 "
-             "--size-mb 100 --pattern legacy'"])
+             "--size-mb 100 --pattern period2k'"])
 
     def test_run_raises_on_incomplete_bench_output(self):
         self.exp.group = "16k_singlepage"
@@ -203,7 +203,7 @@ class FrameworkStopTest(unittest.TestCase):
         self.exp.bench_rounds = 1
         self.exp.pin_cpu = "80"
         self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
-        self.exp.pattern = "random"
+        self.exp.pattern = "period2k"
         self.exp.size_mb = 200
         self.exp.seed = 1234
         self.dev.bench_output = (
@@ -213,27 +213,12 @@ class FrameworkStopTest(unittest.TestCase):
         self.assertEqual(
             self.dev.bench_cmds,
             ["taskset 80 /data/local/tmp/madvise_pagout_bench --rounds 1 "
-             "--size-mb 200 --pattern random --seed 1234"])
+             "--size-mb 200 --pattern period2k --seed 1234"])
         tsv = (self.exp.work_dir / "16k_singlepage.tsv").read_text()
-        self.assertIn("16k_singlepage 1 random 200 0.01 0.20", tsv)
+        self.assertIn("16k_singlepage 1 period2k 200 0.01 0.20", tsv)
         env = (self.exp.work_dir / "16k_singlepage_env.txt").read_text()
         self.assertIn("mode: 16k_bypass", env)
         self.assertIn("zram_alg: lzo-rle", env)
-
-    def test_run_passes_defeat_same_filled(self):
-        self.exp.group = "16k_singlepage"
-        self.exp.bench_rounds = 1
-        self.exp.pin_cpu = "80"
-        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
-        self.exp.defeat_same_filled = True
-        self.dev.bench_output = (
-            "round 0 fill=0.01 pageout=0.20 orig_delta=100 "
-            "compr_delta=40 huge_delta=0 same_delta=0 mp_write_delta=0 mp_write_partial_delta=0 mp_failed_writes_delta=0\n")
-        self.exp.run()
-        self.assertEqual(
-            self.dev.bench_cmds,
-            ["taskset 80 /data/local/tmp/madvise_pagout_bench --rounds 1 "
-             "--size-mb 100 --pattern legacy --defeat-same-filled"])
 
     def test_mode_mismatch_fails_before_bench(self):
         self.exp.group = "16k_singlepage"   # mode=16k_bypass，要求 thp16k=always
