@@ -260,7 +260,6 @@ for cycle in $(seq 1 $MAX_CYCLES); do
   for comp in "$@"; do
     [ -e "$STOP" ] && {{ echo "stopped cycle=$cycle" > "$DONE"; exit 143; }}
     pos=$((pos + 1))
-    ts_start=$(awk '{{print $1}}' /proc/uptime)
     AM_OUT=/data/local/tmp/am_last.out
     rm -f "$AM_OUT"
     # cold/hot 判定：以 PID 是否存在为准（不改设备状态），与同事口径一致。
@@ -269,6 +268,9 @@ for cycle in $(seq 1 $MAX_CYCLES); do
     if [ -n "$(pidof "$_pkg" 2>/dev/null)" ]; then _ltype=hot; else _ltype=cold; fi
     _pid0=$(pidof "$_pkg" 2>/dev/null | head -1)
     {pre_launch_cmd}
+    # 计时窗口只包住 am start -W：pre-launch 的 settle/置前台属于环境准备，
+    # 不能算进启动耗时（否则 45s settle 会让 elapsed 变成 48s）。
+    ts_start=$(awk '{{print $1}}' /proc/uptime)
     timeout 10 am start -W -n "$comp"{extras_args} > "$AM_OUT" 2>&1
     rc=$?
     output=$(cat "$AM_OUT" 2>/dev/null)
