@@ -83,11 +83,19 @@ class TestPlatformCompose(unittest.TestCase):
             self.assertEqual(pixel.prepare_device(), {})
             m_prep.assert_called_once_with(
                 SERIAL, out_dir=pixel.out_dir, retries=3, retry_sleep_s=2,
-                stop_event=pixel.stop_event, lock_freq_percent=75)
+                stop_event=pixel.stop_event, lock_freq_percent=75, cool=True)
             pixel.teardown()
             m_shell.assert_any_call(SERIAL, LOCK_FREQ_UNLOCK_CMD, timeout_s=10, check=False)
             m_shell.assert_any_call(SERIAL, "start lmkd", timeout_s=10, check=False)
             self.assertEqual(m_shell.call_count, 2)
+
+    def test_lock_only_skips_cooling(self):
+        """cooldown=false + lock_freq=true：只锁频，不做温度轮询。"""
+        with mock.patch("exp_framework.platform.pixel.prep.prepare_cooldown_and_lock") as m_prep, \
+             mock.patch("exp_framework.transport.shell_root"):
+            pixel = _make(_cfg({"lock_freq": True, "cooldown": False}))
+            pixel.prepare_device()
+        self.assertFalse(m_prep.call_args.kwargs["cool"])
 
     def test_either_flag_alone_triggers_the_bundle(self):
         for settings in ({"cooldown": True}, {"lock_freq": True}):

@@ -57,7 +57,8 @@ class Pixel(Platform):
             prep.prepare_cooldown_and_lock(
                 self.serial, out_dir=self.out_dir, retries=3,
                 retry_sleep_s=2, stop_event=self.stop_event,
-                lock_freq_percent=int(self.cfg.get("lock_freq_percent", 75)))
+                lock_freq_percent=int(self.cfg.get("lock_freq_percent", 75)),
+                cool=bool(self.cfg.get("cooldown", False)))
         return {}
 
     def before_nodes_applied(self, nodes) -> None:

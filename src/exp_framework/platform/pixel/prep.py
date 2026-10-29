@@ -287,6 +287,7 @@ def cool_down_with_framework_stop(
     max_wait_s: Optional[float] = None,  # None = 无限冷却，直到达标
     log_path: Optional[Path] = None,
     lock_freq_percent: int = 75,
+    cool: bool = True,
 ) -> dict:
     """保持 framework 运行，锁最低频，冷却到 VIRTUAL-SKIN 硬阈值（39°C）。
 
@@ -306,12 +307,17 @@ def cool_down_with_framework_stop(
             except Exception:
                 pass
 
-    _log("[lock_cpu_freq_min] global_freq_lock=cpuinfo_min (framework 保持运行)")
-    transport.shell_root(serial, LOCK_FREQ_MIN_CMD, timeout_s=10,
-                             tty=True, check=False)
-
-    temps = wait_for_cool_down(serial, stop_event=stop_event,
-                               max_wait_s=max_wait_s)
+    if cool:
+        _log("[lock_cpu_freq_min] global_freq_lock=cpuinfo_min (framework 保持运行)")
+        transport.shell_root(serial, LOCK_FREQ_MIN_CMD, timeout_s=10,
+                                 tty=True, check=False)
+        temps = wait_for_cool_down(serial, stop_event=stop_event,
+                                   max_wait_s=max_wait_s)
+    else:
+        # 只要锁频、不要降温：跳过锁 min + 温度轮询，直接锁目标百分比。
+        # （config.platform.cooldown=false 时的语义；降温由实验自己的条件控制）
+        _log("[cool_down] skipped (cooldown=false)")
+        temps = {}
 
     freq = LOCK_FREQ_TABLE[lock_freq_percent]
     _log("[lock_cpu_freq_%dpct] global_freq_lock=%d/%d/%dMHz"
@@ -330,8 +336,9 @@ def prepare_cooldown_and_lock(
     retry_sleep_s: int,
     stop_event=None,
     lock_freq_percent: int = 75,
+    cool: bool = True,
 ) -> None:
-    """每轮 prepare：环境准备 + 冷却 + 锁频（不含解锁；解锁在 precondition 重启链）。
+    """每轮 prepare：环境准备 + (可选)冷却 + 锁频（不含解锁；解锁在 precondition 重启链）。
 
     每轮采样前的设备准备（幂等，可每轮重跑）：
     - 系统环境：SELinux permissive、防热降频 trip、dexopt skip、飞行模式
@@ -421,7 +428,7 @@ def prepare_cooldown_and_lock(
         try:
             temps = cool_down_with_framework_stop(
                 serial, stop_event=stop_event, log_path=log_path,
-                lock_freq_percent=lock_freq_percent)
+                lock_freq_percent=lock_freq_percent, cool=cool)
         finally:
             f.write(f"[cool_down] done BIG={temps.get('thermal_zone0', -1):.1f}°C "
                     f"LITTLE={temps.get('thermal_zone2', -1):.1f}°C "
