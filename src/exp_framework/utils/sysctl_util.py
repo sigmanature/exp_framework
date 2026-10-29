@@ -38,8 +38,11 @@ def verify(config: Dict[str, Any]) -> List[Dict[str, Any]]:
     results: List[Dict[str, Any]] = []
     for n in nodes:
         path, expected = n["path"], n["expected"]
-        device_nodes.set_node(serial, path, _write_value(expected))
-        actual = device_nodes.read_node(serial, path)
+        resolved = device_nodes.resolve_path(serial, path)
+        device_nodes.set_node(serial, resolved, _write_value(expected))
+        actual = device_nodes.read_node(serial, resolved)
+        if resolved != path:
+            print(f"  {n['param']:<28s} path {path} -> {resolved}", flush=True)
         ok = _match(actual, expected)
         # flush=True：runner 可能被信号/kill 中止，未 flush 的 print 会随
         # stdout 块缓冲丢失，导致"节点校验看似没跑"（实测教训）。
@@ -59,7 +62,8 @@ def check(config: Dict[str, Any]) -> List[Dict[str, Any]]:
     serial = config.get("exp_ctx", {}).get("serial")
     results: List[Dict[str, Any]] = []
     for n in config.get("sysctl_nodes", []):
-        actual = device_nodes.read_node(serial, n["path"])
+        resolved = device_nodes.resolve_path(serial, n["path"])
+        actual = device_nodes.read_node(serial, resolved)
         ok = _match(actual, n["expected"])
         print(f"  {n['param']:<28s} = {actual!r:<38s} "
               f"[{'OK' if ok else 'DIFF(期望=' + n['expected'] + ')'}]", flush=True)
