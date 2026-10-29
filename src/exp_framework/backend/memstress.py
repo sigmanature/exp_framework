@@ -638,10 +638,23 @@ rm -f "$PID"
             # （避免设备离线后无限空转的僵尸循环）
             adb_fail_streak = 0
             max_adb_fail = int(self._cfg("adb_fail_timeout", 5))
+            stop_deadline = None
             while True:
                 sleep_interruptible(self.stop_event, poll_interval_s)
                 if self.stop_event.is_set():
-                    transport.run(self.serial, "touch /data/local/tmp/memstress_stop", timeout_s=15)
+                    # 用本次 run 的专用 stop token（全局固定路径设备端根本不监听）
+                    if stop_deadline is None:
+                        stop_deadline = time.monotonic() + float(
+                            self._cfg("stop_grace_s", 5) or 5)
+                        transport.run(self.serial,
+                                      f"touch {shlex.quote(self._stop_path)}",
+                                      timeout_s=15)
+                    elif time.monotonic() > stop_deadline:
+                        # 设备端 runner 可能已被 force_kill，DONE 永远不会出现；
+                        # 过了 grace 就退出循环，别再空转 touch+cat 卡死状态。
+                        print(f"[{self.serial}] stop grace expired, leaving "
+                              f"device runner cleanup to teardown", file=sys.stderr)
+                        break
                 try:
                     done_out = transport.run(
                         self.serial, "cat /data/local/tmp/memstress_done 2>/dev/null",
