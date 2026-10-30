@@ -60,6 +60,8 @@ class FakeDevice:
             return ""
         if cmd.startswith("cat /sys/block/zram0/multi_pages_stat"):
             return "order2_large_pages 0\n"
+        if cmd.startswith("test -f "):
+            return "yes\n"
         return ""
 
 
@@ -219,6 +221,18 @@ class FrameworkStopTest(unittest.TestCase):
         env = (self.exp.work_dir / "16k_singlepage_env.txt").read_text()
         self.assertIn("mode: 16k_bypass", env)
         self.assertIn("zram_alg: lzo-rle", env)
+
+    def test_bench_file_uses_file_mode_without_pattern(self):
+        self.exp.bench_file = "/data/local/tmp/corpus.pages"
+        self.exp.bench_rounds = 3
+        self.exp.pin_cpu = "80"
+        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
+        self.exp.bench_pid_file = ""
+        self.exp.bench_start_delay_s = 0
+        self.assertEqual(
+            self.exp._bench_command(),
+            "taskset 80 /data/local/tmp/madvise_pagout_bench --rounds 3 "
+            "--file /data/local/tmp/corpus.pages")
 
     def test_mode_mismatch_fails_before_bench(self):
         self.exp.group = "16k_singlepage"   # mode=16k_bypass，要求 thp16k=always

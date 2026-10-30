@@ -123,6 +123,20 @@ class MadvisePagout(Experiment):
         if self.bench_pid_file and not self.bench_pid_file.startswith("/"):
             raise RuntimeError(
                 f"bench_pid_file 必须是绝对路径，得到 {self.bench_pid_file!r}")
+        self.bench_file = str(self._cfg("bench_file", "") or "").strip()
+        if self.bench_file:
+            if not self.bench_file.startswith("/") or \
+                    any(ch.isspace() for ch in self.bench_file):
+                raise RuntimeError(
+                    f"bench_file 必须是无空格的绝对路径，得到 "
+                    f"{self.bench_file!r}")
+            exists = transport.shell_root(
+                self.serial,
+                f"test -f {self.bench_file} && echo yes || echo no",
+                timeout_s=15, check=False).strip()
+            if exists != "yes":
+                raise RuntimeError(
+                    f"bench_file 在设备上不存在: {self.bench_file}")
         self.bench_start_delay_s = float(
             self._cfg("bench_start_delay_s", 0) or 0)
         if self.bench_start_delay_s < 0:
@@ -141,7 +155,7 @@ class MadvisePagout(Experiment):
             self.serial, f"cat {MP_STAT}", timeout_s=15, check=False).strip()
         print(f"[{self.serial}] group={group} mode={self.mode} "
               f"pattern={self.pattern} size_mb={self.size_mb} "
-              f"seed={self.seed} "
+              f"bench_file={self.bench_file or '-'} seed={self.seed} "
               f"framework_rounds=1 bench_rounds={self.bench_rounds} "
               f"pin={self.pin_cpu} baseline_mp={baseline}", file=sys.stderr)
 
@@ -150,6 +164,7 @@ class MadvisePagout(Experiment):
                        else {"framework_stopped": False})
         return {"group": group, "mode": self.mode,
                 "pattern": self.pattern, "size_mb": self.size_mb,
+                "bench_file": self.bench_file,
                 "seed": self.seed,
                 "framework_rounds": 1,
                 "bench_rounds": self.bench_rounds,
@@ -233,6 +248,7 @@ class MadvisePagout(Experiment):
         (self.work_dir / f"{self.group}_env.txt").write_text(
             f"mode: {self.mode}\npattern: {self.pattern}\n"
             f"size_mb: {self.size_mb}\nseed: {self.seed}\n"
+            f"bench_file: {self.bench_file or '-'}\n"
             f"zram_alg: {env['zram_alg']}\n"
             f"multi_pages_bypass: {env['bypass']}\n"
             f"thp16k: {env['thp16k']}\n", encoding="utf-8")
@@ -336,6 +352,8 @@ class MadvisePagout(Experiment):
         if not hasattr(self, "bench_pid_file"):
             self.bench_pid_file = str(
                 self._cfg("bench_pid_file", "") or "").strip()
+        if not hasattr(self, "bench_file"):
+            self.bench_file = str(self._cfg("bench_file", "") or "").strip()
         if not hasattr(self, "bench_start_delay_s"):
             self.bench_start_delay_s = float(
                 self._cfg("bench_start_delay_s", 0) or 0)
@@ -379,10 +397,14 @@ class MadvisePagout(Experiment):
         wrapper 先写 $$（exec 后 PID 不变），再 sleep，最后 exec bench：
         采样器只看到延迟窗口内已存在的 PID，负载还没开始，可以安全 attach。
         """
-        base = (f"{self.bench_remote} --rounds {self.bench_rounds} "
-                f"--size-mb {self.size_mb} --pattern {self.pattern}")
-        if self.seed is not None:
-            base += f" --seed {self.seed}"
+        if self.bench_file:
+            base = (f"{self.bench_remote} --rounds {self.bench_rounds} "
+                    f"--file {self.bench_file}")
+        else:
+            base = (f"{self.bench_remote} --rounds {self.bench_rounds} "
+                    f"--size-mb {self.size_mb} --pattern {self.pattern}")
+            if self.seed is not None:
+                base += f" --seed {self.seed}"
         pid_file = getattr(self, "bench_pid_file", "")
         delay = float(getattr(self, "bench_start_delay_s", 0) or 0)
         if not pid_file and delay <= 0:
