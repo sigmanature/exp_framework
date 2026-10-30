@@ -574,6 +574,15 @@ rm -f "$PID"
         # 每次 run 用独立 STOP token：避免跨 run/跨 round 的 rm-stop 竞态。
         self._stop_path = (
             f"/data/local/tmp/memstress_stop_{os.getpid()}_{time.time_ns()}")
+        # 设备端 runner 的停止/回收统一交给框架 StopModel（声明式参数）
+        from exp_framework.utils.stop_control import StopModel, StopSpec
+        self.stop_model = StopModel(self.serial, StopSpec(
+            token=self._stop_path,
+            ack="/data/local/tmp/memstress_done",
+            pidfile="/data/local/tmp/memstress_pid",
+            residual_cmd="ps -A | grep '[d]evice_cycle_runner'",
+            grace_s=float(self._cfg("stop_grace_s", 5) or 5),
+        ))
         if self.stop_event.is_set():
             self.stop_device()
             return {"stopped": True}
@@ -646,9 +655,7 @@ rm -f "$PID"
                     if stop_deadline is None:
                         stop_deadline = time.monotonic() + float(
                             self._cfg("stop_grace_s", 5) or 5)
-                        transport.run(self.serial,
-                                      f"touch {shlex.quote(self._stop_path)}",
-                                      timeout_s=15)
+                        self.stop_model.request()
                     elif time.monotonic() > stop_deadline:
                         # 设备端 runner 可能已被 force_kill，DONE 永远不会出现；
                         # 过了 grace 就退出循环，别再空转 touch+cat 卡死状态。
@@ -705,10 +712,7 @@ rm -f "$PID"
                            f"progress for {heartbeat_timeout_s}s "
                            f"(last_cycle={last_lines}/{max_cycles})")
                     print(msg, file=sys.stderr)
-                    try:
-                        transport.run(self.serial, "touch /data/local/tmp/memstress_stop", timeout_s=15)
-                    except Exception:
-                        pass
+                    self.stop_model.request()
                     raise RuntimeError(msg)
         else:
             print(f"[{self.serial}] stop requested before runner start; "
@@ -911,75 +915,3 @@ rm -f "$PID"
                     "timing": timing, "total_cycles": num_cycles}
         return {"launch_failures": [], "timing": timing,
                 "total_cycles": num_cycles}
-
-    def _stop_token(self) -> str:
-        return getattr(self, "_stop_path", "/data/local/tmp/memstress_stop")
-
-    def stop_device(self) -> None:
-        """立即请求设备端 cycle runner 退出（幂等；信号/异常清理时调用）。"""
-        token = shlex.quote(self._stop_token())
-        try:
-            transport.shell_root(self.serial, f"touch {token}",
-                                 timeout_s=15, check=False)
-        except Exception:
-            pass
-        if getattr(self, "proact_keeper", 0) > 0:
-            try:
-                self._stop_proact_keeper()
-            except Exception:
-                pass
-
-    def force_kill_device(self, grace_s: float = 5.0) -> None:
-        """软停后强杀设备端 cycle runner（管道阻塞等 stop 文件不可达时用）。
-
-        正常路径: touch STOP → grace → 读 memstress_pid 精确 kill；
-        pid 文件不存在时（例如 runner 刚拉起、还没来得及写 pid 就被强杀）退回按脚本名匹配——
-        这是边界兜底，不是版本兼容：去掉它，这个窗口里就杀不掉设备端进程。
-        """
-        token = shlex.quote(self._stop_token())
-        transport.shell_root(self.serial, f"touch {token}",
-                                 timeout_s=15, check=False)
-        time.sleep(grace_s)
-        cmd = (
-            'pid=$(cat /data/local/tmp/memstress_pid 2>/dev/null); '
-            'if [ -n "$pid" ]; then '
-            '  kill -9 "$pid" 2>/dev/null; '
-            '  echo "killed pid=$pid"; '
-            'else '
-            '  ps -A -o PID,ARGS | '
-            '  awk \'/device_cycle_runner[.]sh/ {print $1}\' | '
-            '  xargs -r kill -9 2>/dev/null; '
-            '  echo "no pid file, ps-awk fallback"; '
-            'fi; '
-            f'rm -f {token}')
-        out = transport.shell_root(self.serial, cmd,
-                                       timeout_s=15, check=False)
-        print(f"[{self.serial}] force_kill_device: {out}", file=sys.stderr)
-
-    def device_residuals(self, serial: str) -> List[str]:
-        """memstress 后端的设备端残留：device runner 进程仍在跑则报警。
-
-        只查自己部署的东西（runner 脚本/心跳日志），采样设施残留由
-        sample 层负责（sample_device_residuals）。
-        """
-        try:
-            out = transport.shell_root(
-                serial, "ps -A | grep '[d]evice_cycle_runner'",
-                timeout_s=5, check=False)
-            if (out or "").strip():
-                return [f"memstress runner 残留: {out.strip()[:80]}"]
-        except Exception as exc:
-            return [f"memstress residual check failed: {exc}"]
-        return []
-
-    def cleanup(self) -> None:
-        self.stop_device()
-        try:
-            if self.device_residuals(self.serial):
-                self.force_kill_device(grace_s=2.0)
-            else:
-                token = shlex.quote(self._stop_token())
-                transport.shell_root(self.serial, f"rm -f {token}",
-                                     timeout_s=10, check=False)
-        except Exception:
-            pass

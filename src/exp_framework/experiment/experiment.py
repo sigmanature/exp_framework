@@ -8,7 +8,7 @@
 """
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 import threading
 
 from exp_framework.experiment.declared import Declared
@@ -66,6 +66,11 @@ class Experiment(Declared, ABC):
         self.stop_event = stop_event           # 置位后 run() 必须尽快退出
         self.work_dir = out_dir / self.name    # 后端产物目录（自动创建）
         self.work_dir.mkdir(parents=True, exist_ok=True)
+        # 设备端进程的停止/回收模型：默认 None（不启动设备端进程的后端不需要）。
+        # 有设备端 runner 的后端在 run() 里构造 StopModel 并赋给本字段；
+        # 停止信号、等 ack、强杀回收、残留检查统一走它，不要在调用点写死路径。
+        from exp_framework.utils.stop_control import StopModel
+        self.stop_model: Optional[StopModel] = None
 
     @abstractmethod
     def prepare(self) -> Dict[str, Any]:
@@ -113,21 +118,6 @@ class Experiment(Declared, ABC):
         返回值并入 run_manifest.json（如 launch_failures/timing/rounds）。
         """
 
-    def stop_device(self) -> None:
-        """可选：信号/清理时立即停止设备端运行（不等 run() 轮询）。
-
-        框架在 SIGINT/--stop/异常清理时调用；后端实现自己的设备端停止
-        （如 touch 设备端 STOP 文件）。
-        """
-
-    def force_kill_device(self, grace_s: float = 5.0) -> None:
-        """可选：run() 无进展时的强杀通道（RunMonitor 升级路径调用）。
-
-        RunMonitor 判定进展停滞后会先调 stop_device()（软停等待），
-        超时仍无进展再调本方法：应保证把设备端 runner 进程终止
-        （如读 pid 文件 kill -9）。无实现则该后端不参与强杀升级。
-        """
-
     def progress(self):
         """可选：工作进展探针，供 RunMonitor 判停滞。
 
@@ -145,5 +135,25 @@ class Experiment(Declared, ABC):
         """
         return []
 
+    # ---- 设备端进程停止/回收：默认委托 stop_model，后端通常无需覆写 ----
+
+    def stop_device(self) -> None:
+        """请求设备端进程退出（软停，幂等）。"""
+        if self.stop_model is not None:
+            self.stop_model.request()
+
+    def force_kill_device(self, grace_s: float = 5.0) -> None:
+        """软停 + 有界等待 + 强制回收（用户取消/异常路径）。"""
+        if self.stop_model is not None:
+            self.stop_model.reclaim_after(grace_s)
+
+    def device_residuals(self, serial: str) -> List[str]:
+        """设备端残留检查（收尾时并入框架统一残留上报）。"""
+        if self.stop_model is None:
+            return []
+        return self.stop_model.residuals()
+
     def cleanup(self) -> None:
-        """可选钩子：后端特有清理（框架已统一处理设备 STOP 文件/trace/tasktime）。"""
+        """收尾：软停 -> 等 ack -> 必要时回收 -> 残留检查（默认走 stop_model）。"""
+        if self.stop_model is not None:
+            self.stop_model.cleanup()
