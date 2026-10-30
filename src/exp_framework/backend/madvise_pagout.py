@@ -261,6 +261,8 @@ class MadvisePagout(Experiment):
             raise RuntimeError(
                 f"bench returned no round lines "
                 f"(bench_rounds={self.bench_rounds}):\n{out}")
+        (self.work_dir / f"{self.group}_bench.log").write_text(
+            out, encoding="utf-8")
 
         with tsv.open("a", encoding="utf-8") as f:
             for row in rows:
