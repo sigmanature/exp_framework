@@ -170,10 +170,11 @@ LOG=/data/local/tmp/memstress_cycles.tsv
 EVENTS=/data/local/tmp/memstress_events.tsv
 LTYPES=/data/local/tmp/memstress_launch_types.tsv
 LMETRICS=/data/local/tmp/memstress_launch_metrics.tsv
+RMETRICS=/data/local/tmp/memstress_launch_rss.tsv
 WEND=/data/local/tmp/memstress_workload_end
 DONE=/data/local/tmp/memstress_done
 STOP={shlex.quote(stop_path)}
-rm -f "$LOG" "$EVENTS" "$LTYPES" "$LMETRICS" "$WEND" "$DONE" /data/local/tmp/hang_snapshot.log
+rm -f "$LOG" "$EVENTS" "$LTYPES" "$LMETRICS" "$RMETRICS" "$WEND" "$DONE" /data/local/tmp/hang_snapshot.log
 if [ -e "$STOP" ]; then echo "stopped_before_start" > "$DONE"; exit 143; fi
 
 MAX_CYCLES={max_cycles}
@@ -215,6 +216,16 @@ procstat() {{
   _r=${{_s#*) }}
   set -- $_r
   echo "${{8:-0}} ${{10:-0}} ${{12:-0}} ${{13:-0}}"
+}}
+
+# 读进程驻留内存: "rss_kb hwm_kb pss_kb"（PSS 需要 root，读不到填 0）
+procmem() {{
+  [ -z "$1" ] && {{ echo "0 0 0"; return 0; }}
+  _st=$(cat /proc/$1/status 2>/dev/null)
+  _rss=$(echo "$_st" | awk '/^VmRSS:/ {{print $2}}')
+  _hwm=$(echo "$_st" | awk '/^VmHWM:/ {{print $2}}')
+  _pss=$(awk '/^Pss:/ {{print $2}}' /proc/$1/smaps_rollup 2>/dev/null | head -1)
+  echo "${{_rss:-0}} ${{_hwm:-0}} ${{_pss:-0}}"
 }}
 
 # sleep in 200ms slices, aborting as soon as STOP appears
@@ -298,6 +309,7 @@ for cycle in $(seq 1 $MAX_CYCLES); do
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$comp" "$_ltype" "$ts_start" "$elapsed" >> "$LTYPES"
     _pid1=$(pidof "$_pkg" 2>/dev/null | head -1)
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$_pkg" "$_ltype" post_launch "${{_pid1:-0}}" "$(procstat "${{_pid1:-}}")" "$elapsed" >> "$LMETRICS"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$_pkg" "$_ltype" post_launch "$(procmem "${{_pid1:-}}")" >> "$RMETRICS"
     bad=0
     is_timeout=0
     case "$output" in
@@ -312,6 +324,7 @@ for cycle in $(seq 1 $MAX_CYCLES); do
         exit 97
       fi
       printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$_pkg" "$_ltype" post_dwell "${{_pid1:-0}}" "$(procstat "${{_pid1:-}}")" "$elapsed" >> "$LMETRICS"
+      printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$_pkg" "$_ltype" post_dwell "$(procmem "${{_pid1:-}}")" >> "$RMETRICS"
       {home_cmd}
     elif [ $is_timeout -eq 1 ]; then
       msg=$(sanitize_one_line "$output")
@@ -362,6 +375,7 @@ class Memstress(Experiment):
         "memstress/cycle_timing.json": "result", "memstress/cycle_timing.md": "result",
         "memstress/cycle_log.jsonl": "sample",
         "memstress/device_*.tsv": "sample", "memstress/launch_*.tsv": "sample",
+        "memstress/launch_rss.tsv": "sample",
         "memstress/dumpsys_meminfo_start.txt": "sample", "memstress/workload_end.txt": "sample",
         "memstress/device_done.txt": "evidence", "memstress/hang_snapshot.log": "evidence",
         "memstress/launch_failures.txt": "evidence",
@@ -727,6 +741,7 @@ rm -f "$PID"
             ("/data/local/tmp/memstress_events.tsv", "device_events.tsv"),
             ("/data/local/tmp/memstress_launch_types.tsv", "launch_types.tsv"),
             ("/data/local/tmp/memstress_launch_metrics.tsv", "launch_metrics.tsv"),
+            ("/data/local/tmp/memstress_launch_rss.tsv", "launch_rss.tsv"),
             ("/data/local/tmp/memstress_workload_end", "workload_end.txt"),
             ("/data/local/tmp/memstress_done", "device_done.txt"),
             ("/data/local/tmp/hang_snapshot.log", "hang_snapshot.log"),
