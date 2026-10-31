@@ -57,7 +57,7 @@ def refuse_tmp(path: Path, what: str) -> None:
 
 
 def build_config(args, *, algorithm: str, mode: str, pattern: str,
-                 exp_name: str, index: int):
+                 exp_name: str, index: int, bench_file: str = ""):
     mode_cfg = MODES[mode]
     backend_cfg = {
         "mode": mode,
@@ -66,6 +66,7 @@ def build_config(args, *, algorithm: str, mode: str, pattern: str,
         "pattern": pattern,
         "size_mb": args.size_mb,
         "seed": args.seed,
+        "bench_file": bench_file,
         "bench_src": args.bench_src,
         "bench_out": args.bench_out,
         "bench_remote": args.bench_remote,
@@ -143,6 +144,8 @@ def main() -> int:
                     help="逗号分隔，例如 lzo-rle,lzo,lz4,zstd")
     ap.add_argument("--modes", default="4k,16k_bypass,16k_no_bypass")
     ap.add_argument("--patterns", default="period2k")
+    ap.add_argument("--bench-file", action="append", default=[],
+                    help="设备端 corpus 文件；可重复，指定后走 --file 模式")
     ap.add_argument("--bench-rounds", type=int, default=10,
                     help="bench 二进制内部 --rounds；框架顶层 rounds 固定为 1")
     ap.add_argument("--size-mb", type=int, default=100)
@@ -205,30 +208,43 @@ def main() -> int:
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     cells = []
     index = 0
-    for algorithm in algorithms:
-        for mode in modes:
-            for pattern in patterns:
-                index += 1
-                exp_name = (f"madvise_{sanitize(algorithm)}_{mode}_"
-                            f"{pattern}_{args.bench_rounds}r_{ts}_{index:02d}")
-                cfg = build_config(
-                    args, algorithm=algorithm, mode=mode, pattern=pattern,
-                    exp_name=exp_name, index=index)
-                fname = (f"{index:02d}_{sanitize(algorithm)}_{mode}_"
-                         f"{pattern}.json")
-                path = cfg_dir / fname
-                path.write_text(
-                    json.dumps(cfg, indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8")
-                cells.append({
-                    "index": index,
-                    "config": str(path),
-                    "exp_name": exp_name,
-                    "algorithm": algorithm,
-                    "mode": mode,
-                    "pattern": pattern,
-                    "out_base": str(run_base),
-                })
+    bench_files = args.bench_file or [""]
+    for bench_file in bench_files:
+        for algorithm in algorithms:
+            for mode in modes:
+                pats = patterns[:1] if bench_file else patterns
+                for pattern in pats:
+                    index += 1
+                    corpus_tag = (sanitize(os.path.basename(bench_file)
+                                           .removesuffix(".pages"))
+                                  if bench_file else "")
+                    exp_name = (f"madvise_{sanitize(algorithm)}_{mode}_"
+                                f"{pattern}_{args.bench_rounds}r_{ts}_"
+                                f"{index:02d}")
+                    if corpus_tag:
+                        exp_name += f"_{corpus_tag}"
+                    cfg = build_config(
+                        args, algorithm=algorithm, mode=mode, pattern=pattern,
+                        exp_name=exp_name, index=index,
+                        bench_file=bench_file)
+                    name = (f"{index:02d}_{sanitize(algorithm)}_{mode}_"
+                            f"{pattern}")
+                    if corpus_tag:
+                        name += f"_{corpus_tag}"
+                    path = cfg_dir / f"{name}.json"
+                    path.write_text(
+                        json.dumps(cfg, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8")
+                    cells.append({
+                        "index": index,
+                        "config": str(path),
+                        "exp_name": exp_name,
+                        "algorithm": algorithm,
+                        "mode": mode,
+                        "pattern": pattern,
+                        "bench_file": bench_file,
+                        "out_base": str(run_base),
+                    })
 
     manifest = {
         "generated_at": ts,
@@ -244,6 +260,7 @@ def main() -> int:
             "algorithms": algorithms,
             "modes": modes,
             "patterns": patterns,
+            "bench_files": args.bench_file,
             "framework_rounds": 1,
             "bench_rounds": args.bench_rounds,
             "size_mb": args.size_mb,

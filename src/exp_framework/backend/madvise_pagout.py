@@ -72,6 +72,7 @@ ZRAM = "/sys/block/zram0"
 ALG_PATH = ZRAM + "/comp_algorithm"
 MP_STAT = ZRAM + "/multi_pages_stat"
 MM_STAT = ZRAM + "/mm_stat"
+ZS_CLASS_PATH = "/sys/kernel/debug/zsmalloc/zram0/classes"
 
 # framework_stop：只 stop，不 start；等待 system_server 消失。
 _FW_STOP_TIMEOUT_S = 30
@@ -137,6 +138,13 @@ class MadvisePagout(Experiment):
             if exists != "yes":
                 raise RuntimeError(
                     f"bench_file 在设备上不存在: {self.bench_file}")
+
+        # zsmalloc class 统计需要 debugfs；这里只挂载，不依赖已有 pool。
+        transport.shell_root(
+            self.serial,
+            "grep -q ' /sys/kernel/debug ' /proc/mounts || "
+            "mount -t debugfs debugfs /sys/kernel/debug",
+            timeout_s=15, check=False)
         self.bench_start_delay_s = float(
             self._cfg("bench_start_delay_s", 0) or 0)
         if self.bench_start_delay_s < 0:
@@ -245,6 +253,7 @@ class MadvisePagout(Experiment):
         self._ensure_params()
         env = self._read_env()
         self._verify_mode(env)
+        zs_fields = self._collect_zs_classes()
         (self.work_dir / f"{self.group}_env.txt").write_text(
             f"mode: {self.mode}\npattern: {self.pattern}\n"
             f"size_mb: {self.size_mb}\nseed: {self.seed}\n"
@@ -279,6 +288,17 @@ class MadvisePagout(Experiment):
                 f"(bench_rounds={self.bench_rounds}):\n{out}")
         (self.work_dir / f"{self.group}_bench.log").write_text(
             out, encoding="utf-8")
+        zs_tsv = self.work_dir / f"{self.group}_zs_stats.tsv"
+        with zs_tsv.open("w", encoding="utf-8") as f:
+            f.write("round zs_class_cap_delta zs_mem_delta "
+                    "zs_internal_frag_delta zs_class_rounding_delta "
+                    "zs_obj_delta\n")
+            for row in rows:
+                f.write(f"{row['round']} {row['zs_class_cap_delta']} "
+                        f"{row['zs_mem_delta']} "
+                        f"{row['zs_internal_frag_delta']} "
+                        f"{row['zs_class_rounding_delta']} "
+                        f"{row['zs_obj_delta']}\n")
 
         with tsv.open("a", encoding="utf-8") as f:
             for row in rows:
@@ -317,7 +337,9 @@ class MadvisePagout(Experiment):
                 "tsv": str(tsv),
                 "mode": self.mode, "pattern": self.pattern,
                 "size_mb": self.size_mb, "seed": self.seed,
-                "zram_env": env}
+                "bench_file": self.bench_file,
+                "zram_env": env,
+                **zs_fields}
 
     def _ensure_params(self) -> None:
         """prepare() 未跑时（单测/直接 run）补齐参数默认值。"""
@@ -390,6 +412,58 @@ class MadvisePagout(Experiment):
                 f"mode={self.mode!r} 要求 multi_pages_bypass="
                 f"{expect['bypass']!r}，实测 {got_byp!r}；"
                 f"检查 config.zram.multi_pages_bypass")
+
+    def _collect_zs_classes(self) -> Dict[str, Any]:
+        """保存 zsmalloc classes 原始表并算静态 class gap。
+
+        best-effort：CONFIG_ZSMALLOC_STAT 未开或 debugfs 没挂时只告警，
+        不阻断 bench；bench 自己的 zs_* 字段会为 -1。
+        """
+        raw = transport.shell_root(
+            self.serial, f"cat {ZS_CLASS_PATH}",
+            timeout_s=15, check=False).strip()
+        if "class" not in raw or "Total" not in raw:
+            print(f"[{self.serial}] WARN: {ZS_CLASS_PATH} 不可读；"
+                  f"需要 CONFIG_ZSMALLOC_STAT=y 且 debugfs 已挂载",
+                  file=sys.stderr)
+            return {}
+
+        (self.work_dir / f"{self.group}_zs_classes.txt").write_text(
+            raw + "\n", encoding="utf-8")
+        classes = []
+        for line in raw.splitlines():
+            tok = line.split()
+            if len(tok) < 2 or tok[0] in ("class", "Total"):
+                continue
+            try:
+                idx = int(tok[0])
+                size = int(tok[1])
+            except ValueError:
+                continue
+            classes.append((idx, size))
+        classes.sort()
+        max_gap = -1
+        max_missing = -1
+        pair = ""
+        for (i0, s0), (i1, s1) in zip(classes, classes[1:]):
+            gap = s1 - s0
+            missing = i1 - i0 - 1
+            if gap > max_gap:
+                max_gap = gap
+                max_missing = missing
+                pair = f"{s0}->{s1}"
+        summary = (f"class_count={len(classes)}\n"
+                   f"min_size={classes[0][1] if classes else 0}\n"
+                   f"max_size={classes[-1][1] if classes else 0}\n"
+                   f"max_gap={max_gap}\n"
+                   f"max_gap_pair={pair}\n"
+                   f"missing_at_max_gap={max_missing}\n")
+        (self.work_dir / f"{self.group}_zs_gap.txt").write_text(
+            summary, encoding="utf-8")
+        print(f"[{self.serial}] zsmalloc classes={len(classes)} "
+              f"max_gap={max_gap} ({pair})", file=sys.stderr)
+        return {"zs_class_count": len(classes), "zs_max_gap": max_gap,
+                "zs_max_gap_pair": pair}
 
     def _bench_command(self) -> str:
         """bench 启动命令；有 pid_file/delay 时注入 wrapper。
@@ -563,6 +637,14 @@ class MadvisePagout(Experiment):
                     vals.get("mp_write_partial_delta", "-1"),
                 "mp_failed_writes_delta":
                     vals.get("mp_failed_writes_delta", "-1"),
+                "zs_class_cap_delta":
+                    vals.get("zs_class_cap_delta", "-1"),
+                "zs_mem_delta": vals.get("zs_mem_delta", "-1"),
+                "zs_internal_frag_delta":
+                    vals.get("zs_internal_frag_delta", "-1"),
+                "zs_class_rounding_delta":
+                    vals.get("zs_class_rounding_delta", "-1"),
+                "zs_obj_delta": vals.get("zs_obj_delta", "-1"),
             })
         return rows
 
