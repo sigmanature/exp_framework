@@ -171,10 +171,12 @@ finalize() 没有
 |---|---|---|
 | `resolve-once` | start 时解析一次；目标退出/重启后不再跟踪 | tasktime 的 `procs` |
 | `wait-appear` | 轮询 pidfile 或名字，最多 `wait_s`，只等第一次出现 | simpleperf 的 `target_pid_file` / `wait_s` |
-| `follow-restart` | 目标每次重启都重新 attach | **当前没有采样器支持** |
+| `follow-restart` | 目标每次重启都重新 attach | 框架允许，当前没有采样器实现 |
 
 共享解析在 `exp_framework/utils/device_targets.py`（`TargetSpec` / `resolve_targets`）。
-它只承诺前两种；`follow-restart` 需要工具本身支持动态 attach，框架不假装支持。
+这个模块只提供前两种；`follow-restart` **不由框架统一提供，但框架也不禁止**：采样器可以在
+`start()` 里自己轮询 pid、重新 attach，并在 `stop()`/`finalize()` 里合并多段数据。
+是否可行取决于两件事：工具能不能动态 attach，以及多段输出怎么合并。
 
 写文档或 `params.description` 时，必须带上解析语义，例如：
 

@@ -5,8 +5,8 @@
   resolve-once   wait_s=0，启动时解析一次
   wait-appear    wait_s>0，轮询到目标第一次出现，最多等 wait_s
 
-**不做 follow-restart**：目标退出后不会重新解析。需要跟随的采样器必须自己
-轮询并在文档里写明；当前没有采样器实现 follow。
+**本模块不做 follow-restart**：目标退出后不会重新解析。需要跟随的采样器
+可以自己轮询并重新 attach，框架不禁止；当前没有采样器实现 follow。
 
 strict=True 时解析失败抛 RuntimeError（中止实验）；strict=False 时打印诊断、
 返回 pid=None，由调用方跳过。
