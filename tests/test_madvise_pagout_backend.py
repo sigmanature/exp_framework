@@ -30,6 +30,7 @@ class FakeDevice:
         self.zram_alg = "lzo-rle"
         self.ignore_stop = False
         self.start_restores = True
+        self.corpus_size = ""
 
     def __call__(self, serial, cmd, timeout_s=30, check=False, **kwargs):
         self.cmds.append(cmd)
@@ -62,6 +63,8 @@ class FakeDevice:
             return "order2_large_pages 0\n"
         if cmd.startswith("test -f "):
             return "yes\n"
+        if cmd.startswith("stat -c %s "):
+            return self.corpus_size + "\n"
         return ""
 
 
@@ -175,6 +178,22 @@ class FrameworkStopTest(unittest.TestCase):
             "16k_singlepage 3 period2k 100 0.03 0.22 102 42 2 0 "
             "lzo-rle 1 always", tsv)
         self.assertFalse(any(c.startswith("awk ") for c in self.dev.cmds))
+
+    def test_bench_file_uses_real_size_and_corpus_label(self):
+        self.dev.corpus_size = "310472704"  # 296 MiB，页对齐的 app corpus
+        self._prepare(bench_file="/data/local/tmp/anon_app_32546.pages",
+                      rounds=1)
+        self.dev.bench_output = (
+            "round 0 fill=0.10 pageout=0.50 orig_delta=310472704 "
+            "compr_delta=120000000 huge_delta=0 same_delta=0 "
+            "mp_write_delta=0 mp_write_partial_delta=0 "
+            "mp_failed_writes_delta=0\n")
+        self.exp.run()
+        lines = (self.exp.work_dir / "16k_kcompressd.tsv").read_text(
+        ).splitlines()
+        rec = dict(zip(lines[0].split(), lines[1].split()))
+        self.assertEqual(rec["pattern"], "anon_app_32546")
+        self.assertEqual(rec["size_mb"], "296")
 
     def test_swapin_adds_flag_and_records_columns(self):
         self.exp.group = "16k_singlepage"

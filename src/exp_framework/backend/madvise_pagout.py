@@ -110,6 +110,7 @@ class MadvisePagout(Experiment):
                 f"group {group!r} 与 mode {self.mode!r} 冲突")
         self.group = group
         self.pattern = self._resolve_pattern()
+        self.pattern_label = self.pattern
         self.size_mb = self._resolve_size_mb()
         self.seed = self._resolve_seed()
         self.swapin = self._resolve_bool("swapin", False)
@@ -146,6 +147,19 @@ class MadvisePagout(Experiment):
             if exists != "yes":
                 raise RuntimeError(
                     f"bench_file 在设备上不存在: {self.bench_file}")
+            size_raw = transport.shell_root(
+                self.serial, f"stat -c %s {self.bench_file}",
+                timeout_s=15, check=False).strip()
+            try:
+                size_bytes = int(size_raw)
+            except ValueError:
+                size_bytes = 0
+            if size_bytes > 0:
+                # bench 按 4K 向下取整后整段 mmap；TSV 的 size_mb 用真实值，
+                # 否则 corpus 模式会沿用配置里的 100MB，读数据时会误导。
+                self.size_mb = (size_bytes // 4096) * 4096 // (1024 * 1024)
+            self.pattern_label = os.path.basename(
+                self.bench_file).removesuffix(".pages")
 
         # zsmalloc class 统计需要 debugfs；这里只挂载，不依赖已有 pool。
         transport.shell_root(
@@ -170,7 +184,7 @@ class MadvisePagout(Experiment):
         baseline = transport.shell_root(
             self.serial, f"cat {MP_STAT}", timeout_s=15, check=False).strip()
         print(f"[{self.serial}] group={group} mode={self.mode} "
-              f"pattern={self.pattern} size_mb={self.size_mb} "
+              f"pattern={self.pattern_label} size_mb={self.size_mb} "
               f"bench_file={self.bench_file or '-'} seed={self.seed} "
               f"swapin={self.swapin} "
               f"framework_rounds=1 bench_rounds={self.bench_rounds} "
@@ -180,7 +194,7 @@ class MadvisePagout(Experiment):
         stop_fields = (self._stop_framework() if framework_stop
                        else {"framework_stopped": False})
         return {"group": group, "mode": self.mode,
-                "pattern": self.pattern, "size_mb": self.size_mb,
+                "pattern": self.pattern_label, "size_mb": self.size_mb,
                 "bench_file": self.bench_file,
                 "seed": self.seed,
                 "swapin": self.swapin,
@@ -265,7 +279,7 @@ class MadvisePagout(Experiment):
         self._verify_mode(env)
         zs_fields = self._collect_zs_classes()
         (self.work_dir / f"{self.group}_env.txt").write_text(
-            f"mode: {self.mode}\npattern: {self.pattern}\n"
+            f"mode: {self.mode}\npattern: {self.pattern_label}\n"
             f"size_mb: {self.size_mb}\nseed: {self.seed}\n"
             f"swapin: {self.swapin}\n"
             f"bench_file: {self.bench_file or '-'}\n"
@@ -320,7 +334,7 @@ class MadvisePagout(Experiment):
 
         with tsv.open("a", encoding="utf-8") as f:
             for row in rows:
-                f.write(f"{self.group} {row['round']} {self.pattern} "
+                f.write(f"{self.group} {row['round']} {self.pattern_label} "
                         f"{self.size_mb} {row['write_s']} "
                         f"{row['pageout_s']} {row['orig_delta']} "
                         f"{row['compr_delta']} {row['huge_delta']} "
@@ -336,7 +350,7 @@ class MadvisePagout(Experiment):
             except (TypeError, ValueError):
                 pass
         if same_sum > 0:
-            print(f"[{self.serial}] WARN: pattern={self.pattern} 命中 zram "
+            print(f"[{self.serial}] WARN: pattern={self.pattern_label} 命中 zram "
                   f"same-filled 快路径 same_delta={same_sum} pages；"
                   f"这部分没有走压缩算法",
                   file=sys.stderr)
@@ -373,13 +387,13 @@ class MadvisePagout(Experiment):
                 f"output tail:\n{out[-500:]}")
         print(f"[{self.serial}] {self.group} bench done "
               f"bench_rounds={rounds_done} "
-              f"mode={self.mode} pattern={self.pattern} "
+              f"mode={self.mode} pattern={self.pattern_label} "
               f"alg={env['zram_alg']} bypass={env['bypass']}",
               file=sys.stderr)
         return {"bench_rounds_done": rounds_done,
                 "bench_rounds": self.bench_rounds,
                 "tsv": str(tsv),
-                "mode": self.mode, "pattern": self.pattern,
+                "mode": self.mode, "pattern": self.pattern_label,
                 "size_mb": self.size_mb, "seed": self.seed,
                 "swapin": self.swapin,
                 "bench_file": self.bench_file,
@@ -423,6 +437,10 @@ class MadvisePagout(Experiment):
                 self._cfg("bench_pid_file", "") or "").strip()
         if not hasattr(self, "bench_file"):
             self.bench_file = str(self._cfg("bench_file", "") or "").strip()
+        if not hasattr(self, "pattern_label"):
+            self.pattern_label = (
+                os.path.basename(self.bench_file).removesuffix(".pages")
+                if self.bench_file else self.pattern)
         if not hasattr(self, "bench_start_delay_s"):
             self.bench_start_delay_s = float(
                 self._cfg("bench_start_delay_s", 0) or 0)
