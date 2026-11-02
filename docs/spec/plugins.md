@@ -134,3 +134,52 @@ OK    platform myboard            python  myboard.py             params: boot_ti
 FAIL  python   /home/me/.config/expf/backends/broken.py
       ManifestError: backend 'broken': params.x: type 必须是 [...]，得到 'float'（broken.py:3）
 ```
+
+## 8. 采样器的两种架构与目标语义
+
+采样器按“谁解析”分两种，按“目标进程怎么解析”再分三种。两条轴独立，不要混着说。
+
+### 8.1 谁解析
+
+**A. 二进制只采样，Python 解析**（tasktime、simpleperf）
+
+```text
+start()    拉起二进制，stdout 落到工作目录
+stop()     只停进程、收文件，不解析
+finalize() 读原始输出，算 delta / 直方图 / 汇总，写 result
+```
+
+适合：需要首末差分、跨 interval 求和、多段输出合并、直方图解析的工具。
+声明 `outputs` 时把原始文件标 `sample`、解析结果标 `result`。
+
+**B. 二进制采样并解析，框架只搬运**（vmstat、counters、buddyinfo 等清单包）
+
+```text
+start()    跑 entry，或部署 source
+stop()     停进程 / 停设备端循环，收文件
+finalize() 没有
+```
+
+适合：工具自己的输出就是最终数据，或者只需要 kv/rows 这种机械格式转换。
+需要语义解析时，回到 A 写 Python 采样器；不要在 manifest 里塞解析 DSL。
+
+判断标准只有一句：**输出还需要“算”才能用吗？** 要算就是 A，不用算就是 B。
+
+### 8.2 目标进程语义
+
+| 语义 | 行为 | 当前例子 |
+|---|---|---|
+| `resolve-once` | start 时解析一次；目标退出/重启后不再跟踪 | tasktime 的 `procs` |
+| `wait-appear` | 轮询 pidfile 或名字，最多 `wait_s`，只等第一次出现 | simpleperf 的 `target_pid_file` / `wait_s` |
+| `follow-restart` | 目标每次重启都重新 attach | **当前没有采样器支持** |
+
+共享解析在 `exp_framework/utils/device_targets.py`（`TargetSpec` / `resolve_targets`）。
+它只承诺前两种；`follow-restart` 需要工具本身支持动态 attach，框架不假装支持。
+
+写文档或 `params.description` 时，必须带上解析语义，例如：
+
+```text
+procs: 按进程名跟踪（pgrep -x，start 时解析一次；不会跟随重启）
+```
+
+只说“支持进程名”不够：读者会以为 App 重启后还能继续采。

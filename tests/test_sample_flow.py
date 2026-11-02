@@ -30,7 +30,7 @@ SERIAL = "SER"
 
 # 被 sample_start/sample_end 调用、需要替换成录制桩的底层函数（按名字全局查找替换）
 SEAM_NAMES = [
-    "resolve_tasktime_targets", "_push_tasktime", "_start_tasktime",
+    "resolve_tasktime_targets", "_start_tasktime",
     "_finish_tasktime",
     "deploy_trace_probe", "start_trace_probe", "stop_trace_probe",
     "validate_events",
@@ -171,9 +171,8 @@ class SampleFlowTest(unittest.TestCase):
     def test_start_order_tools_then_baseline_then_cycle(self):
         sess = self.start(FULL_CFG)
         c = self.h
-        # tasktime 内部：先解析 pid，再推二进制，再启动
-        self.assertLess(c.idx("resolve_tasktime_targets"), c.idx("_push_tasktime"))
-        self.assertLess(c.idx("_push_tasktime"), c.idx("_start_tasktime"))
+        # tasktime 内部：先解析 pid，再启动（push 由 exec_proc 在 _start_tasktime 里完成）
+        self.assertLess(c.idx("resolve_tasktime_targets"), c.idx("_start_tasktime"))
         # trace：先部署再启动
         self.assertLess(c.idx("deploy_trace_probe"), c.idx("start_trace_probe"))
         # 所有"工具"都在基线快照之前启动
@@ -284,7 +283,6 @@ class SampleFlowTest(unittest.TestCase):
             _target("ghost", None)]
         self.start({"tasktime": {"procs": ["ghost"], "strict": False}})
         self.assertEqual(self.h.count("_start_tasktime"), 0)
-        self.assertEqual(self.h.count("_push_tasktime"), 0)
 
     def test_strict_unresolvable_tasktime_aborts_start(self):
         self.h.raises["resolve_tasktime_targets"] = RuntimeError("not resolvable")
@@ -468,7 +466,7 @@ class SampleFlowTest(unittest.TestCase):
         with mock.patch.object(transport, "shell_root", shell, create=True):
             sample_mod.sample_cleanup_remote(SERIAL)
         joined = "\n".join(cmds)
-        for fragment in ("tracing_on", "pkill -x tasktime", "simpleperf.pid",
+        for fragment in ("tracing_on", "expf/tasktime", "simpleperf.pid",
                          "cycle_probe/raw"):
             self.assertIn(fragment, joined, fragment)
         self.assertEqual(len(cmds), 4)
@@ -477,8 +475,8 @@ class SampleFlowTest(unittest.TestCase):
         def shell(serial, cmd, **kw):
             if "probe\\.sh" in cmd:
                 return "root 12 probe.sh"
-            if "[t]asktime" in cmd:
-                return "2"
+            if "expf/tasktime" in cmd and "ALIVE" in cmd:
+                return "ALIVE 2"
             if "simpleperf.pid" in cmd and "kill -0" not in cmd:
                 return "4321"
             if "kill -0 4321" in cmd:
@@ -489,7 +487,7 @@ class SampleFlowTest(unittest.TestCase):
         with mock.patch.object(transport, "shell_root", shell, create=True):
             problems = sample_mod.sample_device_residuals(SERIAL)
         text = " | ".join(problems)
-        for keyword in ("trace probe 残留", "tasktime 残留 (2)",
+        for keyword in ("trace probe 残留", "tasktime 残留 (pid 2)",
                         "simpleperf 残留 (pid 4321)", "stacktrace 残留"):
             self.assertIn(keyword, text, keyword)
 

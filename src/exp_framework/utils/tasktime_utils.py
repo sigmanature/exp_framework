@@ -1,4 +1,4 @@
-"""tasktime 目标线程名校验：复用 run_memstress 的 resolve_tasktime_targets（pgrep -x）。
+"""tasktime 目标线程名校验：复用 resolve_tasktime_targets（device_targets，pgrep -x）。
 
 verify(config) 输入约定：
   config["sample_config"]["tasktime"]["procs"] = ["kswapd0", ...]

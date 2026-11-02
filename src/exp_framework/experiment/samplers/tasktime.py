@@ -1,21 +1,39 @@
 """tasktime 采样器：设备端进程 CPU 时间统计（tasktime 二进制）。
 
-config: sample_config.tasktime = {procs: [进程名], interval_s, strict, enabled}
-产物: tasktime_report.txt（实验窗口内首末样本差分）
+架构：**二进制只采样，Python 解析**。
+  start()    解析目标 PID，用 exec_proc 拉起 tasktime，stdout 落到工作目录
+  stop()     只停进程、收回工作目录，不解析
+  finalize() 解析 stdout.log，写 tasktime_report.txt
+
+config: sample_config.tasktime = {
+    procs: [进程名], interval_s, hist, bin, strict, enabled
+}
+目标语义：resolve-once（start 时 pgrep 一次），不支持 follow-restart。
+产物：
+  tasktime/stdout.log    原始采样输出（sample）
+  tasktime_report.txt    CPU/回收/kswapd 汇总（result）
 """
 from __future__ import annotations
 
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from exp_framework.experiment.sampler import Sampler, register_sampler
-from exp_framework import transport
+from exp_framework.utils import device_targets, exec_proc
 
-_TASKTIME_DEV = "/data/local/tmp/tasktime"
-_TASKTIME_OUT = "/data/local/tmp/tasktime_out.txt"
+# 设备端工作目录名；exec_proc 会把它放到 <scratch>/expf/tasktime/ 下
+_DEV_NAME = "tasktime"
+# 本机默认二进制；可用 config.bin 或环境变量 TASKTIME_BIN 覆盖
+_DEFAULT_BIN = "/home/user/workspace/android17/out/bcc_bin/tasktime"
+
+_HIST_RE = re.compile(
+    r"^kswapd (wall|running|runnable) \(nid = (\d+)\) episodes = (\d+)$")
+_TOTAL_RE = re.compile(r"^total = (\d+) us, max = (\d+) us$")
 
 
 @dataclass
@@ -25,44 +43,8 @@ class TasktimeTarget:
     pid: Optional[int] = None
 
 
-def _tasktime_adb(serial: str, cmd: str, timeout_s: int = 30,
-                  retries: int = 3) -> str:
-    last = ""
-    for attempt in range(max(1, retries)):
-        cp = transport.run(serial, cmd, timeout_s=timeout_s)
-        last = (cp.stdout or "") + (cp.stderr or "")
-        if cp.returncode == 0 and last.strip():
-            return last
-        time.sleep(1 + attempt)
-    return last
-
-
-def _tasktime_adb_root(serial: str, cmd: str, timeout_s: int = 30,
-                       retries: int = 3) -> str:
-    """tasktime 用权限命令（root/su 自动）。"""
-    last = ""
-    for attempt in range(max(1, retries)):
-        try:
-            out = transport.shell_root(serial, cmd, timeout_s=timeout_s,
-                                           check=False)
-        except Exception as e:
-            last = str(e)
-            time.sleep(1 + attempt)
-            continue
-        if out.strip():
-            return out
-        last = out
-        time.sleep(1 + attempt)
-    return last
-
-
-def _push_tasktime(serial: str):
-    local = os.environ.get("TASKTIME_BIN", "/home/user/下载/tasktime")
-    if not os.path.exists(local):
-        print(f"[tasktime] local binary not found: {local}", file=sys.stderr)
-        return
-    transport.push(serial, local, _TASKTIME_DEV, timeout_s=60)
-    _tasktime_adb(serial, f"chmod 755 {_TASKTIME_DEV}")
+def _local_bin(cfg: Mapping[str, Any]) -> str:
+    return str(cfg.get("bin") or os.environ.get("TASKTIME_BIN") or _DEFAULT_BIN)
 
 
 def resolve_tasktime_targets(serial: str, proc_names: Sequence[str],
@@ -70,104 +52,170 @@ def resolve_tasktime_targets(serial: str, proc_names: Sequence[str],
                              retries: int = 3) -> List[TasktimeTarget]:
     """把进程名解析成 PID（pgrep -x）。
 
-    strict=True：解析失败抛 RuntimeError 中止实验；strict=False 优雅跳过。
+    语义是 resolve-once：start 时查一次，之后目标退出/重启都不再跟踪。
+    strict=True 解析失败抛 RuntimeError；strict=False 打印诊断后跳过。
     """
-    targets: List[TasktimeTarget] = []
-    for name in proc_names:
-        raw = _tasktime_adb_root(serial, f"pgrep -x {name} | head -1",
-                                 retries=retries)
-        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-        if lines and lines[0].isdigit():
-            targets.append(TasktimeTarget(name=name, pid=int(lines[0])))
-        else:
-            diag: Dict[str, str] = {}
-            for label, cmd in (
-                ("plain", f"pgrep -x {name}"),
-                ("shc", f'sh -c "pgrep -x {name} | head -1"'),
-                ("pidof", f"pidof {name}"),
-            ):
-                diag[label] = f"cmd={cmd!r} -> out={_tasktime_adb_root(serial, cmd, retries=1)!r}"
-            if strict:
-                raise RuntimeError(
-                    f"tasktime target '{name}' not resolvable on device "
-                    f"(raw={raw!r}; diag={diag}); aborting")
-            print(f"[tasktime] resolve {name} failed: raw={raw!r} diag={diag}",
-                  file=sys.stderr)
-            targets.append(TasktimeTarget(name=name, pid=None))
-    return targets
+    # retries 只是保留旧签名；重试/轮询由 device_targets 自己控制
+    _ = retries
+    resolved = device_targets.resolve_names(serial, proc_names, strict=strict)
+    return [TasktimeTarget(name=r.name, pid=r.pid) for r in resolved]
 
 
-def _start_tasktime(serial: str, pids: str):
-    cmd = (f"rm -f {_TASKTIME_OUT}; "
-           f"({_TASKTIME_DEV} -p {pids} 2 0 > {_TASKTIME_OUT} 2>&1 &)")
-    _tasktime_adb_root(serial, cmd)
+def _start_tasktime(serial: str, pids: str, interval_s: int = 2,
+                    hist: bool = True, binary: Optional[str] = None):
+    """拉起 tasktime，返回 exec_proc 句柄（测试可替换）。"""
+    argv = ["-p", pids]
+    if hist:
+        argv.append("-H")
+    argv.append(str(max(1, int(interval_s))))
+    return exec_proc.start("device", serial, _DEV_NAME,
+                           Path(binary or _DEFAULT_BIN), argv)
 
 
-def _finish_tasktime(serial: str,
+def _finish_tasktime(raw: str,
                      targets: Sequence[TasktimeTarget] = ()) -> str:
-    _tasktime_adb_root(serial, f"pkill -f {_TASKTIME_DEV}", timeout_s=15)
-    time.sleep(1)
-    out = _tasktime_adb_root(serial, f"cat {_TASKTIME_OUT} 2>/dev/null",
-                             timeout_s=30)
-    if not out.strip():
+    """把 tasktime 的原始 stdout 解析成报告（纯函数，不碰设备）。"""
+    if not raw.strip():
         return ""
-    blocks = [b for b in out.split("\n\n") if b.strip()]
-    if len(blocks) < 2:
-        return f"tasktime: insufficient samples ({len(blocks)} block(s))\n{out[:2000]}"
-    name_by_pid = {t.pid: t.name for t in targets if t.pid is not None}
-    lines = []
-    pid_first: Dict[str, str] = {}
-    pid_last: Dict[str, str] = {}
-    rec_first: Dict[str, List[str]] = {}
-    rec_last: Dict[str, List[str]] = {}
-    for block in blocks:
-        for ln in block.splitlines():
-            parts = ln.split()
-            if not parts:
-                continue
-            if parts[0].isdigit() and len(parts) >= 2:
-                pid_first.setdefault(parts[0], parts[1])
-                pid_last[parts[0]] = parts[1]
-            elif parts[0] in ("direct", "memcg", "node") and len(parts) >= 5:
-                vals = parts[1:5]
-                rec_first.setdefault(parts[0], vals)
-                rec_last[parts[0]] = vals
 
-    lines.append("tasktime deltas (experiment window, first vs last sample)")
-    lines.append("PID   running_ms_delta   name")
-    for pid in sorted(set(pid_first) | set(pid_last), key=int):
-        fv = float(pid_first.get(pid, "0.0"))
-        lv = float(pid_last.get(pid, "0.0"))
-        name = name_by_pid.get(int(pid), "?")
-        lines.append(f"{pid}   {lv - fv:.3f}   {name}")
-    lines.append("")
-    lines.append("reclaim (system-wide) delta: count  total_ms  avg_us  max_us")
-    for kind in ("direct", "memcg", "node"):
-        fr = rec_first.get(kind)
-        lr = rec_last.get(kind)
-        if fr and lr:
+    name_by_pid = {t.pid: t.name for t in targets if t.pid is not None}
+    pid_first: Dict[str, float] = {}
+    pid_last: Dict[str, float] = {}
+    rec_first: Dict[str, List[float]] = {}
+    rec_last: Dict[str, List[float]] = {}
+    rec_max: Dict[str, float] = {}
+    # (nid, kind) -> [episodes, total_us, max_us]
+    hist: Dict[Tuple[int, str], List[int]] = {}
+
+    lines = raw.splitlines()
+    for i, ln in enumerate(lines):
+        parts = ln.split()
+        if not parts:
+            continue
+        # PID running(ms)：第二列必须能转 float；直方图 bucket 行是
+        # "512 -> 1023 : 3 ..."，parts[1] == "->"，在这里被排除。
+        if parts[0].isdigit() and len(parts) >= 2:
             try:
-                d = [float(lr[i]) - float(fr[i]) for i in range(4)]
-                lines.append(f"{kind:8s} {int(d[0]):>6} {d[1]:>10.3f} "
-                             f"{d[2]:>10.3f} {d[3]:>10.3f}")
-            except (ValueError, IndexError):
-                lines.append(f"{kind}: parse error")
-    return "\n".join(lines)
+                value = float(parts[1])
+            except ValueError:
+                pass
+            else:
+                pid_first.setdefault(parts[0], value)
+                pid_last[parts[0]] = value
+            continue
+        if parts[0] in ("direct", "memcg", "node") and len(parts) >= 5:
+            try:
+                vals = [float(x) for x in parts[1:5]]
+            except ValueError:
+                continue
+            rec_first.setdefault(parts[0], vals)
+            rec_last[parts[0]] = vals
+            rec_max[parts[0]] = max(rec_max.get(parts[0], 0.0), vals[3])
+            continue
+        m = _HIST_RE.match(ln.strip())
+        if m and i + 1 < len(lines):
+            kind, nid, episodes = m.group(1), int(m.group(2)), int(m.group(3))
+            t = _TOTAL_RE.match(lines[i + 1].strip())
+            if not t:
+                continue
+            total_us, max_us = int(t.group(1)), int(t.group(2))
+            slot = hist.setdefault((nid, kind), [0, 0, 0])
+            slot[0] += episodes
+            slot[1] += total_us
+            slot[2] = max(slot[2], max_us)
+
+    if not pid_first and not rec_first and not hist:
+        return ""
+
+    out: List[str] = []
+    out.append("tasktime deltas (experiment window, first vs last sample)")
+    out.append("PID   running_ms_delta   name")
+    for pid in sorted(set(pid_first) | set(pid_last), key=int):
+        delta = pid_last.get(pid, 0.0) - pid_first.get(pid, 0.0)
+        out.append(f"{pid}   {delta:.3f}   {name_by_pid.get(int(pid), '?')}")
+
+    out.append("")
+    out.append("reclaim (system-wide) delta: count  total_ms  avg_us  max_us")
+    for kind in ("direct", "memcg", "node"):
+        fr, lr = rec_first.get(kind), rec_last.get(kind)
+        if fr and lr:
+            count = int(lr[0] - fr[0])
+            total_ms = lr[1] - fr[1]
+            avg_us = total_ms * 1000.0 / count if count > 0 else 0.0
+            out.append(f"{kind:8s} {count:>6} {total_ms:>10.3f} "
+                       f"{avg_us:>10.3f} {rec_max.get(kind, 0.0):>10.3f}")
+
+    if hist:
+        out.append("")
+        out.append("kswapd busy windows (sum over printed intervals)")
+        out.append("kind       nid   episodes   total_ms     avg_ms     max_ms")
+        order = {"wall": 0, "running": 1, "runnable": 2}
+        for (nid, kind) in sorted(hist, key=lambda k: (k[0], order[k[1]])):
+            episodes, total_us, max_us = hist[(nid, kind)]
+            if episodes <= 0:
+                continue
+            total_ms = total_us / 1000.0
+            out.append(f"{kind:10s} {nid:>3d} {episodes:>10d} "
+                       f"{total_ms:>10.3f} {total_ms / episodes:>10.3f} "
+                       f"{max_us / 1000.0:>10.3f}")
+    return "\n".join(out)
 
 
 @register_sampler
 class TasktimeSampler(Sampler):
+    description = ("设备端进程 CPU 时间 + kswapd wall/running/runnable 分布"
+                   "（tasktime 二进制只采样，Python 解析）")
     name = config_key = "tasktime"
-    requires_os = ("android",)          # 推送的是 Android 上的预编译二进制
-    outputs = {"tasktime_report.txt": "result"}
+    requires_os = ("android",)
+    outputs = {
+        "tasktime_report.txt": "result",
+        "tasktime/*": "sample",
+    }
     order = 10
+
+    params = {
+        "procs": {
+            "type": "array",
+            "items": {"type": "string"},
+            "default": [],
+            "description": "按进程名跟踪（pgrep -x，start 时解析一次；不会跟随重启）",
+        },
+        "interval_s": {
+            "type": "integer",
+            "default": 2,
+            "description": "tasktime 打印间隔（秒）",
+        },
+        "hist": {
+            "type": "boolean",
+            "default": True,
+            "description": "打印 kswapd wall/running/runnable 直方图（-H）",
+        },
+        "bin": {
+            "type": "string",
+            "default": _DEFAULT_BIN,
+            "description": "本机 tasktime 二进制路径；运行时会 push 到设备",
+        },
+        "strict": {
+            "type": "boolean",
+            "default": True,
+            "description": "目标解析失败时中止（false = 跳过并继续）",
+        },
+    }
 
     def __init__(self, sess):
         super().__init__(sess)
         self.targets: List[TasktimeTarget] = []
+        self.handle = None
+        self._raw_text = ""
 
     def _procs(self) -> List[str]:
         return [p.strip() for p in (self.cfg.get("procs") or []) if p]
+
+    def _interval_s(self) -> int:
+        try:
+            return max(1, int(self.cfg.get("interval_s") or 2))
+        except (TypeError, ValueError):
+            return 2
 
     def applies(self) -> bool:
         if not self.selected():
@@ -180,48 +228,78 @@ class TasktimeSampler(Sampler):
 
     def start(self) -> None:
         serial = self.sess.serial
-        # 预校验（设备准备之后、采样启动前，快速失败）
         targets = resolve_tasktime_targets(
             serial, self._procs(), strict=bool(self.cfg.get("strict", True)))
         print(f"[{serial}] tasktime targets: "
               + ", ".join(f"{t.name}={t.pid}" for t in targets),
               file=sys.stderr)
+        self.targets = targets
+
         present = [t for t in targets if t.pid is not None]
         absent = [t.name for t in targets if t.pid is None]
         if absent:
             print(f"[{serial}] tasktime: absent (skipped): {', '.join(absent)}",
                   file=sys.stderr)
-        if present:
-            _push_tasktime(serial)
-            _start_tasktime(serial, ",".join(str(t.pid) for t in present))
-            print(f"[{serial}] tasktime started: "
-                  f"{', '.join(f'{t.name}({t.pid})' for t in present)}",
-                  file=sys.stderr)
-        else:
+        if not present:
             print(f"[{serial}] tasktime: no traceable targets, sampler disabled",
                   file=sys.stderr)
-        self.targets = targets
+            return
+
+        pids = ",".join(str(t.pid) for t in present)
+        self.handle = _start_tasktime(
+            serial, pids,
+            interval_s=self._interval_s(),
+            hist=bool(self.cfg.get("hist", True)),
+            binary=_local_bin(self.cfg),
+        )
+        if self.handle is not None:
+            time.sleep(1)
+            if not exec_proc.is_alive(self.handle):
+                code = exec_proc.read_exit_code(self.handle)
+                log = exec_proc.collect(self.handle, self.sess.out_dir)
+                raise RuntimeError(
+                    f"tasktime 启动后立即退出 (exit_code={code})，"
+                    f"日志已收回 {self.sess.out_dir / _DEV_NAME}"
+                    f"（{', '.join(log) or '空'}）")
+        print(f"[{serial}] tasktime started: "
+              f"{', '.join(f'{t.name}({t.pid})' for t in present)}",
+              file=sys.stderr)
 
     def stop(self) -> None:
+        """只停进程 + 收原始输出；解析放到 finalize。"""
+        self._raw_text = ""
+        if self.handle is None:
+            return
+        interval = self._interval_s()
+        exec_proc.stop(self.handle, "INT",
+                       timeout_s=max(15.0, float(interval) + 5.0))
+        files = exec_proc.collect(self.handle, self.sess.out_dir)
+        raw_path = self.sess.out_dir / _DEV_NAME / "stdout.log"
+        if raw_path.exists():
+            self._raw_text = raw_path.read_text(encoding="utf-8",
+                                                errors="replace")
+        print(f"[{self.sess.serial}] tasktime stopped; raw at "
+              f"{self.sess.out_dir / _DEV_NAME} ({len(files)} files)",
+              file=sys.stderr)
+
+    def finalize(self) -> None:
+        """所有采样器停完后解析，不拉长采集窗口。"""
         if not self.targets:
             return
-        report = _finish_tasktime(self.sess.serial, self.targets)
-        if report:
-            path = self.sess.out_dir / "tasktime_report.txt"
-            path.write_text(report + "\n", encoding="utf-8")
-            print(f"[{self.sess.serial}] tasktime deltas saved to {path}",
-                  file=sys.stderr)
+        report = _finish_tasktime(self._raw_text, self.targets)
+        if not report:
+            print(f"[{self.sess.serial}] tasktime: no parsable output "
+                  f"(raw={self.sess.out_dir / _DEV_NAME})", file=sys.stderr)
+            return
+        path = self.sess.out_dir / "tasktime_report.txt"
+        path.write_text(report + "\n", encoding="utf-8")
+        print(f"[{self.sess.serial}] tasktime report saved to {path}",
+              file=sys.stderr)
 
     @classmethod
     def cleanup_remote(cls, serial: str) -> None:
-        transport.shell_root(serial, "pkill -x tasktime 2>/dev/null; true",
-                                 timeout_s=5, check=False)
+        exec_proc.cleanup("device", serial, _DEV_NAME)
 
     @classmethod
     def residuals(cls, serial: str) -> List[str]:
-        cnt = transport.shell_root(
-            serial, "ps -A | grep '[t]asktime' | wc -l", timeout_s=5,
-            check=False).strip()
-        if cnt.isdigit() and int(cnt) > 0:
-            return [f"tasktime 残留 ({cnt})"]
-        return []
+        return exec_proc.residuals("device", serial, _DEV_NAME)
