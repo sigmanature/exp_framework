@@ -18,7 +18,7 @@ def make_args():
         serial="S", platform="pixel", bench_rounds=2, size_mb=50, seed=7,
         bench_src=gen.DEFAULT_BENCH_SRC, bench_out=gen.DEFAULT_BENCH_OUT,
         bench_remote="/data/local/tmp/bench", pin_cpu="80",
-        framework_stop=True, thp_defrag="",
+        framework_stop=True, swapin=False, thp_defrag="",
         disksize=8589934592, restart_each=False,
         lock_freq_little=1803000, lock_freq_mid=2253000,
         lock_freq_big=2802000)
@@ -55,6 +55,18 @@ class MatrixConfigTest(unittest.TestCase):
         self.assertEqual(nodes["mthp_16k"], "[always]")
         self.assertEqual(cfg["config"]["backend"]["config"]["mode"],
                          "16k_no_bypass")
+
+    def test_swapin_is_written_into_backend_config(self):
+        args = make_args()
+        args.swapin = True
+        cfg = gen.build_config(args, algorithm="lzo", mode="4k",
+                               pattern="period2k", exp_name="x", index=1)
+        backend = cfg["config"]["backend"]["config"]
+        self.assertIs(backend["swapin"], True)
+        self.assertIs(gen.build_config(
+            make_args(), algorithm="lzo", mode="4k", pattern="period2k",
+            exp_name="y", index=2)["config"]["backend"]["config"]["swapin"],
+            False)
 
     def test_4k_mode_uses_4k_thp(self):
         cfg = gen.build_config(make_args(), algorithm="lzo", mode="4k",

@@ -163,7 +163,11 @@ class FrameworkStopTest(unittest.TestCase):
         self.assertEqual(
             tsv.splitlines()[0],
             "group round pattern size_mb write_s pageout_s orig_delta "
-            "compr_delta huge_delta same_delta zram_alg bypass thp16k")
+            "compr_delta huge_delta same_delta zram_alg bypass thp16k "
+            "swapin_s swapin_minflt swapin_majflt swap_before_kb "
+            "swap_after_kb rss_before_kb rss_after_kb mp_read_delta "
+            "mp_read_partial_delta mp_failed_reads_delta "
+            "swapin_zram_mem swapin_chk")
         self.assertIn(
             "16k_singlepage 1 period2k 100 0.01 0.20 100 40 0 0 "
             "lzo-rle 1 always", tsv)
@@ -171,6 +175,62 @@ class FrameworkStopTest(unittest.TestCase):
             "16k_singlepage 3 period2k 100 0.03 0.22 102 42 2 0 "
             "lzo-rle 1 always", tsv)
         self.assertFalse(any(c.startswith("awk ") for c in self.dev.cmds))
+
+    def test_swapin_adds_flag_and_records_columns(self):
+        self.exp.group = "16k_singlepage"
+        self.exp.bench_rounds = 1
+        self.exp.pin_cpu = "80"
+        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
+        self.exp.swapin = True
+        self.dev.bench_output = (
+            "round 0 fill=0.10 pageout=0.50 orig_delta=25600 "
+            "compr_delta=12000 huge_delta=0 same_delta=0 "
+            "mp_write_delta=0 mp_write_partial_delta=0 "
+            "mp_failed_writes_delta=0 swapin=0.30 swapin_minflt=12 "
+            "swapin_majflt=6400 swap_before_kb=102000 "
+            "swap_after_kb=4 rss_before_kb=500 rss_after_kb=103000 "
+            "mp_read_delta=6400 mp_read_partial_delta=0 "
+            "mp_failed_reads_delta=0 swapin_zram_mem=0 "
+            "swapin_zs_obj=0 swapin_chk=0x1234\n")
+        meta = self.exp.run()
+        self.assertEqual(
+            self.dev.bench_cmds,
+            ["taskset 80 /data/local/tmp/madvise_pagout_bench --rounds 1 "
+             "--size-mb 100 --pattern period2k --swapin"])
+        self.assertIs(meta["swapin"], True)
+        lines = (self.exp.work_dir / "16k_singlepage.tsv").read_text(
+        ).splitlines()
+        rec = dict(zip(lines[0].split(), lines[1].split()))
+        self.assertEqual(rec["swapin_s"], "0.30")
+        self.assertEqual(rec["swapin_majflt"], "6400")
+        self.assertEqual(rec["swap_before_kb"], "102000")
+        self.assertEqual(rec["swap_after_kb"], "4")
+        self.assertEqual(rec["swapin_chk"], "0x1234")
+        env = (self.exp.work_dir / "16k_singlepage_env.txt").read_text()
+        self.assertIn("swapin: True", env)
+
+    def test_swapin_fails_when_pageout_did_not_swap(self):
+        self.exp.group = "16k_singlepage"
+        self.exp.bench_rounds = 1
+        self.exp.pin_cpu = "80"
+        self.exp.bench_remote = "/data/local/tmp/madvise_pagout_bench"
+        self.exp.swapin = True
+        self.dev.bench_output = (
+            "round 0 fill=0.10 pageout=0.00 orig_delta=0 "
+            "compr_delta=0 huge_delta=0 same_delta=0 mp_write_delta=0 "
+            "mp_write_partial_delta=0 mp_failed_writes_delta=0 "
+            "swapin=0.05 swapin_minflt=0 swapin_majflt=0 "
+            "swap_before_kb=0 swap_after_kb=0 rss_before_kb=103000 "
+            "rss_after_kb=103000 mp_read_delta=0 "
+            "mp_read_partial_delta=0 mp_failed_reads_delta=0 "
+            "swapin_zram_mem=0 swapin_zs_obj=0 swapin_chk=0x1\n")
+        with self.assertRaises(RuntimeError) as ctx:
+            self.exp.run()
+        self.assertIn("swap_before_kb=0", str(ctx.exception))
+
+    def test_swapin_must_be_boolean(self):
+        with self.assertRaises(RuntimeError):
+            self._prepare(swapin="yes")
 
     def test_run_injects_pid_file_and_start_delay_wrapper(self):
         self.exp.group = "16k_singlepage"

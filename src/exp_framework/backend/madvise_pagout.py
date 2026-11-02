@@ -20,6 +20,12 @@ run() 一次调用 `bench --rounds N`，N 是 backend_config["bench_rounds"]；
 复用 bench 自己的轮间 `MADV_DONTNEED` 清理。顶层框架 rounds 必须为 1，
 不允许框架层多轮（否则每轮会 stop/start framework，污染 micro-bench）。
 
+可选 `backend_config["swapin"] = true`：pageout 之后、轮间 MADV_DONTNEED
+之前读一遍区域，把页从 zram 换回并计时（--swapin）。必须插在 DONTNEED
+之前：DONTNEED 会 zap swap entry 并释放 swap slot，之后再访问只会拿到
+零页，换不回来。开启后 TSV 追加 swapin_s/swapin_majflt/swap_before_kb 等
+列，swap_before_kb 用来确认 pageout 真的把页都换出去了。
+
 可选 `backend_config["framework_stop"] = true`：prepare 末尾执行 init 的
 `stop`（停 Android framework），回读 system_server 消失后才进入测试。
 本后端**不恢复** framework：cleanup 只打印手动 start 命令，连续多个
@@ -81,6 +87,7 @@ _FW_POLL_S = 0.5
 
 @register("madvise_pagout")
 class MadvisePagout(Experiment):
+    description = "MADV_PAGEOUT 微基准：压缩粒度 × 算法 × 数据 pattern"
     requires_os = ("android",)
 
     def _cfg(self, key: str, default=None):
@@ -105,6 +112,7 @@ class MadvisePagout(Experiment):
         self.pattern = self._resolve_pattern()
         self.size_mb = self._resolve_size_mb()
         self.seed = self._resolve_seed()
+        self.swapin = self._resolve_bool("swapin", False)
         framework_stop = self._framework_stop_enabled()
         framework_rounds = int(self.global_config.get("rounds", 1) or 1)
         if framework_rounds != 1:
@@ -164,6 +172,7 @@ class MadvisePagout(Experiment):
         print(f"[{self.serial}] group={group} mode={self.mode} "
               f"pattern={self.pattern} size_mb={self.size_mb} "
               f"bench_file={self.bench_file or '-'} seed={self.seed} "
+              f"swapin={self.swapin} "
               f"framework_rounds=1 bench_rounds={self.bench_rounds} "
               f"pin={self.pin_cpu} baseline_mp={baseline}", file=sys.stderr)
 
@@ -174,6 +183,7 @@ class MadvisePagout(Experiment):
                 "pattern": self.pattern, "size_mb": self.size_mb,
                 "bench_file": self.bench_file,
                 "seed": self.seed,
+                "swapin": self.swapin,
                 "framework_rounds": 1,
                 "bench_rounds": self.bench_rounds,
                 "pin_cpu": self.pin_cpu,
@@ -257,16 +267,24 @@ class MadvisePagout(Experiment):
         (self.work_dir / f"{self.group}_env.txt").write_text(
             f"mode: {self.mode}\npattern: {self.pattern}\n"
             f"size_mb: {self.size_mb}\nseed: {self.seed}\n"
+            f"swapin: {self.swapin}\n"
             f"bench_file: {self.bench_file or '-'}\n"
             f"zram_alg: {env['zram_alg']}\n"
             f"multi_pages_bypass: {env['bypass']}\n"
             f"thp16k: {env['thp16k']}\n", encoding="utf-8")
 
         tsv = self.work_dir / f"{self.group}.tsv"
+        swapin_cols = (
+            "swapin_s", "swapin_minflt", "swapin_majflt",
+            "swap_before_kb", "swap_after_kb",
+            "rss_before_kb", "rss_after_kb",
+            "mp_read_delta", "mp_read_partial_delta",
+            "mp_failed_reads_delta", "swapin_zram_mem", "swapin_chk")
         with tsv.open("w", encoding="utf-8") as f:
             f.write("group round pattern size_mb write_s pageout_s "
                     "orig_delta compr_delta huge_delta same_delta "
-                    "zram_alg bypass thp16k\n")
+                    "zram_alg bypass thp16k "
+                    + " ".join(swapin_cols) + "\n")
 
         if self.stop_event.is_set():
             print(f"[{self.serial}] stop requested before bench, skip",
@@ -308,7 +326,8 @@ class MadvisePagout(Experiment):
                         f"{row['compr_delta']} {row['huge_delta']} "
                         f"{row['same_delta']} "
                         f"{env['zram_alg']} {env['bypass']} "
-                        f"{env['thp16k']}\n")
+                        f"{env['thp16k']} "
+                        + " ".join(row[k] for k in swapin_cols) + "\n")
 
         same_sum = 0
         for row in rows:
@@ -321,6 +340,31 @@ class MadvisePagout(Experiment):
                   f"same-filled 快路径 same_delta={same_sum} pages；"
                   f"这部分没有走压缩算法",
                   file=sys.stderr)
+
+        if self.swapin:
+            zero, left = [], []
+            for row in rows:
+                try:
+                    sb = int(row["swap_before_kb"])
+                    sa = int(row["swap_after_kb"])
+                except (TypeError, ValueError):
+                    continue
+                if sb == 0:
+                    zero.append(row["round"])
+                elif sa > max(4096, sb // 20):
+                    left.append(f"r{row['round']} after={sa}KB")
+            if zero and len(zero) == len(rows):
+                raise RuntimeError(
+                    "swapin=on 但所有轮次 swap_before_kb=0：MADV_PAGEOUT "
+                    "没有把页换出（swap 未开或空间不足？），"
+                    "换入阶段测到的是内存读而不是 zram 换入")
+            if zero:
+                print(f"[{self.serial}] WARN: swap_before_kb=0 的轮次 "
+                      f"{','.join(zero)}；这几轮 pageout 未换出，"
+                      f"swapin 数据不可用", file=sys.stderr)
+            if left:
+                print(f"[{self.serial}] WARN: swapin 后仍有 swap entry "
+                      f"残留：{' '.join(left)}", file=sys.stderr)
 
         rounds_done = len(rows)
         if rounds_done != self.bench_rounds:
@@ -337,6 +381,7 @@ class MadvisePagout(Experiment):
                 "tsv": str(tsv),
                 "mode": self.mode, "pattern": self.pattern,
                 "size_mb": self.size_mb, "seed": self.seed,
+                "swapin": self.swapin,
                 "bench_file": self.bench_file,
                 "zram_env": env,
                 **zs_fields}
@@ -362,6 +407,8 @@ class MadvisePagout(Experiment):
             self.size_mb = self._resolve_size_mb()
         if not hasattr(self, "seed"):
             self.seed = self._resolve_seed()
+        if not hasattr(self, "swapin"):
+            self.swapin = self._resolve_bool("swapin", False)
         if not hasattr(self, "bench_rounds"):
             self.bench_rounds = int(getattr(
                 self, "rounds",
@@ -479,6 +526,8 @@ class MadvisePagout(Experiment):
                     f"--size-mb {self.size_mb} --pattern {self.pattern}")
             if self.seed is not None:
                 base += f" --seed {self.seed}"
+        if getattr(self, "swapin", False):
+            base += " --swapin"
         pid_file = getattr(self, "bench_pid_file", "")
         delay = float(getattr(self, "bench_start_delay_s", 0) or 0)
         if not pid_file and delay <= 0:
@@ -645,6 +694,20 @@ class MadvisePagout(Experiment):
                 "zs_class_rounding_delta":
                     vals.get("zs_class_rounding_delta", "-1"),
                 "zs_obj_delta": vals.get("zs_obj_delta", "-1"),
+                "swapin_s": vals.get("swapin", "-1"),
+                "swapin_minflt": vals.get("swapin_minflt", "-1"),
+                "swapin_majflt": vals.get("swapin_majflt", "-1"),
+                "swap_before_kb": vals.get("swap_before_kb", "-1"),
+                "swap_after_kb": vals.get("swap_after_kb", "-1"),
+                "rss_before_kb": vals.get("rss_before_kb", "-1"),
+                "rss_after_kb": vals.get("rss_after_kb", "-1"),
+                "mp_read_delta": vals.get("mp_read_delta", "-1"),
+                "mp_read_partial_delta":
+                    vals.get("mp_read_partial_delta", "-1"),
+                "mp_failed_reads_delta":
+                    vals.get("mp_failed_reads_delta", "-1"),
+                "swapin_zram_mem": vals.get("swapin_zram_mem", "-1"),
+                "swapin_chk": vals.get("swapin_chk", "-1"),
             })
         return rows
 

@@ -72,6 +72,7 @@ def build_config(args, *, algorithm: str, mode: str, pattern: str,
         "bench_remote": args.bench_remote,
         "pin_cpu": args.pin_cpu,
         "framework_stop": args.framework_stop,
+        "swapin": args.swapin,
         "lock_freq": {
             "little": args.lock_freq_little,
             "mid": args.lock_freq_mid,
@@ -163,6 +164,10 @@ def main() -> int:
     ap.add_argument("--framework-stop", action=argparse.BooleanOptionalAction,
                     default=True,
                     help="stop Android framework before bench; never auto-start")
+    ap.add_argument("--swapin", action=argparse.BooleanOptionalAction,
+                    default=False,
+                    help="pageout 后读回区域测 swapin（zram slot 必须保留到"
+                         "读回之后；bench 会在轮间 DONTNEED 前完成）")
     ap.add_argument("--bench-src", default=DEFAULT_BENCH_SRC)
     ap.add_argument("--bench-out", default=DEFAULT_BENCH_OUT)
     ap.add_argument("--bench-remote",
@@ -206,6 +211,7 @@ def main() -> int:
         framework_commit = ""
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    swap_tag = "_swapin" if args.swapin else ""
     cells = []
     index = 0
     bench_files = args.bench_file or [""]
@@ -219,8 +225,8 @@ def main() -> int:
                                            .removesuffix(".pages"))
                                   if bench_file else "")
                     exp_name = (f"madvise_{sanitize(algorithm)}_{mode}_"
-                                f"{pattern}_{args.bench_rounds}r_{ts}_"
-                                f"{index:02d}")
+                                f"{pattern}_{args.bench_rounds}r{swap_tag}_"
+                                f"{ts}_{index:02d}")
                     if corpus_tag:
                         exp_name += f"_{corpus_tag}"
                     cfg = build_config(
@@ -228,7 +234,7 @@ def main() -> int:
                         exp_name=exp_name, index=index,
                         bench_file=bench_file)
                     name = (f"{index:02d}_{sanitize(algorithm)}_{mode}_"
-                            f"{pattern}")
+                            f"{pattern}{swap_tag}")
                     if corpus_tag:
                         name += f"_{corpus_tag}"
                     path = cfg_dir / f"{name}.json"
@@ -265,6 +271,7 @@ def main() -> int:
             "bench_rounds": args.bench_rounds,
             "size_mb": args.size_mb,
             "seed": args.seed,
+            "swapin": args.swapin,
         },
         "cells": cells,
         "notes": [
@@ -275,6 +282,9 @@ def main() -> int:
             "framework is stopped once and never auto-started",
             "period2k: 2KB random block repeated; same pattern for 4k and 16k",
             "each cell resets zram; algorithm is written before disksize",
+            "swapin=on: read back between MADV_PAGEOUT and the round-end "
+            "MADV_DONTNEED; DONTNEED frees the swap slots so the read must "
+            "come first",
         ],
     }
     manifest_path = out_dir / "matrix_manifest.json"
