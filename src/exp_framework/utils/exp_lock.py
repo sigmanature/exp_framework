@@ -510,7 +510,8 @@ def exp_lock_iter_runs(platform: Optional[str] = None,
             row["platform"] = e_platform
             row["device"] = e_device
             rows.append(row)
-    rows.sort(key=lambda r: (r["platform"], r["device"],
+    rows.sort(key=lambda r: (r.get("platform") or "",
+                             r.get("device") or "",
                              r.get("submitted_at") or ""))
     return rows
 
