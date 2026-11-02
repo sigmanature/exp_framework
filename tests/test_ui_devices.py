@@ -123,9 +123,13 @@ class PlatformHintTest(unittest.TestCase):
         self.assertEqual(dl.platform_hint("SER", "adb", product="aosp_cf_x86_64_phone"),
                          ("cvd", "product"))
 
-    def test_a_xiaomi_product_is_unknown_and_is_not_forced_into_pixel(self):
-        self.assertEqual(dl.platform_hint("403f5533", "adb", product="unknown_board"), ("", "product"))
-        self.assertEqual(dl.platform_hint("d9d5f9e1", "adb", product="private_device"), ("", "product"))
+    def test_declared_xiaomi_product_maps_to_its_platform(self):
+        self.assertEqual(dl.platform_hint("d9d5f9e1", "adb", product="private_device"),
+                         ("private_device", "product"))
+
+    def test_undeclared_xiaomi_product_is_unknown(self):
+        self.assertEqual(dl.platform_hint("403f5533", "adb", product="unknown_board"),
+                         ("", "product"))
 
     def test_without_product_only_loopback_or_history_can_decide(self):
         self.assertEqual(dl.platform_hint("127.0.0.1:16533", "adb"), ("cvd", "loopback"))

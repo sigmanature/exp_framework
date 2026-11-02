@@ -66,21 +66,9 @@ def platform_transports(platform: str) -> Tuple[str, ...]:
 
 
 def platform_for_product(product: str) -> str:
-    """`adb devices -l` 的 product（设备代号）→ 平台。没声明/没匹配返回空。
-
-    平台自己声明 `device_products`（pixel 是 oriole/raven/…，cvd 是 cvd/…）；
-    UI 只做查表，不拿 model/序列号猜。
-    """
-    p = str(product or "").strip().lower()
-    if not p:
-        return ""
-    platforms, _ = _registries()
-    matched = []
-    for name, cls in platforms.items():
-        products = {str(x).strip().lower() for x in getattr(cls, "device_products", ())}
-        if p in products:
-            matched.append(name)
-    return matched[0] if len(matched) == 1 else ""      # 多个平台抢同一个 product = 判不了
+    """`adb devices -l` 的 product → 平台；实现与 CLI 共用 device_platform。"""
+    from exp_framework.device_platform import platform_for_product as _infer
+    return _infer(product)
 
 
 def default_transport(platform: str) -> Optional[str]:

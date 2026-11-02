@@ -58,9 +58,14 @@ class Base(unittest.TestCase):
         lockmod.LOCK_FILE = self.tmp / "run_cursor.json.lock"
         lockmod.HISTORY_FILE = self.tmp / "hist.json"
         # 入口会按配置创建并绑定传输；不依赖本机装了 adb（传输自身的可用性检查在 test_transport_*.py 里测）
-        patcher = mock.patch("exp_framework.transport.adb.AdbTransport.ensure_available")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for target, kwargs in (
+                ("exp_framework.transport.adb.AdbTransport.ensure_available", {}),
+                # 单测不连真机：默认推断为空，需要推断的用例自己再 patch
+                ("exp_framework.device_platform.infer_platform",
+                 {"return_value": ("", "")})):
+            patcher = mock.patch(target, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def write(self, cfg, name="c.json"):
         p = self.tmp / name
@@ -564,6 +569,30 @@ class EnqueueConfigRefactorTest(Base):
         self.assertTrue(exp_id.startswith("t_"))
         self.assertTrue(run_dir.endswith(exp_id))
         ens.assert_called_once()
+
+    def test_enqueue_fills_missing_platform_from_device_product(self):
+        cfg = _cfg()
+        del cfg["config"]["exp_ctx"]["platform"]
+        cfg["config"]["platform"] = {}
+        with mock.patch("exp_framework.device_platform.infer_platform",
+                        return_value=("private_device", "product")), \
+                mock.patch("exp_framework.cli._ensure"), \
+                mock.patch.object(cli, "SPEC_ROOT", self.tmp / "specs"):
+            rc, exp_id, _ = cli.enqueue_config(cfg, S, ensure=True)
+        self.assertEqual(rc, 0)
+        self.assertTrue(exp_id.startswith("t_"))
+        rows = lockmod.exp_lock_iter_runs(device=S)
+        self.assertEqual({r["platform"] for r in rows}, {"private_device"})
+
+    def test_enqueue_rejects_platform_mismatch(self):
+        err = io.StringIO()
+        with mock.patch("exp_framework.device_platform.infer_platform",
+                        return_value=("private_device", "product")), \
+                mock.patch.object(cli, "SPEC_ROOT", self.tmp / "specs"), \
+                contextlib.redirect_stderr(err):
+            rc, exp_id, _ = cli.enqueue_config(_cfg(), S, ensure=False)
+        self.assertEqual((rc, exp_id), (2, None))
+        self.assertIn("不匹配", err.getvalue())
 
     def test_invalid_returns_2_none_none(self):
         self.assertEqual(cli.enqueue_config({"config": {}}, S), (2, None, None))

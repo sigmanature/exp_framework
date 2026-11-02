@@ -31,9 +31,13 @@
 - **灰圈 / 历史**：`~/.worklog/run_cursor.json` 与 `run_cursor_history.json` 里用过的设备标识。
 
 平台识别看 `product`（设备代号），不看序列号或 model：每个平台用 `device_products` 声明自己的 product，
-`pixel` 声明 `oriole/raven/…`，`cvd` 声明 `cvd/aosp_cf_x86_64_phone/…`。在线设备按
-`adb devices -l` 的 product 查表；离线设备用历史里的平台。**不在任何平台声明里的 product（例如小米 `unknown_board`、
-`private_device`）就是 unknown**：列表里保留、不自动切平台、入队也不拦，由用户自己负责。
+`pixel` 声明 `oriole/raven/…`，`cvd` 声明 `cvd/aosp_cf_x86_64_phone/…`，`private_device` 声明 `private_device`。
+在线设备按 `adb devices -l` 的 product 查表；离线设备用历史里的平台。**不在任何平台声明里的 product（例如小米 `unknown_board`）
+就是 unknown**：列表里保留、不自动切平台、入队也不拦，由用户自己负责。
+
+CLI 和 UI 共用这份推断：`expf devices` 直接列出在线设备与推断结果；`status/peek/log/wait-free` 不给
+`--platform` 时先按 product 推断、再退回队列历史；`enqueue/check/apply/sample/run` 会先按 `--serial` 推断，
+配置里没写平台就补上，写了但与设备冲突就拒绝（避免把 Pixel 的节点写到别的机器）。
 
 切换平台时，确定属于别的平台的设备会被换掉/清空；点选设备或手输回车时，能判断平台就跟着切，判不了只提示。
 SSH 没有设备枚举，灰圈只表示历史用过，连通性请点「测试连接」。

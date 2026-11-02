@@ -39,14 +39,27 @@ def _err(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-def load_and_validate(path: str) -> Tuple[Optional[Dict[str, Any]], int]:
-    """读取并校验配置；失败打印原因并返回 (None, 2)。"""
+def load_and_validate(path: str, serial: Optional[str] = None,
+                      infer: bool = True) -> Tuple[Optional[Dict[str, Any]], int]:
+    """读取并校验配置；失败打印原因并返回 (None, 2)。
+
+    infer=True（在线命令）时先用 `adb devices -l` 的 product 推断平台：
+    配置没写平台就补上，写了但与设备不一致就拒绝。离线 `validate` 传 False。
+    """
     from exp_framework.experiment.validation import ConfigError, validate_config
     try:
         cfg = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         _err(f"读取配置失败 {path}: {exc}")
         return None, 2
+    if infer:
+        from exp_framework.device_platform import apply_device_platform
+        target = serial or ((cfg.get("config") or {}).get("exp_ctx") or {}).get("serial")
+        if target:
+            err = apply_device_platform(cfg, target)
+            if err:
+                _err(f"配置与设备平台不匹配: {err}")
+                return None, 2
     try:
         validate_config(cfg)
     except ConfigError as exc:
@@ -134,7 +147,7 @@ def describe(cfg: Dict[str, Any]) -> List[str]:
 
 
 def run_validate(path: str) -> int:
-    cfg, rc = load_and_validate(path)
+    cfg, rc = load_and_validate(path, infer=False)
     if cfg is None:
         return rc
     print(f"OK  {path}（config_version {cfg['config_version']}，形状校验通过；未连设备、未入队）")
@@ -192,7 +205,7 @@ def _print_results(title: str, results: Sequence[Dict[str, Any]]) -> Tuple[int, 
 # ============================================================ check
 
 def run_check(path: str, serial: Optional[str]) -> int:
-    cfg, rc = load_and_validate(path)
+    cfg, rc = load_and_validate(path, serial)
     if cfg is None:
         return rc
     serial = _serial_of(cfg, serial)
@@ -321,7 +334,7 @@ def _check_samplers(cfg: Dict[str, Any], serial: str) -> Tuple[int, int]:
 # ============================================================ apply
 
 def run_apply(path: str, serial: Optional[str], boot_params: bool = False) -> int:
-    cfg, rc = load_and_validate(path)
+    cfg, rc = load_and_validate(path, serial)
     if cfg is None:
         return rc
     serial = _serial_of(cfg, serial)
@@ -410,7 +423,7 @@ def _find_run(exp_id: str) -> Optional[Dict[str, Any]]:
 
 def run_sample(path: str, serial: Optional[str], duration_s: Optional[float],
                poll_s: float = 1.0, _sleep=time.sleep) -> int:
-    cfg, rc = load_and_validate(path)
+    cfg, rc = load_and_validate(path, serial)
     if cfg is None:
         return rc
     serial = _serial_of(cfg, serial)
@@ -694,7 +707,7 @@ def run_run(path: str, serial: Optional[str], out_base: Optional[str] = None,
             exp_name: Optional[str] = None, delay: Optional[str] = None,
             poll_s: float = 1.0, _sleep=time.sleep, _clock=time.monotonic) -> int:
     """入队并前台跟随：设备忙就排在后面，日志实时转到前台并一直保存在 <run_dir>/runner.log。"""
-    cfg, rc = load_and_validate(path)
+    cfg, rc = load_and_validate(path, serial)
     if cfg is None:
         return rc
     serial = _serial_of(cfg, serial)

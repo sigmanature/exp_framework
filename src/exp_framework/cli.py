@@ -122,6 +122,11 @@ def enqueue_config(cfg: Dict[str, Any], serial: str, *, exp_name: Optional[str] 
 
     `expf enqueue` 与 `expf sample` 共用，行为（含输出）完全一致。"""
     from exp_framework.experiment.validation import ConfigError, validate_config
+    from exp_framework.device_platform import apply_device_platform
+    err = apply_device_platform(cfg, serial)
+    if err:
+        print(f"配置与设备平台不匹配: {err}", file=sys.stderr)
+        return 2, None, None
     try:
         validate_config(cfg)
     except ConfigError as exc:
@@ -194,10 +199,53 @@ def _ensure() -> None:
     ensure_scheduler()
 
 
+def _resolve_platform(serial: str, explicit: Optional[str]) -> Optional[str]:
+    """显式 --platform > 设备 product 推断 > 队列历史里唯一出现过的平台。"""
+    from exp_framework.device_platform import platform_for_serial
+    platform = platform_for_serial(serial, explicit)
+    if not platform:
+        print(f"无法从设备 {serial} 推断平台（product 未声明或设备不在线），"
+              f"请加 --platform", file=sys.stderr)
+    return platform
+
+
+def cmd_devices(args) -> int:
+    """只读：列出 `adb devices -l`，并按 product 推断平台。"""
+    from exp_framework.device_platform import adb_device_infos, platform_for_product
+    try:
+        infos = adb_device_infos()
+    except Exception as exc:
+        print(f"adb devices -l 失败: {exc}", file=sys.stderr)
+        return 2
+    rows = []
+    for info in infos:
+        product = str(info.get("product") or "")
+        rows.append({**info, "platform": platform_for_product(product) or "unknown"})
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        return 0
+    if not rows:
+        print("(没有在线设备)")
+        return 0
+    headers = ["SERIAL", "STATE", "PRODUCT", "MODEL", "PLATFORM"]
+    table = [[str(r.get(k) or "-") for k in
+              ("serial", "state", "product", "model", "platform")] for r in rows]
+    widths = [max(len(h), *(len(row[i]) for row in table))
+              for i, h in enumerate(headers)]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    for row in table:
+        print(fmt.format(*row))
+    return 0
+
+
 def cmd_status(args) -> int:
     """--serial 给了 → 单设备；不给 → 全局（遍历所有队列，每行一个设备）。"""
     if args.serial:
-        text_lines = [exp_lock_status(args.platform or "pixel", args.serial)]
+        platform = _resolve_platform(args.serial, args.platform)
+        if not platform:
+            return 2
+        text_lines = [exp_lock_status(platform, args.serial)]
     else:
         text_lines = exp_lock_status_all(args.platform) or ["(全部空闲/无历史)"]
     if args.json:
@@ -361,7 +409,9 @@ def _peek_payload(item, platform: Optional[str], device: Optional[str],
 def cmd_peek(args) -> int:
     """队首信息 + runner.log 尾部（单个 --serial 或全局每设备队首）。"""
     if args.serial:
-        platform = args.platform or "pixel"
+        platform = _resolve_platform(args.serial, args.platform)
+        if not platform:
+            return 2
         item = exp_lock_peek(platform, args.serial)
         payload, log, log_exp, tail = _peek_payload(
             item, platform, args.serial, args.lines, args.no_log)
@@ -409,11 +459,14 @@ def cmd_peek(args) -> int:
 
 def cmd_log(args) -> int:
     """查看某个 run 的 runner.log（默认当前 running，其次队首 queued）。"""
-    platform = args.platform or "pixel"
     if args.exp_id:
         item = _resolve_item(args.exp_id, args.platform, args.serial)
     else:
-        item = _running_row(args.platform, args.serial)
+        platform = (_resolve_platform(args.serial, args.platform)
+                    if args.serial else None)
+        if args.serial and not platform:
+            return 2
+        item = _running_row(platform, args.serial)
         if item is None and args.serial:
             item = exp_lock_peek(platform, args.serial)
     if item is None:
@@ -450,7 +503,10 @@ def cmd_log(args) -> int:
 
 
 def cmd_wait_free(args) -> int:
-    ok = exp_lock_poll_until_free(args.platform or "pixel", args.serial,
+    platform = _resolve_platform(args.serial, args.platform)
+    if not platform:
+        return 2
+    ok = exp_lock_poll_until_free(platform, args.serial,
                                   poll_s=args.poll_s,
                                   max_wait_s=args.timeout)
     print(json.dumps({"free": ok}, ensure_ascii=False))
@@ -592,6 +648,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="限定 platform（不给 --serial 时可单独筛选）")
     st.add_argument("--json", action="store_true", help="输出结构化 JSON")
     st.set_defaults(func=cmd_status)
+
+    dv = sub.add_parser("devices", help="列出 adb devices -l 并按 product 推断平台（只读）")
+    dv.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    dv.set_defaults(func=cmd_devices)
 
     ls = sub.add_parser("list", help="队列全表（默认表格，仅活跃项）")
     ls.add_argument("--serial", default=None, help="仅看该设备")
