@@ -247,6 +247,23 @@ class FrameworkStopTest(unittest.TestCase):
             self.exp.run()
         self.assertIn("swap_before_kb=0", str(ctx.exception))
 
+    def test_missing_bypass_node_is_ok_for_4k_but_rejects_no_bypass(self):
+        self.exp.mode = "4k"
+        self.exp._verify_mode({"thp16k": "never", "bypass": "n/a"})
+        self.exp.mode = "16k_no_bypass"
+        with self.assertRaises(RuntimeError):
+            self.exp._verify_mode({"thp16k": "always", "bypass": "n/a"})
+
+    def test_lock_freq_false_skips_locking(self):
+        self.exp.backend_config = {"lock_freq": False}
+        mp.MadvisePagout._lock_max(self.exp)
+        self.assertFalse(any("global_freq_lock" in c for c in self.dev.cmds))
+
+    def test_lock_freq_must_be_explicit(self):
+        self.exp.backend_config = {}
+        with self.assertRaises(RuntimeError):
+            mp.MadvisePagout._lock_max(self.exp)
+
     def test_swapin_must_be_boolean(self):
         with self.assertRaises(RuntimeError):
             self._prepare(swapin="yes")

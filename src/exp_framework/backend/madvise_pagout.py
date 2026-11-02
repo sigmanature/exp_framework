@@ -461,7 +461,7 @@ class MadvisePagout(Experiment):
         thp = transport.shell_root(
             self.serial, f"cat {THP_16K}", timeout_s=15, check=False)
         return {"zram_alg": self._current_token(alg),
-                "bypass": (bypass or "").strip() or "?",
+                "bypass": (bypass or "").strip() or "n/a",
                 "thp16k": self._current_token(thp)}
 
     def _verify_mode(self, env: Dict[str, str]) -> None:
@@ -472,6 +472,18 @@ class MadvisePagout(Experiment):
             raise RuntimeError(
                 f"mode={self.mode!r} 要求 thp16k={expect['thp16k']!r}，"
                 f"实测 {got_thp!r}；检查 config.sysctl_nodes 的 mthp_16k")
+        if got_byp in ("n/a", "?", ""):
+            # 没有多页压缩补丁的内核（如 private_device）没有这个节点。
+            # 4k / 16k_bypass 的语义不受影响（16K folio 本来就按 4K 页存），
+            # 只有 16k_no_bypass 依赖大块压缩，必须显式拒绝。
+            if self.mode == "16k_no_bypass":
+                raise RuntimeError(
+                    "mode='16k_no_bypass' 需要内核多页压缩节点 "
+                    f"{BYPASS_PATH}，本机没有")
+            print(f"[{self.serial}] WARN: 内核没有 {BYPASS_PATH}，"
+                  f"mode={self.mode} 按无 bypass 处理（等价 bypass=1）",
+                  file=sys.stderr)
+            return
         if got_byp != expect["bypass"]:
             raise RuntimeError(
                 f"mode={self.mode!r} 要求 multi_pages_bypass="
@@ -639,7 +651,19 @@ class MadvisePagout(Experiment):
     def _lock_max(self) -> None:
         # 固定频点，通过内核 global_freq_lock 接口锁定；禁止读 scaling_max_freq
         # 作为目标（thermal HAL 会在 boot 后把它压低，跨 run 不稳定）。
-        lf = self._cfg("lock_freq", {}) or {}
+        lf = self._cfg("lock_freq", None)
+        if lf is False:
+            # 没有 global_freq_lock 的平台（如 private_device）由调用方显式关闭；
+            # 频率不受控会让轮间波动变大，必须留日志。
+            print(f"[{self.serial}] WARN: lock_freq=false，跳过锁频；"
+                  f"CPU 频率不受控", file=sys.stderr)
+            return
+        if lf is None:
+            raise RuntimeError(
+                "必须显式配置 lock_freq：{little,mid,big} 或 false")
+        if not isinstance(lf, dict):
+            raise RuntimeError(
+                f"lock_freq 必须是对象或 false，得到 {lf!r}")
         missing = [k for k in ("little", "mid", "big") if k not in lf]
         if missing:
             raise RuntimeError(
