@@ -137,7 +137,7 @@ FAIL  python   /home/me/.config/expf/backends/broken.py
 
 ## 8. 采样器的两种架构与目标语义
 
-采样器按“谁解析”分两种，按“目标进程怎么解析”再分三种。两条轴独立，不要混着说。
+采样器按“谁解析”分两种，按“目标进程怎么解析”再分两种。两条轴独立，不要混着说。
 
 ### 8.1 谁解析
 
@@ -165,23 +165,22 @@ finalize() 没有
 
 判断标准只有一句：**输出还需要“算”才能用吗？** 要算就是 A，不用算就是 B。
 
-### 8.2 目标进程语义
+### 8.2 目标进程的等待
 
-| 语义 | 行为 | 当前例子 |
-|---|---|---|
-| `resolve-once` | start 时解析一次；目标退出/重启后不再跟踪 | tasktime 的 `procs` |
-| `wait-appear` | 轮询 pidfile 或名字，最多 `wait_s`，只等第一次出现 | simpleperf 的 `target_pid_file` / `wait_s` |
-| `follow-restart` | 目标每次重启都重新 attach | 框架允许，当前没有采样器实现 |
-
-共享解析在 `exp_framework/utils/device_targets.py`（`TargetSpec` / `resolve_targets`）。
-这个模块只提供前两种；`follow-restart` **不由框架统一提供，但框架也不禁止**：采样器可以在
-`start()` 里自己轮询 pid、重新 attach，并在 `stop()`/`finalize()` 里合并多段数据。
-是否可行取决于两件事：工具能不能动态 attach，以及多段输出怎么合并。
-
-写文档或 `params.description` 时，必须带上解析语义，例如：
+目标在 start 时解析，`wait_s` 控制等待：
 
 ```text
-procs: 按进程名跟踪（pgrep -x，start 时解析一次；不会跟随重启）
+wait_s=0   只查一次
+wait_s>0   在设备端按 poll_s 轮询，最多等 wait_s
 ```
 
-只说“支持进程名”不够：读者会以为 App 重启后还能继续采。
+默认 `poll_s=0.05`。轮询在设备端完成，host 只发一次 adb；实际检测周期约为
+`max(poll_s, adb RTT)`。
+
+共享解析在 `exp_framework/utils/device_targets.py`（`TargetSpec` / `resolve_targets`）。
+
+写文档或 `params.description` 时，带上等待语义，例如：
+
+```text
+procs: 按进程名跟踪（pgrep -x，start 时解析一次）
+```

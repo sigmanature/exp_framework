@@ -82,17 +82,17 @@ class TasktimeParseTest(unittest.TestCase):
 
 
 class DeviceTargetsTest(unittest.TestCase):
-    def test_resolve_once(self):
+    def test_one_shot_uses_one_adb(self):
+        calls = []
+
         def shell(serial, cmd, **kw):
-            if "pgrep -x kswapd0" in cmd:
-                return "97\n"
-            if cmd.startswith("test -d /proc/97"):
-                return "1\n"
-            return ""
+            calls.append(cmd)
+            return "97\n" if "pgrep -x kswapd0" in cmd else ""
 
         with mock.patch.object(transport, "shell_root", shell, create=True):
             got = device_targets.resolve_names("SER", ["kswapd0"])
         self.assertEqual([(r.name, r.pid) for r in got], [("kswapd0", 97)])
+        self.assertEqual(len(calls), 1)
 
     def test_missing_strict_raises(self):
         with mock.patch.object(transport, "shell_root",
@@ -102,21 +102,44 @@ class DeviceTargetsTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 device_targets.resolve_names("SER", ["ghost"], strict=True)
 
-    def test_wait_appear(self):
-        calls = {"n": 0}
+    def test_wait_polls_on_device_in_one_adb(self):
+        calls = []
 
         def shell(serial, cmd, **kw):
-            if "pgrep -x late" in cmd:
-                calls["n"] += 1
-                return "123\n" if calls["n"] >= 2 else ""
-            if cmd.startswith("test -d /proc/123"):
-                return "1\n"
+            calls.append(cmd)
+            return "123\n" if "pgrep -x late" in cmd else ""
+
+        with mock.patch.object(transport, "shell_root", shell, create=True):
+            got = device_targets.resolve_names("SER", ["late"], wait_s=2,
+                                               poll_s=0.05)
+        self.assertEqual(got[0].pid, 123)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("while [ $i -lt 41 ]", calls[0])
+        self.assertIn("usleep 50000", calls[0])
+
+    def test_wait_timeout_is_one_adb(self):
+        calls = []
+
+        def shell(serial, cmd, **kw):
+            calls.append(cmd)
             return ""
 
         with mock.patch.object(transport, "shell_root", shell, create=True):
-            got = device_targets.resolve_names("SER", ["late"], wait_s=2)
-        self.assertEqual(got[0].pid, 123)
-        self.assertGreaterEqual(calls["n"], 2)
+            got = device_targets.resolve_names("SER", ["ghost"], wait_s=1,
+                                               strict=False)
+        self.assertIsNone(got[0].pid)
+        probes = [c for c in calls if "while [ $i" in c]
+        self.assertEqual(len(probes), 1)
+        self.assertIn("usleep 50000", probes[0])
+
+    def test_pidfile(self):
+        def shell(serial, cmd, **kw):
+            return "321\n" if "cat /tmp/t.pid" in cmd else ""
+
+        with mock.patch.object(transport, "shell_root", shell, create=True):
+            got = device_targets.resolve_targets(
+                "SER", [device_targets.TargetSpec("pidfile", "/tmp/t.pid")])
+        self.assertEqual(got[0].pid, 321)
 
 
 if __name__ == "__main__":

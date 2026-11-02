@@ -1,12 +1,11 @@
 """设备端采样目标解析：把 name / pid / pidfile 解析成存活 PID。
 
-只承诺两种语义（与采样器文档一致）：
+统一按 wait 处理：
 
-  resolve-once   wait_s=0，启动时解析一次
-  wait-appear    wait_s>0，轮询到目标第一次出现，最多等 wait_s
+  wait_s=0   用一次 adb 查一次
+  wait_s>0   在设备端每 poll_s 秒查一次，host 只发一次阻塞 adb
 
-**本模块不做 follow-restart**：目标退出后不会重新解析。需要跟随的采样器
-可以自己轮询并重新 attach，框架不禁止；当前没有采样器实现 follow。
+lookup 和 /proc 存活检查合在同一条 shell 里，每次 probe 只花一个 adb RTT。
 
 strict=True 时解析失败抛 RuntimeError（中止实验）；strict=False 时打印诊断、
 返回 pid=None，由调用方跳过。
@@ -14,20 +13,20 @@ strict=True 时解析失败抛 RuntimeError（中止实验）；strict=False 时
 from __future__ import annotations
 
 import shlex
-import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Union
 
 from exp_framework import transport
 
-POLL_S = 0.2
+POLL_S = 0.05
 
 
 @dataclass(frozen=True)
 class TargetSpec:
     kind: str                      # "name" | "pid" | "pidfile"
     value: Union[str, int]
-    wait_s: int = 0                # 0 = resolve-once；>0 = wait-appear
+    wait_s: int = 0                # 0 = 只查一次；>0 = 最多等 wait_s
+    poll_s: float = POLL_S         # 轮询周期；实际周期 = max(poll_s, adb RTT)
 
 
 @dataclass(frozen=True)
@@ -50,22 +49,48 @@ def _first_pid(text: str) -> Optional[int]:
     return None
 
 
-def _alive(serial: str, pid: int) -> bool:
-    out = _sh(serial, f"test -d /proc/{pid} && echo 1 || echo 0")
-    return out.strip().endswith("1")
+_ALIVE = ('[ -n "$P" ] && [ -d /proc/$P ] && '
+          '[ "$(cut -d" " -f3 /proc/$P/stat 2>/dev/null)" != Z ] && echo "$P"')
 
 
-def _lookup(serial: str, spec: TargetSpec) -> Optional[int]:
+def _lookup_expr(spec: TargetSpec) -> Optional[str]:
+    """返回一段设置 $P 的 shell；pid 非法时返回 None。"""
     if spec.kind == "pid":
         try:
-            return int(spec.value)
+            pid = int(spec.value)
         except (TypeError, ValueError):
             return None
+        return f"P={pid}"
     if spec.kind == "name":
-        return _first_pid(_sh(serial, f"pgrep -x {shlex.quote(str(spec.value))} | head -1"))
+        return (f"P=$(pgrep -x {shlex.quote(str(spec.value))} "
+                f"2>/dev/null | head -1)")
     if spec.kind == "pidfile":
-        return _first_pid(_sh(serial, f"cat {shlex.quote(str(spec.value))} 2>/dev/null"))
+        return f"P=$(cat {shlex.quote(str(spec.value))} 2>/dev/null)"
     raise ValueError(f"unknown target kind {spec.kind!r}")
+
+
+def _probe(serial: str, spec: TargetSpec) -> Optional[int]:
+    """一次 adb 完成 lookup + /proc 存活（排除 zombie）检查。"""
+    expr = _lookup_expr(spec)
+    if expr is None:
+        return None
+    return _first_pid(_sh(serial, f"{expr}; {_ALIVE}"))
+
+
+def _wait_device(serial: str, spec: TargetSpec, wait_s: float,
+                 poll_s: float) -> Optional[int]:
+    """在设备端轮询，host 只发一次阻塞 adb；检测精度由 poll_s 决定。"""
+    expr = _lookup_expr(spec)
+    if expr is None:
+        return None
+    poll_s = max(0.01, float(poll_s))       # 再小没有意义，只会打满设备 CPU
+    us = max(10_000, int(poll_s * 1_000_000))
+    loops = max(1, int(wait_s * 1_000_000 / us) + 1)
+    cmd = (f"i=0; while [ $i -lt {loops} ]; do {expr}; "
+           f"{_ALIVE} && exit 0; "
+           f"usleep {us} 2>/dev/null || sleep 0.05; "
+           f"i=$((i+1)); done; exit 1")
+    return _first_pid(_sh(serial, cmd, timeout_s=int(wait_s) + 10))
 
 
 def _diagnostics(serial: str, spec: TargetSpec) -> str:
@@ -83,16 +108,11 @@ def resolve_targets(serial: str, specs: Sequence[TargetSpec],
                     strict: bool = False) -> List[ResolvedTarget]:
     resolved: List[ResolvedTarget] = []
     for spec in specs:
-        deadline = time.monotonic() + max(0, int(spec.wait_s or 0))
-        pid: Optional[int] = None
-        while True:
-            candidate = _lookup(serial, spec)
-            if candidate is not None and _alive(serial, candidate):
-                pid = candidate
-                break
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(POLL_S)
+        wait_s = max(0.0, float(spec.wait_s or 0))
+        if wait_s <= 0:
+            pid = _probe(serial, spec)
+        else:
+            pid = _wait_device(serial, spec, wait_s, spec.poll_s)
         name = str(spec.value) if spec.kind != "pid" else f"pid:{spec.value}"
         if pid is None:
             diag = _diagnostics(serial, spec)
@@ -106,7 +126,8 @@ def resolve_targets(serial: str, specs: Sequence[TargetSpec],
 
 
 def resolve_names(serial: str, names: Sequence[str], strict: bool = False,
-                  wait_s: int = 0) -> List[ResolvedTarget]:
+                  wait_s: int = 0, poll_s: float = POLL_S) -> List[ResolvedTarget]:
     return resolve_targets(
-        serial, [TargetSpec("name", n, wait_s=wait_s) for n in names],
+        serial, [TargetSpec("name", n, wait_s=wait_s, poll_s=poll_s)
+                 for n in names],
         strict=strict)

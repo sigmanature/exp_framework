@@ -8,7 +8,7 @@
 config: sample_config.tasktime = {
     procs: [进程名], interval_s, hist, bin, strict, enabled
 }
-目标语义：resolve-once（start 时 pgrep 一次），不支持 follow-restart。
+目标语义：resolve-once（start 时 pgrep 一次）。
 产物：
   tasktime/stdout.log    原始采样输出（sample）
   tasktime_report.txt    CPU/回收/kswapd 汇总（result）
