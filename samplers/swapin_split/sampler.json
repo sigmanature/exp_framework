@@ -1,0 +1,23 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "重置并收集 /sys/kernel/debug/swapin_split：16K 窗口 split -> 4K swapin fallback 关联",
+  "requires_root": true,
+  "source": [
+    {
+      "cmd": "mount -t debugfs none /sys/kernel/debug 2>/dev/null; echo 1 > /sys/kernel/debug/swapin_split/reset",
+      "stage": "start",
+      "output": "swapin_split_reset.txt"
+    },
+    {
+      "cmd": "cat /sys/kernel/debug/swapin_split/stats",
+      "stage": "stop",
+      "output": "swapin_split_stats.txt"
+    },
+    {
+      "cmd": "cat /sys/kernel/debug/swapin_split/events",
+      "stage": "stop",
+      "output": "swapin_split_events.txt"
+    }
+  ]
+}
