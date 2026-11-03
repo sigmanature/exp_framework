@@ -1,7 +1,7 @@
 {
   "$schema": "../manifest.schema.json",
   "schema": 1,
-  "description": "收集 /sys/kernel/debug/swapin_split：16K 窗口 split -> 4K swapin fallback 关联；不做 reset，每轮靠 reboot 保证起点干净",
+  "description": "收集 /sys/kernel/debug/swapin_split：VMA split、per-head fallback reason、first/cascade 事件",
   "requires_root": true,
   "source": [
     {
@@ -18,6 +18,11 @@
       "cmd": "cat /sys/kernel/debug/swapin_split/events",
       "stage": "stop",
       "output": "swapin_split_events.txt"
+    },
+    {
+      "cmd": "cat /sys/kernel/debug/swapin_split/fallbacks",
+      "stage": "stop",
+      "output": "swapin_split_fallbacks.txt"
     }
   ]
 }
