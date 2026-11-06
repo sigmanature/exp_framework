@@ -21,6 +21,9 @@ EEXIST_SKIP=1
 RETRY_MIN=1
 MIN_ORDER=2
 FADVISE_ORDER2=1
+PGLIFE=1
+PGL_DUR=60
+PGL_READY_POLLS=200
 OFFBIG=1
 CPU_LIST=0,1,2,3,4,5,6
 
@@ -36,6 +39,8 @@ while [ $# -gt 0 ]; do
     --retry_min) RETRY_MIN="$2"; shift 2;;
     --min_order) MIN_ORDER="$2"; shift 2;;
     --fadvise_order2) FADVISE_ORDER2="$2"; shift 2;;
+    --pglife) PGLIFE="$2"; shift 2;;
+    --pgl_dur) PGL_DUR="$2"; shift 2;;
     --offbig) OFFBIG="$2"; shift 2;;
     --cpu_list) CPU_LIST="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
@@ -59,12 +64,21 @@ mkdir -p "$WORK/results" "$WORK/logs"
 cp "$PKG/douyin_coldstart.sh" "$WORK/"
 cp "$PKG/perfetto_round.cfg.txt" "$WORK/"
 cp "$PKG/mlat_start.sh" "$WORK/"
+cp "$PKG/pgl_start.sh" "$WORK/"
 cp "$PKG/smaps_dump.sh" "$WORK/"
 if [ -x "$SRC/mmaplock_latency" ]; then
   ln -sf "$SRC/mmaplock_latency" "$WORK/mmaplock_latency"
 else
   echo "missing $SRC/mmaplock_latency" >&2
   exit 2
+fi
+if [ "$PGLIFE" = "1" ]; then
+  if [ -x "$SRC/pg_lifecycle" ]; then
+    ln -sf "$SRC/pg_lifecycle" "$WORK/pg_lifecycle"
+  else
+    echo "missing $SRC/pg_lifecycle (or set --pglife 0)" >&2
+    exit 2
+  fi
 fi
 
 cat > "$WORK/config.env" <<EOF
@@ -95,9 +109,12 @@ EEXIST_SKIP=$EEXIST_SKIP
 RETRY_MIN=$RETRY_MIN
 MIN_ORDER=$MIN_ORDER
 FADVISE_ORDER2=$FADVISE_ORDER2
+PGLIFE=$PGLIFE
+PGL_DUR=$PGL_DUR
+PGL_READY_POLLS=$PGL_READY_POLLS
 EOF
 
-echo "[douyin_coldstart] serial=$SERIAL group=$GROUP lock_pct=$LOCK_PCT settle=${SETTLE}s"
+echo "[douyin_coldstart] serial=$SERIAL group=$GROUP lock_pct=$LOCK_PCT settle=${SETTLE}s pglife=$PGLIFE"
 cd "$WORK"
 bash douyin_coldstart.sh 1 2>&1 | tee "$OUT/run.log"
 rc=${PIPESTATUS[0]}

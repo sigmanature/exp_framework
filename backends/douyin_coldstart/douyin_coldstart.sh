@@ -208,6 +208,12 @@ reboot_and_prep(){
   adb$A shell "su -c 'chmod 755 /data/local/tmp/mmaplock_latency'"
   adb$A push "$ROOTDIR/mlat_start.sh" /data/local/tmp/mlat_start.sh >/dev/null 2>&1
   adb$A shell "su -c 'chmod 755 /data/local/tmp/mlat_start.sh'"
+  # ---- pg_lifecycle: 分配/释放 + madvise DONTNEED 归因采集器 ----
+  if [ "${PGLIFE:-0}" = "1" ]; then
+    adb$A push "$ROOTDIR/pg_lifecycle" /data/local/tmp/pg_lifecycle >/dev/null 2>&1
+    adb$A push "$ROOTDIR/pgl_start.sh" /data/local/tmp/pgl_start.sh >/dev/null 2>&1
+    adb$A shell "su -c 'chmod 755 /data/local/tmp/pg_lifecycle /data/local/tmp/pgl_start.sh'" >/dev/null 2>&1
+  fi
   # ---- gate 自启检查 (soft, 只打印): 应用若 boot 后自启, 下面 killall 会清掉 ----
   sleep 5
   DYSELF=$(adb$A shell pidof "$APP_PKG" 2>/dev/null | tr -d '\r')
@@ -273,6 +279,34 @@ start_mlat(){
   log "mmaplock_latency started ($1, ${MLAT_S:-8}s, >=${MLAT_T_US:-100}us)"
 }
 
+# ---------- pg_lifecycle：分配/free + madvise DONTNEED 归因 ----------
+# 必须在 am start 之前起，并且等 ready 文件出现（attach 完成后才会有），
+# 否则冷启动最早的分配会漏掉。停止用 stop 文件，避免固定 -d 的竞态。
+start_pgl(){
+  [ "${PGLIFE:-0}" = "1" ] || return 0
+  adb$A shell "su -c 'rm -rf /data/local/tmp/pgl_$1 /data/local/tmp/pgl_$1.ready /data/local/tmp/pgl_$1.stop'" >/dev/null 2>&1
+  adb$A shell "su -c '/data/local/tmp/pgl_start.sh $1 ${PGL_DUR:-60}'" >/dev/null 2>&1
+  if adb$A shell "su -c 'i=0; while [ \$i -lt ${PGL_READY_POLLS:-200} ]; do [ -f /data/local/tmp/pgl_$1.ready ] && exit 0; sleep 0.1; i=\$((i+1)); done; exit 1'" >/dev/null 2>&1; then
+    log "pg_lifecycle ready ($1) - before am start"
+  else
+    log "WARNING: pg_lifecycle ready file not seen within ${PGL_READY_POLLS:-200} polls; continuing"
+  fi
+}
+
+stop_pgl(){
+  [ "${PGLIFE:-0}" = "1" ] || return 0
+  adb$A shell "su -c 'touch /data/local/tmp/pgl_$1.stop'" >/dev/null 2>&1
+  adb$A shell "su -c 'i=0; while [ \$i -lt 200 ]; do [ -f /data/local/tmp/pgl_$1/madvise_dontneed.csv ] && exit 0; sleep 0.1; i=\$((i+1)); done; exit 1'" >/dev/null 2>&1
+  adb$A pull "/data/local/tmp/pgl_$1" "$ROOTDIR/results/$1/" >/dev/null 2>&1
+  if [ -d "$ROOTDIR/results/$1/pgl_$1" ]; then
+    mv "$ROOTDIR/results/$1/pgl_$1" "$ROOTDIR/results/$1/pg_lifecycle"
+    log "pg_lifecycle pulled ($1)"
+  else
+    log "pg_lifecycle pull FAILED ($1)"
+  fi
+  adb$A shell "su -c 'rm -rf /data/local/tmp/pgl_$1 /data/local/tmp/pgl_$1.ready /data/local/tmp/pgl_$1.stop'" >/dev/null 2>&1
+}
+
 # ============================================================
 # 主循环
 # ============================================================
@@ -303,6 +337,7 @@ for i in $(seq 1 "$N"); do
   start_perfetto "$RID"
   start_smaps "$RID"
   start_mlat "$RID"
+  start_pgl "$RID"
 
   # -- Step 7: 冷启动目标应用 (am start -W 等到返回, 含 LaunchState/TotalTime)
   adb$A shell "am start -W -n $APP_ENTRY" > "$ROOTDIR/logs/coldstart_$i.txt" 2>&1 &
@@ -350,6 +385,7 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
 
   snap_vmstat "$RID" after
   stop_smaps "$RID"
+  stop_pgl "$RID"
 
   # -- Step 12: 停 perfetto (先 flush 再杀, 保数据完整), 拉 trace
   adb$A shell "perfetto --flush -c /data/misc/perfetto-configs/p.cfg" >/dev/null 2>&1 || true
