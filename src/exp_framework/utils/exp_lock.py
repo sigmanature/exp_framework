@@ -438,6 +438,96 @@ def exp_lock_start_now(platform: str, device: str, exp_id: str) -> str:
 
 
 @_with_lock
+def exp_lock_move(platform: str, device: str, exp_id: str, *,
+                  position: str = "head", anchor: Optional[str] = None,
+                  index: Optional[int] = None) -> str:
+    """把一个 queued 项移动到队列的任意位置（原子读改写）。
+
+    position:
+      head   移到所有 queued 项最前（默认）
+      tail   移到所有 queued 项最后
+      before 插到 anchor 指定的 exp_id 之前
+      after  插到 anchor 指定的 exp_id 之后
+      index  插到 queued 序列的 0-based 第 index 位
+
+    只允许移动 queued 项：running 项不能调位置，终态项不能复活。
+    移动后按新顺序重排这些 queued 项的 submitted_at（只影响展示的排队时间，
+    调度用的是 runs[] 顺序），保证 `expf list` 的顺序与实际执行顺序一致。
+    """
+    key = f"{platform}:{device}"
+    d = _read_cursor()
+    entry = d["entries"].get(key)
+    if not entry:
+        return "warn:no-entry"
+    runs: List[Dict[str, Any]] = entry.get("runs", [])
+    item = _find_item(d, key, exp_id)
+    if not item:
+        return "warn:no-entry"
+    if item.get("state") != "queued":
+        return f"rejected:state({item.get('state')})"
+
+    queued = [r for r in runs if r.get("state") == "queued"]
+    others = [r for r in queued if r is not item]
+
+    if position in ("head", "tail") and anchor is not None:
+        return "rejected:position-anchor-mismatch"
+    if position == "head":
+        tgt = 0
+    elif position == "tail":
+        tgt = len(others)
+    elif position in ("before", "after"):
+        if not anchor:
+            return "rejected:missing-anchor"
+        if anchor == exp_id:
+            return "rejected:anchor-is-self"
+        aidx = next((i for i, r in enumerate(others)
+                     if r.get("exp_id") == anchor), None)
+        if aidx is None:
+            return "rejected:anchor-not-queued"
+        tgt = aidx if position == "before" else aidx + 1
+    elif position == "index":
+        if index is None:
+            return "rejected:missing-index"
+        if index < 0 or index > len(others):
+            return f"rejected:index-out-of-range(0..{len(others)})"
+        tgt = index
+    else:
+        return f"rejected:position({position})"
+
+    # 先摘出来，再按“目标位置前面的那个 queued 项”决定插到 runs[] 哪里
+    runs.remove(item)
+    queued_others = [r for r in runs if r.get("state") == "queued"]
+    if tgt >= len(queued_others):
+        if queued_others:
+            at = runs.index(queued_others[-1]) + 1
+        else:
+            # 没有别的 queued 项：放在 running 之后、终态之前
+            at = len(runs)
+            for i, r in enumerate(runs):
+                if r.get("state") == "running":
+                    at = i + 1
+    else:
+        at = runs.index(queued_others[tgt])
+    runs.insert(at, item)
+
+    # 重排 queued 项的 submitted_at，保持展示顺序 == 队列顺序
+    q_in_order = [r for r in runs if r.get("state") == "queued"]
+    stamps = sorted(r.get("submitted_at") or "" for r in q_in_order)
+    base = min((s for s in stamps if s), default=_now())
+    try:
+        base_epoch = datetime.fromisoformat(
+            str(base).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        base_epoch = time.time()
+    for i, r in enumerate(q_in_order):
+        r["submitted_at"] = datetime.fromtimestamp(
+            base_epoch + i, tz=timezone.utc).isoformat(timespec="seconds")
+
+    _write_cursor(d)
+    return f"ok:moved-to-{position}(index={tgt})"
+
+
+@_with_lock
 def exp_lock_archive(platform: str, device: str, keep: int = 20) -> str:
     """滚动归档：该设备第 keep 个之后的终态项移入 history。"""
     key = f"{platform}:{device}"

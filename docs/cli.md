@@ -57,6 +57,72 @@ expf enqueue --config <path> --serial <s> [--out-base <dir>] [--exp-name <n>]
 - 退出码：`done` 0 / `failed`、`cleanup_failed` 1 / 被取消或放弃等待 130 / 配置无效 2。
 - 和 `sample` 的区别：`sample` 把配置改成只采样，Ctrl-C 是两级（第 1 次取消、第 2 次放弃等待），被取消算正常结束（0）。
 
+## 写配置、查含义（不碰设备，不入队）
+
+这些命令只读配置文件或框架自己的声明，永远不连设备、不读队列。
+
+### `expf explain [<名字>] [--json]`
+
+查配置键、采样器、后端、平台、传输的含义、字段、默认值、注意事项。**它不存任何信息**，只把已有的声明（`experiment/schema.py` 里的核心键，
+各插件的 `params`）读出来排版；默认值是分层合并后的真实值并标出来自哪一层。
+
+- 不带名字：目录（核心键、采样器、后端、平台、传输，每项一句话）。
+- `expf explain sysctl_nodes` / `vmstat` / `linux` / `ssh`：详情（含义、字段表、默认值、注意事项、写法示例、产物）。
+- `expf explain zram.disksize` / `vmstat.keys` / `config.zram.disksize`：到字段。拼错字段会给"是不是 xxx？"。
+- 同名跨类（极少）时报歧义，用 `sampler:vmstat` / `backend:...` 前缀。
+- 没有声明 `params` 的插件会标"（未声明）"，而不是假装没有参数。
+- `--json`：结构化输出（给脚本 / AI）。查不到返回 2。
+
+### `expf edit <配置> [路径=值…] [--set 路径=值] [--unset 路径] [--append 路径=值] [-o 输出 | -i] [--force] [--json]`
+
+改配置里的键。**默认只预览**（打印改了什么、不写文件）；`-o 文件` 另存（已存在则拒绝，除非 `--force`）；`-i` 原地改。
+
+- **最短写法：直接写 `路径=值`**，连在配置文件后面，不用写 `--set` / `--append`：
+
+  | 路径上… | 做什么 |
+  |---|---|
+  | 原来有值（标量、对象键、按名字选中的元素） | 改值 |
+  | 原来没有，是对象里的新键 | 新增（拼错的键由写后校验拦住） |
+  | 是数组，值是**单个元素**（`sysctl_nodes='{…}'`、`vmstat.extra_keys=thp_fault_alloc`） | 追加一项，并提示一声 |
+  | 是数组，值写成 **`[...]`** | 整体替换 |
+  | 按名字选元素但没找到（`sysctl_nodes[param=x].expected=1`） | 报错：半截元素缺必填字段过不了校验，请写完整对象 |
+
+  值像数组（`[a,b]`）却不是合法 JSON 时拒绝而不猜：字符串要加引号，写成 `'["a","b"]'`。`[never]` 这类没有逗号、没有引号的写法照常是字符串。
+  带方括号的路径要加引号（`'sysctl_nodes[param=x].expected=1'`），否则 zsh 会报 `no matches found`。
+  裸的 `路径=值` 要连着写在配置文件后面（`edit base.json a=1 b=2 -o out.json`）；被某个选项隔成两段的第二段会被 argparse 拒绝。
+  裸写的操作先于 `--set` / `--unset` / `--append` 执行。
+- **backend 的参数可以省掉 `.config`**：`backend.duration_s=60` = `backend.config.duration_s=60`。`backend` 块只有 `name` 和 `config` 两个键，
+  第一段不是这两个就一定是负载的参数。负载自己有叫 `name` 或 `config` 的参数时，写完整形式。输出里仍显示完整路径。
+- `--set` / `--append` / `--unset` 仍然可用，用来**明确**意图：`--set` 就是替换（对数组写单个值会被校验拒绝），`--append` 就是追加。
+- 操作按命令行顺序执行，可以混着写。
+- **改完必须通过校验才写出**（和 `expf validate` 同一套）；不通过就拒绝并说清楚，不留半成品。写出用临时文件加重命名，不会写坏原文件。
+- 路径写法：`config.zram.disksize`；列表元素按字段选而不是下标：`sysctl_nodes[param=mthp_16k].expected`；
+  可省略前缀：`zram.disksize` = `config.zram.disksize`，`vmstat.keys` = `sample_config.vmstat.keys`。路径开头拼错会指出并建议最像的键。
+- 值按 JSON 解析，解析不了就是字符串（`1` 整数、`true` 布尔、`"1"` 字符串、`[never]` 字符串）。字段声明是字符串时，写 `expected=1` 会
+  自动按 `"1"` 处理并提示一声。
+- `--set` 不会新增列表元素（选择器匹配不到是错误）；`--unset` 删不存在的东西也是错误，不静默。
+- 往一个原本没写、但默认层有值的数组里写（如 `vmstat.keys`）会警告"整表替换默认值"，并指向 `extra_keys`。
+- 退出码：0 成功；2 路径错 / 校验不过 / 无法写出。
+
+### `expf diff <a> <b> [--json]`
+
+比较两份配置，只列差异。列表元素按 `param` 命名（在前面插入一项不会让后面全显示成变了）；标量数组（如 `vmstat.keys`）只给增减，不展开几百项。
+退出码同 `diff(1)`：0 相同 / 1 有差异 / 2 读不了。
+
+### `expf matrix --base <模板>… --axis <路径=值1,值2>… [选项]`
+
+以基础模板为起点乘上若干个轴，批量生成实验配置。**不引入新的描述文件**：一个名字要同时改好几个值（madvise 的 `mode`）用多个基础模板表达。
+
+- 展开顺序：基础模板在最外层，其后各轴按给出的顺序，最后一个轴变化最快。
+- **整批先全部校验**，一份不合格就一份都不写、一份都不入队（报告是哪一格、什么原因）。
+- 默认只预览；`--out 目录` 写 `configs/NN_*.json` 和 `matrix_manifest.json`（目录不许在 `/tmp` 下）；`--enqueue` 才整批入队
+  （需要 `--serial` 和 `--out`），批次名用 `--batch`，记在队列项的 `session` 里。
+- `--set 路径=值` 对所有格子设公共值；`--skip 轴=值,轴=值` 排除某个组合（轴用路径的最后一段键名）；`--name` / `--exp-name` 命名模板，
+  占位符 `{base}` `{n}` `{axes}` 和各轴的键名。
+- `matrix_manifest.json` 记每格的坐标、与基础的差异、框架 commit、基础模板哈希和完整参数；`expf matrix --from matrix_manifest.json`
+  原样复现。
+- 退出码：0 成功；1 入队被拒（已入队的保留）；2 参数 / 校验有问题。
+
 ## 不跑实验的模式
 
 这四个模式都不依赖“跑一个完整实验”。理念一致：**越透明越好，成功项也逐条打印，禁止静默**。
@@ -65,7 +131,7 @@ expf enqueue --config <path> --serial <s> [--out-base <dir>] [--exp-name <n>]
 
 ### `expf validate <config>`
 
-离线形状校验（不连设备、不入队），通过后打印这份配置**实际会做什么**：后端与参数、平台与设置、
+离线形状校验（不连设备、不入队），通过后打印这份配置**实际会做什么**：后端与参数、平台与设置、**是否需要 root 及原因**、引用的补丁能否找到、
 rounds / precondition、`vendor_hooks`（每个模块的目标状态与参数个数）、`sysctl_nodes` / `boot_params` 数量，以及启用 / 未启用的采样器和它们合并后的参数。
 
 ### `expf check <config> [--serial <s>]`
@@ -100,7 +166,7 @@ rounds / precondition、`vendor_hooks`（每个模块的目标状态与参数个
 
 ### `expf config list|get|set|unset|test-open`
 
-共享偏好（`~/.config/expf/preferences.json`，expf UI 与 log_view 共用）。分层：默认 < 用户文件 < 环境变量 < 命令行 `expf -c KEY=VALUE`；
+共享偏好（`~/.config/expf/preferences.json`，expf CLI 与 UI 共用）。分层：默认 < 用户文件 < 环境变量 < 命令行 `expf -c KEY=VALUE`；
 `list --show-origin` 逐项标来源。编辑器命令是不经 shell 的模板（`{file}` `{line}` `{dir}`），`test-open` 真的打开一次并说明运行了什么。
 全部说明见 [spec/preferences.md](spec/preferences.md)。
 
@@ -146,6 +212,24 @@ runner，防 pid 复用误杀。
 停止指定项（不论 queued 还是 running）。每个 exp_id 输出一行动作：
 `cancelled` / `signaled:<pid>` / `skip:<原因>` / `error:<原因>`；
 有 error 返回 1。对已结束并被归档出 cursor 的实验，输出 `error:already-finished-and-archived(…)`（而不是含糊的 `not-found`）。
+
+### `expf move <exp_id> [<exp_id> ...] [--head | --tail | --before <exp_id> | --after <exp_id> | --index N]`
+
+调整 **queued** 实验在队列里的位置，默认移到队头。典型场景：队首是几小时后的
+延时任务，新实验需要插到它前面先跑（延时项占位且调度器不越过它）。
+
+```text
+expf move exp-20261106_1802                 # 移到队头
+expf move exp-a --before exp-b              # 插到 exp-b 之前
+expf move exp-a --after exp-b               # 插到 exp-b 之后
+expf move exp-a --index 2                   # queued 序列第 3 位（0-based）
+expf move exp-a --tail                      # 移到队尾
+```
+
+只允许移动 queued 项：running 不能调位置，终态不能复活。移动后按新顺序重排
+这些 queued 项的 `submitted_at`（只影响 `expf list` 展示的排队时间，调度用的是
+`runs[]` 顺序），所以显示顺序与实际执行顺序一致。输出
+`ok:moved-to-<position>(index=N)` / `rejected:<原因>`；有 rejected 返回 1。
 
 ### `expf start-now <exp_id> [<exp_id> ...]`
 

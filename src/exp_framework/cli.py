@@ -11,6 +11,7 @@
   * list 默认只显示活跃项（queued/running）；--all 显示含终态的全部。
 - 控制：expf cancel <exp_id>... / expf clear (--serial|--platform|--all)
   / expf start-now <exp_id>...（延时项立即执行）
+  / expf move <exp_id>... [--head|--tail|--before X|--after X|--index N]
 - 调度：expf sched / expf ensure-sched
 - GUI：expf ui [--screenshot p.png ...]（懒加载 PySide6，需 extras [gui]）
 - expf --version
@@ -537,6 +538,32 @@ def cmd_start_now(args) -> int:
     return rc
 
 
+def cmd_move(args) -> int:
+    """调整 queued 实验在队列里的位置（默认移到队头）。
+
+    典型用法：队首是几小时后的延时任务，新任务要插到它前面先跑。
+    """
+    from exp_framework.queue_control import move
+    if getattr(args, "before", None):
+        position, anchor = "before", args.before
+    elif getattr(args, "after", None):
+        position, anchor = "after", args.after
+    elif getattr(args, "index", None) is not None:
+        position, anchor = "index", None
+    elif getattr(args, "tail", False):
+        position, anchor = "tail", None
+    else:
+        position, anchor = "head", None
+    rc = 0
+    for exp_id in args.exp_ids:
+        action = move(exp_id, position=position, anchor=anchor,
+                      index=getattr(args, "index", None))
+        print(f"{exp_id}: {action}")
+        if action.startswith("error") or action.startswith("rejected"):
+            rc = 1
+    return rc
+
+
 def cmd_clear(args) -> int:
     """全杀光：范围内 queued 全撤销 + running 全停止。"""
     if not args.serial and not args.platform and not args.all:
@@ -698,6 +725,18 @@ def build_parser() -> argparse.ArgumentParser:
     ca.add_argument("exp_ids", nargs="+", metavar="EXP_ID")
     ca.set_defaults(func=cmd_cancel)
 
+    mv = sub.add_parser(
+        "move", help="调整 queued 实验的队列位置（默认移到队头，可 before/after/index/tail）")
+    mv.add_argument("exp_ids", nargs="+", metavar="EXP_ID")
+    mg = mv.add_mutually_exclusive_group()
+    mg.add_argument("--head", action="store_true", help="移到队头（默认）")
+    mg.add_argument("--tail", action="store_true", help="移到队尾")
+    mg.add_argument("--before", metavar="EXP_ID", help="插到指定 exp 之前")
+    mg.add_argument("--after", metavar="EXP_ID", help="插到指定 exp 之后")
+    mg.add_argument("--index", type=int, metavar="N",
+                    help="插到 queued 队列的 0-based 第 N 位")
+    mv.set_defaults(func=cmd_move)
+
     sn = sub.add_parser("start-now",
                         help="延时项立即执行（取消剩余延时，不插队）")
     sn.add_argument("exp_ids", nargs="+", metavar="EXP_ID")
@@ -735,6 +774,30 @@ def build_parser() -> argparse.ArgumentParser:
     va.add_argument("config")
     va.set_defaults(func=lambda a: __import__("exp_framework.modes", fromlist=["x"]).run_validate(a.config))
 
+    ed = sub.add_parser("edit", help="改配置里的键（--set / --unset / --append），校验通过才写出；默认只预览；"
+                                     "用 -o 另存一份（以一个 base 为基准出新配置）或 -i 原地改")
+    __import__("exp_framework.edit", fromlist=["x"]).add_edit_args(ed)
+    ed.set_defaults(func=lambda a: __import__("exp_framework.edit", fromlist=["x"]).run_from_args(a))
+
+    mx = sub.add_parser("matrix", help="以基础模板为起点乘上若干轴，批量生成实验配置（逐格校验，整批合格才写出 / 入队）；"
+                                        "默认只预览，--out 写文件，--enqueue 整批入队")
+    __import__("exp_framework.matrix", fromlist=["x"]).add_matrix_args(mx)
+    mx.set_defaults(func=lambda a: __import__("exp_framework.matrix", fromlist=["x"]).run_matrix(a))
+
+    df = sub.add_parser("diff", help="比较两份配置，只列出差异（标量数组只给增减，不展开几百项）；"
+                                     "退出码 0 相同 / 1 有差异 / 2 读不了")
+    df.add_argument("a")
+    df.add_argument("b")
+    df.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    df.set_defaults(func=lambda a: __import__("exp_framework.edit", fromlist=["x"]).run_diff(a.a, a.b, a.json))
+
+    ex = sub.add_parser("explain", help="查配置键 / 采样器 / 后端 / 平台 / 传输的含义、参数、默认值、注意事项（只读）；"
+                                         "不给名字列目录；到字段用 zram.disksize 这种路径")
+    ex.add_argument("name", nargs="?", default=None,
+                    help="名字，如 sysctl_nodes / vmstat / linux / ssh；同名跨类时加前缀 sampler:vmstat")
+    ex.add_argument("--json", action="store_true", help="输出结构化 JSON（给脚本 / AI）")
+    ex.set_defaults(func=lambda a: __import__("exp_framework.explain", fromlist=["x"]).run(a.name, a.json))
+
     ck = sub.add_parser("check", help="设备只读检查：读回 sysctl_nodes/boot_params 当前值并比较，"
                                       "检查采样器前置条件（永不写、不刷机）")
     ck.add_argument("config")
@@ -766,7 +829,7 @@ def build_parser() -> argparse.ArgumentParser:
     mcc.set_defaults(func=lambda a: __import__("exp_framework.modes", fromlist=["x"]).run_manifest_check(
         a.paths, a.kind))
 
-    cf = sub.add_parser("config", help="共享偏好（~/.config/expf/preferences.json，expf UI 与 log_view 共用）")
+    cf = sub.add_parser("config", help="共享偏好（~/.config/expf/preferences.json，expf CLI 与 UI 共用）")
     csub = cf.add_subparsers(dest="ccmd", required=True)
     _modes = lambda: __import__("exp_framework.modes", fromlist=["x"])        # noqa: E731
     cl = csub.add_parser("list", help="列出全部偏好与实际生效的编辑器命令")
@@ -784,7 +847,7 @@ def build_parser() -> argparse.ArgumentParser:
     cu = csub.add_parser("unset", help="从用户文件删除一个偏好（回到更低一层的值）")
     cu.add_argument("key")
     cu.set_defaults(func=lambda a: _modes().run_config_unset(a.key))
-    ct = csub.add_parser("test-open", help="测试打开：用与 expf UI/log_view 相同的方式打开一个文件（可带 :行号）或目录")
+    ct = csub.add_parser("test-open", help="测试打开：用与 expf UI 相同的方式打开一个文件（可带 :行号）或目录")
     ct.add_argument("target", nargs="?", default=None, help="缺省：自动建一个测试文件")
     ct.add_argument("--dir", dest="directory", action="store_true", help="测试打开目录")
     ct.add_argument("--dry-run", action="store_true", help="只显示将运行的命令，不启动")

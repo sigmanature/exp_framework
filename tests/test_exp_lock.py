@@ -162,6 +162,64 @@ class ExpLockV2TestCase(unittest.TestCase):
         self.assertEqual(item["state"], "stopped")
         self.assertEqual(item["outcome"]["reason_code"], "user_stop")
 
+
+    # ---------- move：任意位置调整 ----------
+
+    def _queued(self):
+        return [r["exp_id"] for r in lockmod.exp_lock_get(DOMAIN, DEVICE)["runs"]
+                if r["state"] == "queued"]
+
+    def test_move_default_head_jumps_delayed_head(self):
+        for eid in ("old-a", "old-b", "old-c"):
+            lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec(eid))
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec("new"))
+        self.assertEqual(self._queued(), ["old-a", "old-b", "old-c", "new"])
+        r = lockmod.exp_lock_move(DOMAIN, DEVICE, "new")
+        self.assertTrue(r.startswith("ok:moved-to-head"), r)
+        self.assertEqual(self._queued(), ["new", "old-a", "old-b", "old-c"])
+        # 队首就是它，claim 拿到的也是它
+        self.assertEqual(lockmod.exp_lock_peek(DOMAIN, DEVICE)["exp_id"], "new")
+
+    def test_move_before_after_index_tail(self):
+        for eid in ("a", "b", "c", "d"):
+            lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec(eid))
+        self.assertTrue(lockmod.exp_lock_move(
+            DOMAIN, DEVICE, "d", position="before", anchor="b").startswith("ok"))
+        self.assertEqual(self._queued(), ["a", "d", "b", "c"])
+        self.assertTrue(lockmod.exp_lock_move(
+            DOMAIN, DEVICE, "a", position="after", anchor="c").startswith("ok"))
+        self.assertEqual(self._queued(), ["d", "b", "c", "a"])
+        self.assertTrue(lockmod.exp_lock_move(
+            DOMAIN, DEVICE, "a", position="index", index=1).startswith("ok"))
+        self.assertEqual(self._queued(), ["d", "a", "b", "c"])
+        self.assertTrue(lockmod.exp_lock_move(
+            DOMAIN, DEVICE, "d", position="tail").startswith("ok"))
+        self.assertEqual(self._queued(), ["a", "b", "c", "d"])
+
+    def test_move_keeps_display_order_matching_queue(self):
+        for eid in ("a", "b", "c"):
+            lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec(eid))
+        lockmod.exp_lock_move(DOMAIN, DEVICE, "c")
+        runs = [r for r in lockmod.exp_lock_get(DOMAIN, DEVICE)["runs"]
+                if r["state"] == "queued"]
+        stamps = [r["submitted_at"] for r in runs]
+        self.assertEqual(stamps, sorted(stamps))
+        self.assertEqual([r["exp_id"] for r in runs], ["c", "a", "b"])
+
+    def test_move_rejects_running_and_bad_anchor(self):
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec("run"))
+        _claim(DOMAIN, DEVICE, "run")
+        lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec("q"))
+        r = lockmod.exp_lock_move(DOMAIN, DEVICE, "run")
+        self.assertTrue(r.startswith("rejected:state(running)"), r)
+        r = lockmod.exp_lock_move(DOMAIN, DEVICE, "q", position="before",
+                                  anchor="nope")
+        self.assertTrue(r.startswith("rejected:anchor-not-queued"), r)
+        r = lockmod.exp_lock_move(DOMAIN, DEVICE, "q", position="index", index=9)
+        self.assertTrue(r.startswith("rejected:index-out-of-range"), r)
+        r = lockmod.exp_lock_move(DOMAIN, DEVICE, "no-such-exp")
+        self.assertEqual(r, "warn:no-entry")
+
     def test_archive_keeps_latest(self):
         # 6 个终态项 + keep=3 → 前 3 个进 history
         for i in range(6):

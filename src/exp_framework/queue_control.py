@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 from exp_framework.utils.exp_lock import (exp_lock_cancel, exp_lock_iter_runs,
-                                          exp_lock_start_now)
+                                          exp_lock_move, exp_lock_start_now)
 
 RUNNER_MODULE = "exp_framework.experiment.runner"
 
@@ -69,6 +69,22 @@ def _not_found(exp_id: str) -> str:
     except CursorFormatError as exc:
         return f"error:not-found(且归档历史读取失败: {exc})"
     return "error:not-found"
+
+
+def move(exp_id: str, *, position: str = "head", anchor: Optional[str] = None,
+         index: Optional[int] = None) -> str:
+    """调整 queued 项的队列位置（纯状态改动，不涉及任何进程）。
+
+    position/head/tail/before/after/index 语义见 exp_lock_move。
+    """
+    rows = find_runs(exp_id)
+    if not rows:
+        return _not_found(exp_id)
+    row = rows[0]
+    if row.get("state") != "queued":
+        return f"error:only-queued-can-move(state={row.get('state')})"
+    return exp_lock_move(row["platform"], row["device"], exp_id,
+                         position=position, anchor=anchor, index=index)
 
 
 def cancel(exp_id: str) -> str:
