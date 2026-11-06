@@ -1,0 +1,103 @@
+# Perfetto config - 官方 UI「Record new trace」默认配置（Android preset）
+# 特点: 不用 linux.perf栈采样、不用手工tracepoint filter，全部走官方标准数据源
+#   - ftrace 全量sched事件(thread_state/唤醒箭头/Critical path由UI原生构建)
+#   - sched_blocked_reason + symbolize_ksyms (D态卡点符号化)
+#   - atrace全categories + atrace_apps "*" (app slice/am/binder/dalvik...)
+#   - process_stats/sys_stats/log/frametimeline
+buffers {
+  size_kb: 65536
+  fill_policy: RING_BUFFER
+}
+buffers {
+  size_kb: 4096
+  fill_policy: RING_BUFFER
+}
+data_sources {
+  config {
+    name: "linux.ftrace"
+    ftrace_config {
+      ftrace_events: "sched/sched_process_exit"
+      ftrace_events: "sched/sched_process_free"
+      ftrace_events: "task/task_newtask"
+      ftrace_events: "task/task_rename"
+      ftrace_events: "sched/sched_switch"
+      ftrace_events: "power/suspend_resume"
+      ftrace_events: "sched/sched_blocked_reason"
+      ftrace_events: "sched/sched_wakeup"
+      ftrace_events: "sched/sched_wakeup_new"
+      ftrace_events: "sched/sched_waking"
+      ftrace_events: "sched/sched_process_exit"
+      ftrace_events: "sched/sched_process_free"
+      ftrace_events: "task/task_newtask"
+      ftrace_events: "task/task_rename"
+      ftrace_events: "power/cpu_frequency"
+      ftrace_events: "power/cpu_idle"
+      ftrace_events: "power/suspend_resume"
+      ftrace_events: "power/psci_domain_idle_enter"
+      ftrace_events: "power/psci_domain_idle_exit"
+      ftrace_events: "ftrace/print"
+      atrace_categories: "aidl"
+      atrace_categories: "am"
+      atrace_categories: "binder_driver"
+      atrace_categories: "camera"
+      atrace_categories: "dalvik"
+      atrace_categories: "disk"
+      atrace_categories: "freq"
+      atrace_categories: "gfx"
+      atrace_categories: "hal"
+      atrace_categories: "idle"
+      atrace_categories: "input"
+      atrace_categories: "memory"
+      atrace_categories: "memreclaim"
+      atrace_categories: "network"
+      atrace_categories: "power"
+      atrace_categories: "res"
+      atrace_categories: "sched"
+      atrace_categories: "ss"
+      atrace_categories: "sync"
+      atrace_categories: "thermal"
+      atrace_categories: "view"
+      atrace_categories: "webview"
+      atrace_categories: "wm"
+      atrace_categories: "workq"
+      atrace_apps: "*"
+      symbolize_ksyms: true
+      disable_generic_events: true
+    }
+  }
+}
+data_sources {
+  config {
+    name: "linux.process_stats"
+    target_buffer: 1
+    process_stats_config {
+      scan_all_processes_on_start: true
+    }
+  }
+}
+data_sources {
+  config {
+    name: "linux.sys_stats"
+    sys_stats_config {
+      stat_period_ms: 1000
+      stat_counters: STAT_CPU_TIMES
+      stat_counters: STAT_FORK_COUNT
+      cpufreq_period_ms: 1000
+    }
+  }
+}
+data_sources {
+  config {
+    name: "android.log"
+    android_log_config {
+    }
+  }
+}
+data_sources {
+  config {
+    name: "android.surfaceflinger.frametimeline"
+  }
+}
+duration_ms: 15000
+write_into_file: true
+max_file_size_bytes: 134217728

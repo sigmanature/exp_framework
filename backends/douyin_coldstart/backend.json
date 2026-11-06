@@ -1,0 +1,73 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "单应用冷启动（douyin_coldstart.sh 原脚本）：自身负责每轮 reboot、锁频、drop_caches、perfetto trace 与 mmaplock_latency 采集。expf 只负责排队、轮次、产物归档；请把 precondition.restart 设为 false，平台 cooldown/lock_freq 设为 false。启动 Activity 由 app_pkg 在设备上自动解析，换应用只改 app_pkg。",
+  "runs_on": "host",
+  "entry": "run.sh",
+  "params": {
+    "group": {
+      "type": "string",
+      "enum": [
+        "16k",
+        "4k"
+      ],
+      "default": "16k",
+      "description": "16k=fs_disable_large_folio0+mthp always；4k=fs_disable_large_folio1+mthp never"
+    },
+    "app_pkg": {
+      "type": "string",
+      "default": "com.ss.android.ugc.aweme.lite",
+      "description": "被测应用包名：force-stop、pid 轮询、perfetto/smaps 过滤、Displayed 匹配都用它；启动 Activity 由它自动解析，换应用只改这一项"
+    },
+    "settle_s": {
+      "type": "integer",
+      "default": 45,
+      "description": "解锁后稳定窗秒数（UNLOCK_SETTLE_S）"
+    },
+    "lock_pct": {
+      "type": "integer",
+      "default": 75,
+      "description": "global_freq_lock 百分比；0=脚本默认锁 cpuinfo_max"
+    },
+    "offbig": {
+      "type": "integer",
+      "default": 1,
+      "description": "1=关 cpu7 大核（脚本默认行为）"
+    },
+    "cpu_list": {
+      "type": "string",
+      "default": "0,1,2,3,4,5,6",
+      "description": "脚本 governor 锁频的核列表"
+    },
+    "strip_dr": {
+      "type": "integer",
+      "default": 1,
+      "description": "readahead_strip_dr（1=开）"
+    },
+    "eexist_skip": {
+      "type": "integer",
+      "default": 1,
+      "description": "readahead_eexist_skip（1=开）"
+    },
+    "retry_min": {
+      "type": "integer",
+      "default": 1,
+      "description": "readahead_retry_min（1=开）"
+    },
+    "min_order": {
+      "type": "integer",
+      "default": 2,
+      "description": "readahead min_order（/sys/kernel/mm/readahead/min_order；16K 需要 2）"
+    },
+    "strip_kswapd": {
+      "type": "integer",
+      "default": 1,
+      "description": "readahead_strip_kswapd（高阶文件 folio 不唤醒 kswapd）"
+    },
+    "fadvise_order2": {
+      "type": "integer",
+      "default": 1,
+      "description": "readahead_fadvise_order2：1=fadvise/read 走 page_cache_ra_order（可出高阶 folio），0=原 unbounded 路径"
+    }
+  }
+}

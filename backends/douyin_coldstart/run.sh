@@ -1,0 +1,110 @@
+#!/bin/bash
+# douyin_coldstart 后端入口（host 侧）：把 douyin_coldstart.sh 包装成 expf 后端。
+# 约定：
+#   - 脚本自己负责 reboot / 锁频 / drop_caches / perfetto / mmaplock_latency
+#   - expf 只给 serial、轮次和参数；precondition.restart 必须为 false
+# 参数由 expf 按 --key value 传入；输出写到 $EXPF_OUT。
+set -u
+
+PKG="$(cd "$(dirname "$0")" && pwd)"
+SRC=/mnt/hdd/douyin-mmap-coldstart/scripts
+OUT="${EXPF_OUT:-/tmp/douyin_backend_out}"
+SERIAL="${EXPF_SERIAL:-}"
+
+GROUP=16k
+APP_PKG=com.ss.android.ugc.aweme.lite
+SETTLE=45
+LOCK_PCT=75
+STRIP_DR=1
+STRIP_KSWAPD=1
+EEXIST_SKIP=1
+RETRY_MIN=1
+MIN_ORDER=2
+FADVISE_ORDER2=1
+OFFBIG=1
+CPU_LIST=0,1,2,3,4,5,6
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --group) GROUP="$2"; shift 2;;
+    --app_pkg) APP_PKG="$2"; shift 2;;
+    --settle_s) SETTLE="$2"; shift 2;;
+    --lock_pct) LOCK_PCT="$2"; shift 2;;
+    --strip_dr) STRIP_DR="$2"; shift 2;;
+    --strip_kswapd) STRIP_KSWAPD="$2"; shift 2;;
+    --eexist_skip) EEXIST_SKIP="$2"; shift 2;;
+    --retry_min) RETRY_MIN="$2"; shift 2;;
+    --min_order) MIN_ORDER="$2"; shift 2;;
+    --fadvise_order2) FADVISE_ORDER2="$2"; shift 2;;
+    --offbig) OFFBIG="$2"; shift 2;;
+    --cpu_list) CPU_LIST="$2"; shift 2;;
+    *) echo "unknown arg: $1" >&2; exit 2;;
+  esac
+done
+
+[ -n "$SERIAL" ] || { echo "EXPF_SERIAL is empty" >&2; exit 2; }
+
+# 启动组件由包名解析（换应用只改 app_pkg）
+APP_ENTRY=$(adb -s "$SERIAL" shell "cmd package resolve-activity --brief $APP_PKG" 2>/dev/null | tail -1 | tr -d '\r')
+case "$APP_ENTRY" in
+  "$APP_PKG"/*) ;;
+  *) echo "cannot resolve launch activity for $APP_PKG (got '$APP_ENTRY')" >&2; exit 2;;
+esac
+
+mkdir -p "$OUT"
+WORK="$OUT/work"
+rm -rf "$WORK"
+mkdir -p "$WORK/results" "$WORK/logs"
+
+cp "$PKG/douyin_coldstart.sh" "$WORK/"
+cp "$PKG/perfetto_round.cfg.txt" "$WORK/"
+cp "$PKG/mlat_start.sh" "$WORK/"
+cp "$PKG/smaps_dump.sh" "$WORK/"
+if [ -x "$SRC/mmaplock_latency" ]; then
+  ln -sf "$SRC/mmaplock_latency" "$WORK/mmaplock_latency"
+else
+  echo "missing $SRC/mmaplock_latency" >&2
+  exit 2
+fi
+
+cat > "$WORK/config.env" <<EOF
+SERIAL=$SERIAL
+APP_PKG=$APP_PKG
+APP_ENTRY=$APP_ENTRY
+ROUNDS=1
+AL_TAGS=""
+AL_IMGS=""
+CPU_LIST=$CPU_LIST
+OFFBIG=$OFFBIG
+OFFBIG_CPUS=7
+UNLOCK_SETTLE_S=$SETTLE
+DISP_WAIT_S=60
+DSTATE_FINISH_S=5
+MLAT_S=8
+MLAT_T_US=100
+ROUND_GAP_COOLDOWN=0
+COOLDOWN_MAX_S=300
+COOL_BIG_C=50
+COOL_MID_C=55
+DELETE_ACCOUNT=0
+GROUP=$GROUP
+LOCK_PCT=$LOCK_PCT
+STRIP_DR=$STRIP_DR
+STRIP_KSWAPD=$STRIP_KSWAPD
+EEXIST_SKIP=$EEXIST_SKIP
+RETRY_MIN=$RETRY_MIN
+MIN_ORDER=$MIN_ORDER
+FADVISE_ORDER2=$FADVISE_ORDER2
+EOF
+
+echo "[douyin_coldstart] serial=$SERIAL group=$GROUP lock_pct=$LOCK_PCT settle=${SETTLE}s"
+cd "$WORK"
+bash douyin_coldstart.sh 1 2>&1 | tee "$OUT/run.log"
+rc=${PIPESTATUS[0]}
+
+# 移动而不是拷贝：trace 约 38MB/轮，避免产物里出现两份
+rm -rf "$OUT/results" "$OUT/logs"
+mv "$WORK/results" "$OUT/results" 2>/dev/null || mkdir -p "$OUT/results"
+mv "$WORK/logs" "$OUT/logs" 2>/dev/null || mkdir -p "$OUT/logs"
+echo "[douyin_coldstart] exit=$rc results=$(ls "$OUT/results" 2>/dev/null | wc -l) files"
+exit "$rc"
