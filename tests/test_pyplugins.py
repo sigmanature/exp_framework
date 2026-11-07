@@ -163,9 +163,10 @@ class BackendPluginTest(PluginDirCase):
         self.load_all()
         self.assertEqual(_errors(_cfg(backend={"name": "free", "config": {"anything": 1}})), "")
 
-    def test_builtin_backends_are_untouched_by_the_params_machinery(self):
-        self.assertIsNone(REGISTRY["memstress"].declared_params())
+    def test_builtin_backend_params_are_declared_and_checked(self):
+        self.assertIsNotNone(REGISTRY["memstress"].declared_params())
         self.assertEqual(_errors(_cfg(backend={"name": "memstress", "config": {"packages": ["a.b"]}})), "")
+        self.assertIn("未知参数", _errors(_cfg(backend={"name": "memstress", "config": {"clear_logcat": True}})))
 
 
 class SamplerPluginTest(PluginDirCase):

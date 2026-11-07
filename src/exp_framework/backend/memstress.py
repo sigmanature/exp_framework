@@ -393,6 +393,71 @@ echo "total_cycles=$MAX_CYCLES total_ok=$total_ok total_err=$total_err" > "$DONE
 class Memstress(Experiment):
     description = "app 冷启动压力循环（包解析、设备端 cycle runner、完成轮询、产物拉取）"
     requires_os = ("android",)
+    params = {
+        "packages": {
+            "type": "array", "items": {"type": "string"}, "default": [],
+            "description": "参与冷启动的应用包名列表（每 cycle 从中洗牌取 burst_size 个）"},
+        "max_cycles": {
+            "type": "integer", "default": 50,
+            "description": "总 cycle 数；每个 cycle 启动 burst_size 个应用"},
+        "burst_size": {
+            "type": "integer", "default": 4,
+            "description": "每 cycle 取几个应用冷启动"},
+        "hold_ms": {
+            "type": "integer", "default": 15,
+            "description": "同一 cycle 内两次启动之间的 hold 毫秒"},
+        "launch_gap_ms": {
+            "type": "integer", "default": 15,
+            "description": "同一 cycle 内 am start 的间隔毫秒"},
+        "cycle_sleep_ms": {
+            "type": "integer", "default": 1000,
+            "description": "cycle 之间的间隔毫秒"},
+        "pre_launch_settle_ms": {
+            "type": "integer", "default": 300,
+            "description": "每轮开始前静置毫秒"},
+        "seed": {
+            "type": "integer",
+            "description": "洗牌随机种子；不写 = 每次随机"},
+        "mode": {
+            "type": "string", "enum": ["launch_only"], "default": "launch_only",
+            "description": "负载模式（当前只支持 launch_only）"},
+        "home_after_launch": {
+            "type": "boolean", "default": True,
+            "description": "启动后是否按 HOME 回桌面"},
+        "home_before_launch": {
+            "type": "boolean", "default": False,
+            "description": "每次启动前是否先按 HOME"},
+        "proact_keeper": {
+            "type": "integer", "default": 0,
+            "description": "每 100ms 写 compaction_proactiveness 的常驻进程；0=关闭，其他值=写入的 proactiveness"},
+        "prefrag": {
+            "type": "object", "default": {},
+            "description": "打碎配置（enabled/buddy_threshold/max_swipes/gap_s/killall_before/killall_only/lmkd_off）"},
+        "adb_fail_timeout": {
+            "type": "integer", "default": 5,
+            "description": "adb 连续失败多少秒判定设备丢失"},
+        "heartbeat_timeout_s": {
+            "type": "integer", "default": 0,
+            "description": "设备心跳超时秒数；0=不启用"},
+        "stop_grace_s": {
+            "type": "integer", "default": 5,
+            "description": "停止时留给设备端收尾的宽限秒数"},
+        "synthetic_vma_count_scale": {
+            "type": "number", "default": 1.0,
+            "description": "合成负载的 VMA 数量缩放（zz_mthp_vma_count_scale）"},
+        "synthetic_anon_vma_size_scale": {
+            "type": "number", "default": 1.0,
+            "description": "合成负载的匿名 VMA 大小缩放（zz_mthp_anon_vma_size_scale）"},
+        "synthetic_cow_pages_scale": {
+            "type": "number", "default": 1.0,
+            "description": "合成负载的 COW 页数缩放（zz_mthp_cow_pages_scale）"},
+        "synthetic_filemap_size_scale": {
+            "type": "number", "default": 1.0,
+            "description": "合成负载的 filemap 大小缩放（zz_mthp_filemap_size_scale）"},
+        "synthetic_dlopen_lib_count_scale": {
+            "type": "number", "default": 1.0,
+            "description": "合成负载的 dlopen 库数量缩放（zz_mthp_dlopen_lib_count_scale）"},
+    }
     outputs = {
         "memstress/cycle_timing.json": "result", "memstress/cycle_timing.md": "result",
         "memstress/cycle_log.jsonl": "sample",

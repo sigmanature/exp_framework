@@ -15,6 +15,13 @@ from exp_framework.experiment.experiment import Experiment, register
 
 @register("idle")
 class Idle(Experiment):
+    description = "什么都不跑，只等待；配合采样器就是“只采样”（expf sample 用它）"
+    requires_root = False          # 不碰设备
+    params = {
+        "duration_s": {
+            "type": "number", "default": 0,
+            "description": "等待秒数；0=一直等到被停止"},
+    }
     def prepare(self) -> Dict[str, Any]:
         return {"idle": True}
 

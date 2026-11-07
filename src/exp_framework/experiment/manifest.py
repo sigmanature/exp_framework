@@ -28,12 +28,12 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 SCHEMA_VERSION = 1
 KINDS = ("sampler", "backend")
 RUNS_ON = ("device", "host")
-PARAM_TYPES = ("boolean", "integer", "number", "string", "array")
+PARAM_TYPES = ("boolean", "integer", "number", "string", "array", "object")
 SCALAR_TYPES = ("boolean", "integer", "number", "string")
 FORMATS = ("kv", "rows")
 STAGES = ("start", "stop")
 
-_COMMON_KEYS = ("$schema", "schema", "description", "runs_on", "params", "entry")
+_COMMON_KEYS = ("$schema", "schema", "description", "runs_on", "requires_root", "params", "entry")
 _TOP_KEYS = {
     "sampler": _COMMON_KEYS + ("source",),
     "backend": _COMMON_KEYS + ("prepare", "cleanup"),
@@ -65,6 +65,11 @@ class Manifest:
     prepare: Optional[Path] = None
     cleanup: Optional[Path] = None
     raw: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def requires_root(self) -> bool:
+        """这个包在设备 / 主机上运行时是否需要 root。没写 = 需要（保守默认）。"""
+        return bool(self.raw.get("requires_root", True))
 
     @property
     def manifest_path(self) -> Path:
@@ -106,6 +111,8 @@ def _infer_type(default: Any) -> Optional[str]:
         return "string"
     if isinstance(default, list):
         return "array"
+    if isinstance(default, dict):
+        return "object"
     return None
 
 
@@ -120,6 +127,8 @@ def _type_ok(value: Any, typ: str) -> bool:
         return isinstance(value, str)
     if typ == "array":
         return isinstance(value, list)
+    if typ == "object":
+        return isinstance(value, dict)
     return False
 
 
@@ -295,6 +304,8 @@ def load_manifest(pkg_dir: Path, kind: str) -> Manifest:
     description = raw.get("description", pkg.name)
     if not isinstance(description, str):
         raise ManifestError(f"{where}: description 必须是字符串")
+    if "requires_root" in raw and not isinstance(raw["requires_root"], bool):
+        raise ManifestError(f"{where}: requires_root 必须是布尔（true / false），得到 {raw['requires_root']!r}")
 
     params: Optional[Dict[str, Dict[str, Any]]] = None
     if "params" in raw:
@@ -533,6 +544,7 @@ def json_schema(kind: str) -> Dict[str, Any]:
         "schema": {"const": SCHEMA_VERSION},
         "description": {"type": "string"},
         "runs_on": {"enum": list(RUNS_ON)},
+        "requires_root": {"type": "boolean"},
         "entry": {"type": "string", "minLength": 1},
         "params": {
             "type": "object",

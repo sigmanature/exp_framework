@@ -39,7 +39,16 @@ RESIDENT_LAUNCH_WAIT_S = 1.0
 
 @register("douyin_swipe")
 class DouyinSwipe(Experiment):
+    description = "抖音前台持续快速 swipe（网络开）+ 可选后台驻留 app 压力"
     requires_os = ("android",)
+    params = {
+        "background_packages": {
+            "type": "array", "items": {"type": "string"}, "default": [],
+            "description": "后台驻留的应用包名（空=只刷抖音）"},
+        "duration_s": {
+            "type": "integer", "default": 180,
+            "description": "持续 swipe 的时长（秒）"},
+    }
 
     def _cfg(self, key: str, default=None):
         return self.backend_config.get(key, default)
