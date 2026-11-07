@@ -78,6 +78,11 @@
       "type": "integer",
       "default": 60,
       "description": "pg_lifecycle 最大运行秒数（正常由 stop 文件提前结束；这是兜底上限）"
+    },
+    "lock_cpu": {
+      "type": "integer",
+      "default": 1,
+      "description": "1=锁频（governor=performance 且 max/min=cpuinfo_max）；0=完全不锁频，用系统默认调频（观察自然波动时用）"
     }
   }
 }

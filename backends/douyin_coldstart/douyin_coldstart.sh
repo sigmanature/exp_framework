@@ -213,8 +213,12 @@ reboot_and_prep(){
     sleep 1
     log "OFFBIG: cpus online now $(adb$A shell "su -c 'cat /sys/devices/system/cpu/online'" 2>/dev/null | tr -d '\r')"
   fi
-  # ---- 锁频: governor=performance + max/min 锁到 cpuinfo_max (标准接口) ----
-  lock_cpufreq
+  # ---- 锁频: LOCK_CPU=1 时 governor=performance + max/min 锁到 cpuinfo_max ----
+  if [ "${LOCK_CPU:-1}" = "1" ]; then
+    lock_cpufreq
+  else
+    log "LOCK_CPU=0: skip lock_cpufreq (natural frequency scaling)"
+  fi
   lock_freq_pct || exit 1
   # ---- push 本轮要用的工具 (mlat BPF 采集器 + 设备端 wrapper) ----
   adb$A push "$ROOTDIR/mmaplock_latency" /data/local/tmp/mmaplock_latency >/dev/null 2>&1
