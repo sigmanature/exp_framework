@@ -251,6 +251,10 @@ fi
 
 total_ok=0
 total_err=0
+# am start -W 汇总：SUM_UP=uptime 墙钟累加(s)，SUM_TT=am -W 自报 TotalTime 累加(ms)
+SUM_UP=0.00
+SUM_TT=0
+SUM_TT_N=0
 
 for cycle in $(seq 1 $MAX_CYCLES); do
   [ -e "$STOP" ] && {{ echo "stopped cycle=$cycle" > "$DONE"; exit 143; }}
@@ -307,6 +311,12 @@ for cycle in $(seq 1 $MAX_CYCLES); do
     ts_end=$(awk '{{print $1}}' /proc/uptime)
     elapsed=$(awk -v a="$ts_start" -v b="$ts_end" 'BEGIN {{printf "%.2f", b - a}}')
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$comp" "$_ltype" "$ts_start" "$elapsed" >> "$LTYPES"
+    # am start -W 自报的 TotalTime（ms），和上面的 uptime elapsed 分开累计
+    _tt=$(printf '%s\n' "$output" | awk -F: '/TotalTime/ {{gsub(/[^0-9]/,"",$2); print $2; exit}}')
+    [ -z "$_tt" ] && _tt=0
+    SUM_UP=$(awk -v a="$SUM_UP" -v b="$elapsed" 'BEGIN {{printf "%.2f", a + b}}')
+    SUM_TT=$(awk -v a="$SUM_TT" -v b="$_tt" 'BEGIN {{printf "%.0f", a + b}}')
+    [ "$_tt" -gt 0 ] && SUM_TT_N=$((SUM_TT_N + 1))
     _pid1=$(pidof "$_pkg" 2>/dev/null | head -1)
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$_pkg" "$_ltype" post_launch "${{_pid1:-0}}" "$(procstat "${{_pid1:-}}")" "$elapsed" >> "$LMETRICS"
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$_pkg" "$_ltype" post_launch "$(procmem "${{_pid1:-}}")" >> "$RMETRICS"
@@ -361,6 +371,17 @@ for cycle in $(seq 1 $MAX_CYCLES); do
 done
 
 awk '{{print $1}}' /proc/uptime > "$WEND"
+
+# ---- am start -W 汇总：uptime 墙钟 vs am -W 自报 TotalTime ----
+_ratio=$(awk -v u="$SUM_UP" -v t="$SUM_TT" 'BEGIN {{ if (t > 0) printf "%.2f", u * 1000 / t; else print "n/a" }}')
+{{
+  echo "=== am start -W timing summary ==="
+  echo "launches_with_totaltime=$SUM_TT_N"
+  echo "sum_uptime_elapsed_s=$SUM_UP"
+  echo "sum_am_total_ms=$SUM_TT"
+  echo "ratio_uptime_over_totaltime=$_ratio"
+}} | tee /data/local/tmp/memstress_timing_summary.txt
+
 echo "total_cycles=$MAX_CYCLES total_ok=$total_ok total_err=$total_err" > "$DONE"
 """
     return script
@@ -370,6 +391,7 @@ echo "total_cycles=$MAX_CYCLES total_ok=$total_ok total_err=$total_err" > "$DONE
 
 @register("memstress")
 class Memstress(Experiment):
+    description = "app 冷启动压力循环（包解析、设备端 cycle runner、完成轮询、产物拉取）"
     requires_os = ("android",)
     outputs = {
         "memstress/cycle_timing.json": "result", "memstress/cycle_timing.md": "result",
@@ -379,6 +401,7 @@ class Memstress(Experiment):
         "memstress/dumpsys_meminfo_start.txt": "sample", "memstress/workload_end.txt": "sample",
         "memstress/device_done.txt": "evidence", "memstress/hang_snapshot.log": "evidence",
         "memstress/launch_failures.txt": "evidence",
+        "memstress/timing_summary.txt": "result",
         "memstress/runner_self.log": "log",
         "memstress/*.sh": "script",
         "memstress/resolved_activities.json": "config",
@@ -746,12 +769,20 @@ rm -f "$PID"
             ("/data/local/tmp/memstress_done", "device_done.txt"),
             ("/data/local/tmp/hang_snapshot.log", "hang_snapshot.log"),
             ("/data/local/tmp/runner_self.log", "runner_self.log"),
+            ("/data/local/tmp/memstress_timing_summary.txt", "timing_summary.txt"),
         ):
             try:
                 transport.pull(self.serial, remote, self.work_dir / local, timeout_s=30,
                                stop_event=self.stop_event)
             except Exception:
                 pass
+
+        # am start -W 汇总（设备端已 tee 到 timing_summary.txt）
+        _tsum = self.work_dir / "timing_summary.txt"
+        if _tsum.exists():
+            _txt = _tsum.read_text(encoding="utf-8", errors="ignore").strip()
+            if _txt:
+                print(f"[{self.serial}] {_txt}", file=sys.stderr)
 
         # 解析 cycle_log.jsonl / cycle_timing / launch gate
         launch_failures: List[str] = []
