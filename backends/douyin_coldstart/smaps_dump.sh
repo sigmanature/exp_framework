@@ -32,6 +32,8 @@ while [ "$i" -lt "$MAX_FILES" ] && [ "$STOP" = "0" ]; do
     TS=$(date +%s%N)
     cat "/proc/$PID/smaps" > "$OUT/smaps_${i}_${TS}_${PID}.txt" 2>/dev/null
     cat "/proc/$PID/status" > "$OUT/status_${i}_${TS}_${PID}.txt" 2>/dev/null
+    # minflt/majflt 等计数（用于看冷启动缺页，尤其 16K 大 folio 是否减少 major fault）
+    cat "/proc/$PID/stat" > "$OUT/stat_${i}_${TS}_${PID}.txt" 2>/dev/null
     echo "smaps_dump: [$i] pid=$PID -> smaps_${i}_${TS}_${PID}.txt"
   else
     echo "smaps_dump: [$i] pid not found ($PKG)"
