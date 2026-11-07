@@ -27,11 +27,9 @@ LOCK_PCT=${LOCK_PCT:-0}  # 0=脚本默认(cpuinfo_max)，50/75/100=global_freq_l
 SERIAL=${SERIAL:-}
 [ -n "$SERIAL" ] && A=" -s $SERIAL" || A=""
 
-# 启动组件：未显式给出时按包名在设备上解析（换应用只改 APP_PKG）
-if [ -z "${APP_ENTRY:-}" ]; then
-  APP_ENTRY=$(adb$A shell "cmd package resolve-activity --brief $APP_PKG" 2>/dev/null | tail -1 | tr -d '\r')
-fi
-[ -n "${APP_ENTRY:-}" ] || { echo "APP_ENTRY unresolved for APP_PKG=$APP_PKG" >&2; exit 2; }
+# 启动组件：这里不强制解析。
+# 设备刚 reboot 时 PackageManager 可能还没就绪，解析会拿到空；
+# 真正解析放在 reboot_and_prep() 的 boot_completed 之后（见下方）。
 N=${1:-${ROUNDS:-1}}
 mkdir -p "$ROOTDIR/logs" "$ROOTDIR/results"
 OUT=$ROOTDIR/results/coldstart_$(date +%Y%m%d_%H%M%S).csv
@@ -191,6 +189,21 @@ reboot_and_prep(){
     [ "$n" -ge 60 ] && { log "ERROR: boot not completed in 180s"; exit 1; }
   done
   log "boot completed"
+  # ---- 启动 Activity 解析：必须在 boot 完成、PM 就绪之后 ----
+  if [ -z "${APP_ENTRY:-}" ]; then
+    for _k in 1 2 3 4 5; do
+      APP_ENTRY=$(adb$A shell "cmd package resolve-activity --brief $APP_PKG" 2>/dev/null | tail -1 | tr -d '\r')
+      case "$APP_ENTRY" in
+        "$APP_PKG"/*) break;;
+        *) APP_ENTRY=""; sleep 3;;
+      esac
+    done
+    if [ -z "$APP_ENTRY" ]; then
+      log "ERROR: cannot resolve launch activity for $APP_PKG after boot"
+      exit 1
+    fi
+    log "resolved APP_ENTRY=$APP_ENTRY"
+  fi
   apply_group || exit 1
   # ---- 关大核 (OFFBIG=1 时): 每轮 reboot 会恢复全核, 所以每轮重做 ----
   if [ "${OFFBIG:-0}" = "1" ]; then

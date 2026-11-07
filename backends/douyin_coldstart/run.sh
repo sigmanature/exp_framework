@@ -50,11 +50,18 @@ done
 [ -n "$SERIAL" ] || { echo "EXPF_SERIAL is empty" >&2; exit 2; }
 
 # 启动组件由包名解析（换应用只改 app_pkg）
-APP_ENTRY=$(adb -s "$SERIAL" shell "cmd package resolve-activity --brief $APP_PKG" 2>/dev/null | tail -1 | tr -d '\r')
-case "$APP_ENTRY" in
-  "$APP_PKG"/*) ;;
-  *) echo "cannot resolve launch activity for $APP_PKG (got '$APP_ENTRY')" >&2; exit 2;;
-esac
+# 这里只做一次带重试的"尽力解析"：设备可能还没 boot 完（PackageManager 未就绪），
+# 解析不到不算失败——脚本会在 boot_completed 之后、unlock 之前再解析一次。
+APP_ENTRY=""
+for _i in 1 2 3 4 5; do
+  _t=$((20 * _i))
+  APP_ENTRY=$(timeout "$_t" adb -s "$SERIAL" shell "cmd package resolve-activity --brief $APP_PKG" 2>/dev/null | tail -1 | tr -d '\r')
+  case "$APP_ENTRY" in
+    "$APP_PKG"/*) break;;
+    *) APP_ENTRY=""; sleep 3;;
+  esac
+done
+[ -n "$APP_ENTRY" ] || echo "[douyin_coldstart] warn: resolve-activity 暂时失败，脚本会在 boot 后重试"
 
 mkdir -p "$OUT"
 WORK="$OUT/work"
