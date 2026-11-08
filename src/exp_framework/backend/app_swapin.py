@@ -82,6 +82,16 @@ class AppSwapin(Experiment):
         "pageout_cc": {
             "type": "string", "default": "aarch64-linux-gnu-gcc",
             "description": "编译 pageout_pid 的交叉编译器"},
+        "backend_lock_freq": {
+            "type": "boolean", "default": False,
+            "description": "true = 由本后端写 global_freq_lock；false = 交给 platform.lock_freq"},
+        "bind_mode": {
+            "type": "string", "default": "none",
+            "enum": ["none", "main", "main_render", "all"],
+            "description": "绑核方式：none / main / main_render / all（对目标应用所有进程）"},
+        "bind_cpu": {
+            "type": "integer", "default": 7,
+            "description": "绑核目标 CPU 编号"},
     }
 
     def _cfg(self, key: str, default=None):
@@ -112,6 +122,13 @@ class AppSwapin(Experiment):
         self.gap_s = float(self._cfg("gap_s", 2) or 2)
         if self.settle_s < 0 or self.gap_s < 0:
             raise RuntimeError("settle_s/gap_s 不能为负")
+        self.bind_mode = str(self._cfg("bind_mode", "none"))
+        if self.bind_mode not in ("none", "main", "main_render", "all"):
+            raise RuntimeError(
+                f"bad bind_mode {self.bind_mode!r} "
+                "(expect none/main/main_render/all)")
+        self.bind_cpu = self._int_cfg("bind_cpu", 7, 0, 7)
+        self.backend_lock_freq = bool(self._cfg("backend_lock_freq", False))
 
         framework_rounds = int(self.global_config.get("rounds", 1) or 1)
         if framework_rounds != 1:
@@ -130,6 +147,7 @@ class AppSwapin(Experiment):
         return {"mode": self.mode, "package": self.package,
                 "activity": self.activity or "(auto)", "rounds": self.rounds,
                 "settle_s": self.settle_s, "gap_s": self.gap_s,
+                "bind_mode": self.bind_mode, "bind_cpu": self.bind_cpu,
                 "freq_lock": freq_fields}
 
     def _ensure_framework(self) -> None:
@@ -230,16 +248,20 @@ class AppSwapin(Experiment):
         missing = [k for k in ("little", "mid", "big") if k not in lf]
         if missing:
             raise RuntimeError(f"lock_freq 缺 {missing}")
-        parts = []
-        for cpus, key in (((0, 1, 2, 3), "little"),
-                          ((4, 5), "mid"), ((6, 7), "big")):
-            for cpu in cpus:
-                parts.append(
-                    f"echo {int(lf[key])} > "
-                    f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/"
-                    "global_freq_lock 2>/dev/null")
-        transport.shell_root(
-            self.serial, "; ".join(parts), timeout_s=20, check=False)
+        if self.backend_lock_freq:
+            parts = []
+            for cpus, key in (((0, 1, 2, 3), "little"),
+                              ((4, 5), "mid"), ((6, 7), "big")):
+                for cpu in cpus:
+                    parts.append(
+                        f"echo {int(lf[key])} > "
+                        f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/"
+                        "global_freq_lock 2>/dev/null")
+            transport.shell_root(
+                self.serial, "; ".join(parts), timeout_s=20, check=False)
+        else:
+            print(f"[{self.serial}] backend_lock_freq=false："
+                  f"只回读 platform.lock_freq 的结果", file=sys.stderr)
 
         got = {}
         for cpu in (0, 4, 6, 7):
@@ -257,9 +279,13 @@ class AppSwapin(Experiment):
             want = str(int(lf[key]))
             val = got[f"cpu{cpu}"]
             if val and val != want:
-                raise RuntimeError(
-                    f"cpu{cpu} 锁频失败：want={want} got={val}")
-        return {"locked": True, **got}
+                if self.backend_lock_freq:
+                    raise RuntimeError(
+                        f"cpu{cpu} 锁频失败：want={want} got={val}")
+                print(f"[{self.serial}] WARN: cpu{cpu} freq={val} "
+                      f"!= want {want}（platform lock 可能没开）",
+                      file=sys.stderr)
+        return {"locked": self.backend_lock_freq, **got}
 
     # ---------------- run ----------------
 
@@ -267,7 +293,8 @@ class AppSwapin(Experiment):
         suffix = self.package.replace(".", "_")
         tsv = self.work_dir / f"app_swapin_{suffix}_{self.mode}.tsv"
         header = ("round pkg mode zram_alg bypass thp16k anon_kb base_ms "
-                  "po_ms delta_ms base_pswpin po_pswpin pageout_kb alive npid\n")
+                  "po_ms delta_ms base_pswpin po_pswpin pageout_kb alive npid "
+                  "bind_mode bind_cpu\n")
         tsv.write_text(header, encoding="utf-8")
         rounds_done = 0
         rows: List[Dict[str, str]] = []
@@ -279,10 +306,10 @@ class AppSwapin(Experiment):
         for r in range(1, self.rounds + 1):
             if self.stop_event.is_set():
                 break
+            act = self.activity or ""
             cmd = (f"sh {REMOTE_PROBE} {self.package} "
-                   f"{self.settle_s:g} {self.gap_s:g}")
-            if self.activity:
-                cmd += f" {self.activity}"
+                   f"{self.settle_s:g} {self.gap_s:g} '{act}' "
+                   f"{self.bind_mode} {self.bind_cpu}")
             timeout_s = max(120, int(self.settle_s + self.gap_s * 4 + 60))
             out = transport.shell_root(
                 self.serial, cmd, timeout_s=timeout_s, check=False)
@@ -319,7 +346,8 @@ class AppSwapin(Experiment):
                         f"{row['po_ms']} {row['delta_ms']} "
                         f"{row['base_pswpin']} {row['po_pswpin']} "
                         f"{row['pageout_kb']} {row['alive']} "
-                        f"{row['npid']}\n")
+                        f"{row['npid']} {self.bind_mode} "
+                        f"{self.bind_cpu}\n")
             rows.append(row)
             rounds_done += 1
             print(f"[{self.serial}] r{r}/{self.rounds} "
@@ -336,6 +364,7 @@ class AppSwapin(Experiment):
 
         return {"rounds_done": rounds_done, "tsv": str(tsv),
                 "pkg": self.package, "mode": self.mode,
+                "bind_mode": self.bind_mode, "bind_cpu": self.bind_cpu,
                 "rows": rows}
 
     @staticmethod
