@@ -121,7 +121,7 @@ class AppSwapin(Experiment):
 
         self._ensure_framework()
         self._push_tools()
-        self._lock_freq()
+        freq_fields = self._lock_freq()
 
         print(f"[{self.serial}] app_swapin mode={self.mode} "
               f"pkg={self.package} rounds={self.rounds} "
@@ -129,7 +129,8 @@ class AppSwapin(Experiment):
               f"(zram/THP 在 run 前设置并回读)", file=sys.stderr)
         return {"mode": self.mode, "package": self.package,
                 "activity": self.activity or "(auto)", "rounds": self.rounds,
-                "settle_s": self.settle_s, "gap_s": self.gap_s}
+                "settle_s": self.settle_s, "gap_s": self.gap_s,
+                "freq_lock": freq_fields}
 
     def _ensure_framework(self) -> None:
         pid = transport.shell_root(
@@ -218,12 +219,12 @@ class AppSwapin(Experiment):
             raise RuntimeError(
                 f"zram swap 未启用：/proc/swaps 里没有 {ZRAM_SWAP}")
 
-    def _lock_freq(self) -> None:
+    def _lock_freq(self) -> Dict[str, Any]:
         lf = self._cfg("lock_freq", DEFAULT_LOCK)
         if lf is False:
             print(f"[{self.serial}] WARN: lock_freq=false，频率不受控",
                   file=sys.stderr)
-            return
+            return {"locked": False}
         if not isinstance(lf, dict):
             raise RuntimeError(f"lock_freq 必须是对象或 false，得到 {lf!r}")
         missing = [k for k in ("little", "mid", "big") if k not in lf]
@@ -239,13 +240,26 @@ class AppSwapin(Experiment):
                     "global_freq_lock 2>/dev/null")
         transport.shell_root(
             self.serial, "; ".join(parts), timeout_s=20, check=False)
-        got = transport.shell_root(
-            self.serial,
-            "cat /sys/devices/system/cpu/cpu7/cpufreq/global_freq_lock",
-            timeout_s=15, check=False).strip()
-        if got and got != str(int(lf["big"])):
-            raise RuntimeError(
-                f"big core 锁频失败：want={lf['big']} got={got}")
+
+        got = {}
+        for cpu in (0, 4, 6, 7):
+            got[f"cpu{cpu}"] = transport.shell_root(
+                self.serial,
+                f"cat /sys/devices/system/cpu/cpu{cpu}/cpufreq/"
+                "global_freq_lock", timeout_s=15, check=False).strip()
+        print(f"[{self.serial}] lock_freq readback: "
+              f"cpu0={got['cpu0']} cpu4={got['cpu4']} "
+              f"cpu6={got['cpu6']} cpu7={got['cpu7']} "
+              f"(want {lf['little']}/{lf['mid']}/{lf['big']})",
+              file=sys.stderr)
+        for cpu, key in ((0, "little"), (4, "mid"), (6, "big"),
+                         (7, "big")):
+            want = str(int(lf[key]))
+            val = got[f"cpu{cpu}"]
+            if val and val != want:
+                raise RuntimeError(
+                    f"cpu{cpu} 锁频失败：want={want} got={val}")
+        return {"locked": True, **got}
 
     # ---------------- run ----------------
 
