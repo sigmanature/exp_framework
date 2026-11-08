@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from exp_framework import transport
 from exp_framework.experiment.experiment import Experiment, register
+from exp_framework.utils.stop_control import StopModel, StopSpec
 
 MODES = {
     "4k": ("never", "1"),
@@ -40,6 +41,8 @@ DEFAULT_LOCK = {"little": 1328000, "mid": 1663000, "big": 2048000}
 TOOLS = Path(__file__).resolve().with_name("app_tools")
 REMOTE_PAGEOUT = "/data/local/tmp/pageout_pid"
 REMOTE_PROBE = "/data/local/tmp/app_swapin_probe.sh"
+STOP_TOKEN = "/data/local/tmp/app_swapin_probe.stop"
+STOP_PIDFILE = "/data/local/tmp/app_swapin_probe.pid"
 
 FW_START_TIMEOUT_S = 120
 
@@ -139,6 +142,21 @@ class AppSwapin(Experiment):
                 raise RuntimeError(
                     f"bind_mask 必须是十六进制，得到 {self.bind_mask!r}")
         self.backend_lock_freq = bool(self._cfg("backend_lock_freq", False))
+
+        residual_cmd = (
+            f"P=$(cat {STOP_PIDFILE} 2>/dev/null); "
+            'if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then '
+            'echo "probe pid=$P"; fi; '
+            f"pidof {self.package} | sed 's/^/app pid=/'")
+        self.stop_model = StopModel(
+            self.serial,
+            StopSpec(token=STOP_TOKEN, pidfile=STOP_PIDFILE,
+                     residual_cmd=residual_cmd, grace_s=5.0,
+                     poll_s=0.5, use_root=True),
+            log=lambda msg: print(msg, file=sys.stderr))
+        transport.shell_root(
+            self.serial, f"rm -f {STOP_TOKEN} {STOP_PIDFILE}",
+            timeout_s=15, check=False)
 
         framework_rounds = int(self.global_config.get("rounds", 1) or 1)
         if framework_rounds != 1:
@@ -317,6 +335,9 @@ class AppSwapin(Experiment):
         for r in range(1, self.rounds + 1):
             if self.stop_event.is_set():
                 break
+            transport.shell_root(
+                self.serial, f"rm -f {STOP_TOKEN} {STOP_PIDFILE}",
+                timeout_s=15, check=False)
             act = self.activity or ""
             cmd = (f"sh {REMOTE_PROBE} {self.package} "
                    f"{self.settle_s:g} {self.gap_s:g} '{act}' "
@@ -394,6 +415,12 @@ class AppSwapin(Experiment):
     # ---------------- cleanup ----------------
 
     def cleanup(self) -> None:
+        if getattr(self, "stop_model", None) is not None:
+            try:
+                self.stop_model.cleanup(grace_s=5.0)
+            except Exception as exc:
+                print(f"[{self.serial}] WARN: stop_model.cleanup: {exc}",
+                      file=sys.stderr)
         pkg = getattr(self, "package", "")
         if pkg:
             transport.shell_root(

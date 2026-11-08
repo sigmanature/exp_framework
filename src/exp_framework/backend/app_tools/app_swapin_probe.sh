@@ -9,6 +9,7 @@ bind_mode=${5:-none}
 bind_cpu=${6:-7}
 bind_mask=${7:-}
 
+echo $$ > /data/local/tmp/app_swapin_probe.pid
 wm dismiss-keyguard
 input keyevent KEYCODE_WAKEUP
 
@@ -98,3 +99,4 @@ ps3=$(awk '/^pswpin/{print $2}' /proc/vmstat)
 
 echo "APP_SWAPIN_RESULT pkg=$pkg anon_kb=$anon base_ms=${t0:--1} base_pswpin=$((ps1 - ps0)) pageout_kb=$((sw1 - sw0)) po_ms=${t1:--1} po_pswpin=$((ps3 - ps2)) alive=$alive npid=$npid bind=$bind_mode bind_cpu=$bind_cpu bind_mask=$bind_mask"
 am force-stop "$pkg"
+rm -f /data/local/tmp/app_swapin_probe.pid
