@@ -432,7 +432,7 @@ class Memstress(Experiment):
             "description": "每 100ms 写 compaction_proactiveness 的常驻进程；0=关闭，其他值=写入的 proactiveness"},
         "prefrag": {
             "type": "object", "default": {},
-            "description": "打碎配置（enabled/buddy_threshold/max_swipes/gap_s/killall_before/killall_only/lmkd_off）"},
+            "description": "打碎配置（enabled/buddy_threshold/max_swipes/gap_s/killall_before/killall_only/lmkd_off/app）"},
         "adb_fail_timeout": {
             "type": "integer", "default": 5,
             "description": "adb 连续失败多少秒判定设备丢失"},
@@ -637,7 +637,8 @@ rm -f "$PID"
                 self.serial,
                 threshold=int(pm.get("buddy_threshold", 2000)),
                 max_swipes=int(pm.get("max_swipes", 400)),
-                gap_s=float(pm.get("gap_s", 0.1)))
+                gap_s=float(pm.get("gap_s", 0.1)),
+                pkg=str(pm.get("app", "com.ss.android.ugc.aweme")))
             set_network(self.serial, enabled=False)
         print(f"[{self.serial}] fragment result: {r}", file=sys.stderr)
         return {"fragment": r}

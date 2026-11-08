@@ -61,22 +61,26 @@ def set_network(serial: str, enabled: bool) -> None:
 
 def fragment_douyin_until(serial: str, threshold: int = 2000,
                             max_swipes: int = 400,
-                            gap_s: float = 0.5) -> Dict:
+                            gap_s: float = 0.5,
+                            pkg: str = "com.ss.android.ugc.aweme") -> Dict:
     """刷抖音直到 order2+ < threshold（每次 swipe 后采样），达标即停。
 
-    抖音打碎（用户确认的形态）：固定滑动坐标（屏幕中部，不下拉通知栏），
-    每 swipe 一次采样 /proc/buddyinfo——order2+ 降到阈值（默认 2000）就停，
-    打碎结束。返回 {swipes, final_o2, low_o2, threshold_met}。
+    pkg 默认完整版抖音；设备只装了极速版时可传
+    com.ss.android.ugc.aweme.lite（splash 类名相同）。
+    固定滑动坐标（屏幕中部，不下拉通知栏），每 swipe 一次采样
+    /proc/buddyinfo——order2+ 降到阈值（默认 2000）就停，打碎结束。
+    返回 {swipes, final_o2, low_o2, threshold_met, pkg}。
     """
     from exp_framework.utils.interactive import _swipe
 
+    activity = f"{pkg}/com.ss.android.ugc.aweme.splash.SplashActivity"
     result: Dict = {"swipes": 0, "final_o2": 0, "low_o2": 2**31,
-                    "threshold_met": False}
-    transport.shell_root(serial, "am force-stop com.ss.android.ugc.aweme",
+                    "threshold_met": False, "pkg": pkg}
+    transport.shell_root(serial, f"am force-stop {pkg}",
                              timeout_s=8, check=False)
     time.sleep(0.5)
     transport.shell_root(
-        serial, "am start -n com.ss.android.ugc.aweme/.splash.SplashActivity",
+        serial, f"am start -n {activity}",
         timeout_s=15, check=False)
     time.sleep(4.0)  # 首屏视频加载
 
