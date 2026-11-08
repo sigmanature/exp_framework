@@ -41,12 +41,13 @@ MANIFESTS: Dict[str, mf.Manifest] = {}
 class BackendHangError(RuntimeError):
     """后端卡死（静默超过 max_silence_s）。带诊断目录；runner 会据此重试。"""
 
-    def __init__(self, msg: str, diag_dir: Path):
+    def __init__(self, msg: str, diag_dir: Path, panic: bool = False):
         super().__init__(msg)
         self.diag_dir = diag_dir
+        self.panic = panic
 
 
-def _capture_hang_diag(self, m) -> Path:
+def _capture_hang_diag(self, m):
     """卡死时抓一份现场：host 端进程树/卡住的 adb + 设备端 logcat/ANR/vmstat/pstore。"""
     from exp_framework import transport
 
@@ -115,7 +116,19 @@ def _capture_hang_diag(self, m) -> Path:
                 out = f"<failed: {exc}>"
             (d / f"device_{name}.txt").write_text(out or "", encoding="utf-8")
 
-    return d
+    # 是否像 kernel panic：pstore 里有 panic/oops/watchdog 字样
+    panic = False
+    try:
+        sig = transport.shell(
+            self.serial,
+            "grep -aiE 'Kernel panic|Unable to handle|BUG:|watchdog|hard LOCKUP' "
+            "/sys/fs/pstore/console-ramoops* 2>/dev/null | tail -5",
+            timeout_s=15, check=False) or ""
+        panic = bool(sig.strip())
+        (d / "pstore_panic_signature.txt").write_text(sig, encoding="utf-8")
+    except Exception:
+        pass
+    return d, panic
 
 
 def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
@@ -198,7 +211,7 @@ def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
                     (getattr(self, "backend_config", None) or {}).get(
                         "max_silence_s", MAX_SILENCE_S) or MAX_SILENCE_S)
                 if now - last_output >= _max_silence:
-                    diag = _capture_hang_diag(self, m)
+                    diag, panic = _capture_hang_diag(self, m)
                     print(f"[{self.serial}] {m.name}: 已 {(now - last_output) / 60:.1f} 分钟没有新输出，"
                           f"判定卡死；诊断目录 {diag}", file=sys.stderr, flush=True)
                     stopped = True
@@ -209,7 +222,7 @@ def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
                     raise BackendHangError(
                         f"后端 {m.name} 卡死：{(now - last_output):.0f}s 没有新输出；"
                         f"诊断已保存 {diag}；卡住的 adb 命令行见 host_descendants.txt",
-                        diag)
+                        diag, panic)
                 time.sleep(POLL_S)
             self._relay(tail.read(final=True))        # 进程已退出：把最后的输出（含不完整的末行）也给出
             code = exec_proc.read_exit_code(self.handle)

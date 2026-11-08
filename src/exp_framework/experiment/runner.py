@@ -547,7 +547,15 @@ def _close_session(serial: str, out_dir: Path, sess: Any, session: RunSession,
     # 后端卡死（非内核 panic 的静默超时）：先清理设备，再把同一实验放回队头重试，
     # 最多 3 次；超过则按正常失败处理（告警并取消该实验，队列其它项不受影响）。
     from exp_framework.backend.packaged import BackendHangError
-    if isinstance(run_exc, BackendHangError):
+    if isinstance(run_exc, BackendHangError) and getattr(run_exc, "panic", False):
+        print(f"[{serial}] 后端卡死且 pstore 出现 panic/oops 迹象，判定为内核异常，"
+              f"不自动重试；诊断 {run_exc.diag_dir}", file=sys.stderr, flush=True)
+        try:
+            session.set_outcome("crash",
+                                detail=f"kernel panic suspected; diag={run_exc.diag_dir}")
+        except Exception:
+            pass
+    elif isinstance(run_exc, BackendHangError):
         try:
             device_cleanup(serial, backend, force=True)
         except BaseException as exc:
