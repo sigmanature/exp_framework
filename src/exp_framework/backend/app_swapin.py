@@ -98,6 +98,9 @@ class AppSwapin(Experiment):
         "bind_mask": {
             "type": "string", "default": "",
             "description": "CPU 亲和性掩码（十六进制，如 c0=CPU6-7、f0=CPU4-7）；非空时对应用所有线程生效，忽略 bind_mode"},
+        "target_mb": {
+            "type": "integer", "default": 0,
+            "description": "pageout 目标实际换出量（MB）；0 = 扫全部 anon。达到目标即停止"},
     }
 
     def _cfg(self, key: str, default=None):
@@ -142,6 +145,7 @@ class AppSwapin(Experiment):
                 raise RuntimeError(
                     f"bind_mask 必须是十六进制，得到 {self.bind_mask!r}")
         self.backend_lock_freq = bool(self._cfg("backend_lock_freq", False))
+        self.target_mb = self._int_cfg("target_mb", 0, 0, 8192)
 
         residual_cmd = (
             f"P=$(cat {STOP_PIDFILE} 2>/dev/null); "
@@ -176,7 +180,7 @@ class AppSwapin(Experiment):
                 "activity": self.activity or "(auto)", "rounds": self.rounds,
                 "settle_s": self.settle_s, "gap_s": self.gap_s,
                 "bind_mode": self.bind_mode, "bind_cpu": self.bind_cpu,
-                "bind_mask": self.bind_mask,
+                "bind_mask": self.bind_mask, "target_mb": self.target_mb,
                 "freq_lock": freq_fields}
 
     def _ensure_framework(self) -> None:
@@ -323,7 +327,7 @@ class AppSwapin(Experiment):
         tsv = self.work_dir / f"app_swapin_{suffix}_{self.mode}.tsv"
         header = ("round pkg mode zram_alg bypass thp16k anon_kb base_ms "
                   "po_ms delta_ms base_pswpin po_pswpin pageout_kb alive npid "
-                  "bind_mode bind_cpu bind_mask\n")
+                  "bind_mode bind_cpu bind_mask target_mb\n")
         tsv.write_text(header, encoding="utf-8")
         rounds_done = 0
         rows: List[Dict[str, str]] = []
@@ -341,7 +345,8 @@ class AppSwapin(Experiment):
             act = self.activity or ""
             cmd = (f"sh {REMOTE_PROBE} {self.package} "
                    f"{self.settle_s:g} {self.gap_s:g} '{act}' "
-                   f"{self.bind_mode} {self.bind_cpu} {self.bind_mask}")
+                   f"{self.bind_mode} {self.bind_cpu} {self.bind_mask} "
+                   f"{self.target_mb}")
             timeout_s = max(120, int(self.settle_s + self.gap_s * 4 + 60))
             out = transport.shell_root(
                 self.serial, cmd, timeout_s=timeout_s, check=False)
@@ -379,7 +384,8 @@ class AppSwapin(Experiment):
                         f"{row['base_pswpin']} {row['po_pswpin']} "
                         f"{row['pageout_kb']} {row['alive']} "
                         f"{row['npid']} {self.bind_mode} "
-                        f"{self.bind_cpu} {self.bind_mask}\n")
+                        f"{self.bind_cpu} {self.bind_mask} "
+                        f"{self.target_mb}\n")
             rows.append(row)
             rounds_done += 1
             print(f"[{self.serial}] r{r}/{self.rounds} "
@@ -397,7 +403,8 @@ class AppSwapin(Experiment):
         return {"rounds_done": rounds_done, "tsv": str(tsv),
                 "pkg": self.package, "mode": self.mode,
                 "bind_mode": self.bind_mode, "bind_cpu": self.bind_cpu,
-                "bind_mask": self.bind_mask, "rows": rows}
+                "bind_mask": self.bind_mask, "target_mb": self.target_mb,
+                "rows": rows}
 
     @staticmethod
     def _parse(out: str) -> Dict[str, str]:

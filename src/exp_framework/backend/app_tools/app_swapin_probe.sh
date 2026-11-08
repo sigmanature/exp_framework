@@ -8,6 +8,7 @@ act=${4:-}
 bind_mode=${5:-none}
 bind_cpu=${6:-7}
 bind_mask=${7:-}
+target_mb=${8:-0}
 
 echo $$ > /data/local/tmp/app_swapin_probe.pid
 wm dismiss-keyguard
@@ -32,6 +33,14 @@ case "$TOP" in
 esac
 
 PIDS=$(ps -A -o PID,NAME | awk -v p="$pkg" '$2 == p || index($2, p ":") == 1 {print $1}')
+sum_swap() {
+	t=0
+	for q in $PIDS; do
+		s=$(awk '/^VmSwap:/{print $2}' /proc/$q/status 2>/dev/null)
+		t=$((t + ${s:-0}))
+	done
+	echo "$t"
+}
 anon=0
 sw0=0
 npid=0
@@ -82,9 +91,29 @@ ps1=$(awk '/^pswpin/{print $2}' /proc/vmstat)
 input keyevent KEYCODE_HOME
 wm dismiss-keyguard
 sleep "$gap"
-for p in $PIDS; do
-	/data/local/tmp/pageout_pid "$p" >/dev/null 2>&1
-done
+sw0=$(sum_swap)
+target_kb=$((target_mb * 1024))
+if [ "$target_kb" -gt 0 ]; then
+	for p in $PIDS; do
+		/data/local/tmp/pageout_pid "$p" >/dev/null 2>&1 &
+		pp=$!
+		while kill -0 "$pp" 2>/dev/null; do
+			cur=$(sum_swap)
+			if [ $((cur - sw0)) -ge "$target_kb" ]; then
+				kill "$pp" 2>/dev/null
+				break
+			fi
+			sleep 0.05
+		done
+		wait "$pp" 2>/dev/null
+		cur=$(sum_swap)
+		[ $((cur - sw0)) -ge "$target_kb" ] && break
+	done
+else
+	for p in $PIDS; do
+		/data/local/tmp/pageout_pid "$p" >/dev/null 2>&1
+	done
+fi
 sw1=0
 alive=0
 for p in $PIDS; do
@@ -97,6 +126,6 @@ ps2=$(awk '/^pswpin/{print $2}' /proc/vmstat)
 t1=$(timeout 30 am start -W -n "$TOP" | awk '/TotalTime:/{print $2}')
 ps3=$(awk '/^pswpin/{print $2}' /proc/vmstat)
 
-echo "APP_SWAPIN_RESULT pkg=$pkg anon_kb=$anon base_ms=${t0:--1} base_pswpin=$((ps1 - ps0)) pageout_kb=$((sw1 - sw0)) po_ms=${t1:--1} po_pswpin=$((ps3 - ps2)) alive=$alive npid=$npid bind=$bind_mode bind_cpu=$bind_cpu bind_mask=$bind_mask"
+echo "APP_SWAPIN_RESULT pkg=$pkg anon_kb=$anon base_ms=${t0:--1} base_pswpin=$((ps1 - ps0)) pageout_kb=$((sw1 - sw0)) po_ms=${t1:--1} po_pswpin=$((ps3 - ps2)) alive=$alive npid=$npid bind=$bind_mode bind_cpu=$bind_cpu bind_mask=$bind_mask target_mb=$target_mb"
 am force-stop "$pkg"
 rm -f /data/local/tmp/app_swapin_probe.pid
