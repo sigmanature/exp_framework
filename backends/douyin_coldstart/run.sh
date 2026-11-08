@@ -25,6 +25,10 @@ FADVISE_ORDER2=1
 PGLIFE=1
 PGL_DUR=60
 PGL_READY_POLLS=200
+SMAPS2=0
+SMAPS2_MS=5
+SMAPS2_TAIL_MS=1000,3000
+SMAPS2_STOP_S=4
 OFFBIG=1
 CPU_LIST=0,1,2,3,4,5,6
 
@@ -43,6 +47,10 @@ while [ $# -gt 0 ]; do
     --fadvise_order2) FADVISE_ORDER2="$2"; shift 2;;
     --pglife) PGLIFE="$2"; shift 2;;
     --pgl_dur) PGL_DUR="$2"; shift 2;;
+    --smaps2) SMAPS2="$2"; shift 2;;
+    --smaps2_ms) SMAPS2_MS="$2"; shift 2;;
+    --smaps2_tail_ms) SMAPS2_TAIL_MS="$2"; shift 2;;
+    --smaps2_stop_s) SMAPS2_STOP_S="$2"; shift 2;;
     --offbig) OFFBIG="$2"; shift 2;;
     --cpu_list) CPU_LIST="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
@@ -75,6 +83,13 @@ cp "$PKG/perfetto_round.cfg.txt" "$WORK/"
 cp "$PKG/mlat_start.sh" "$WORK/"
 cp "$PKG/pgl_start.sh" "$WORK/"
 cp "$PKG/smaps_dump.sh" "$WORK/"
+if [ "$SMAPS2" = "1" ]; then
+  if [ ! -x "$PKG/smaps_sampler" ]; then
+    echo "[douyin_coldstart] building smaps_sampler ..."
+    bash "$PKG/build_smaps_sampler.sh" || { echo "build smaps_sampler failed" >&2; exit 2; }
+  fi
+  cp "$PKG/smaps_sampler" "$WORK/"
+fi
 if [ -x "$SRC/mmaplock_latency" ]; then
   ln -sf "$SRC/mmaplock_latency" "$WORK/mmaplock_latency"
 else
@@ -122,9 +137,13 @@ FADVISE_ORDER2=$FADVISE_ORDER2
 PGLIFE=$PGLIFE
 PGL_DUR=$PGL_DUR
 PGL_READY_POLLS=$PGL_READY_POLLS
+SMAPS2=$SMAPS2
+SMAPS2_MS=$SMAPS2_MS
+SMAPS2_TAIL_MS=$SMAPS2_TAIL_MS
+SMAPS2_STOP_S=$SMAPS2_STOP_S
 EOF
 
-echo "[douyin_coldstart] serial=$SERIAL group=$GROUP lock_pct=$LOCK_PCT settle=${SETTLE}s pglife=$PGLIFE"
+echo "[douyin_coldstart] serial=$SERIAL group=$GROUP lock_pct=$LOCK_PCT settle=${SETTLE}s pglife=$PGLIFE smaps2=$SMAPS2"
 cd "$WORK"
 bash douyin_coldstart.sh 1 2>&1 | tee "$OUT/run.log"
 rc=${PIPESTATUS[0]}

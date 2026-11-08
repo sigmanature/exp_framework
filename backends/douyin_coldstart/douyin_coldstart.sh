@@ -22,6 +22,8 @@ source "$ROOTDIR/config.env"
 GROUP=${GROUP:-}       # 16k | 4k | 空=不动
 STRIP_DR=${STRIP_DR:-}; STRIP_KSWAPD=${STRIP_KSWAPD:-}; EEXIST_SKIP=${EEXIST_SKIP:-}; RETRY_MIN=${RETRY_MIN:-}; FADVISE_ORDER2=${FADVISE_ORDER2:-1}
 SMAPS=${SMAPS:-1}; SMAPS_MS=${SMAPS_MS:-500}; SMAPS_N=${SMAPS_N:-24}
+SMAPS2=${SMAPS2:-0}; SMAPS2_MS=${SMAPS2_MS:-5}
+SMAPS2_TAIL_MS=${SMAPS2_TAIL_MS:-1000,3000}; SMAPS2_STOP_S=${SMAPS2_STOP_S:-4}
 MIN_ORDER=${MIN_ORDER:-2}
 LOCK_PCT=${LOCK_PCT:-0}  # 0=脚本默认(cpuinfo_max)，50/75/100=global_freq_lock
 SERIAL=${SERIAL:-}
@@ -343,6 +345,33 @@ stop_smaps(){
   adbx shell "su -c 'rm -rf /data/local/tmp/smaps_$1'" >/dev/null 2>&1
 }
 
+# ---------- smaps v2：5ms status 时间线 + 锚点 full smaps ----------
+start_smaps2(){
+  [ "${SMAPS2:-0}" = "1" ] || return 0
+  adbx push "$ROOTDIR/smaps_sampler" /data/local/tmp/smaps_sampler >/dev/null 2>&1
+  adbx shell "su -c 'chmod 755 /data/local/tmp/smaps_sampler'" >/dev/null 2>&1
+  adbx shell "su -c 'rm -rf /data/local/tmp/smaps2_$1 /data/local/tmp/smaps2_$1.anchor /data/local/tmp/smaps2_$1.stop'" >/dev/null 2>&1
+  adbx shell "su -c 'setsid /data/local/tmp/smaps_sampler --pkg $APP_PKG --out /data/local/tmp/smaps2_$1 --anchor /data/local/tmp/smaps2_$1.anchor --stop /data/local/tmp/smaps2_$1.stop --interval-ms ${SMAPS2_MS:-5} --duration-s 90 --tail-ms ${SMAPS2_TAIL_MS:-1000,3000} > /data/local/tmp/smaps2_$1.log 2>&1 &'" >/dev/null 2>&1
+  for k in $(seq 1 100); do adbx shell "su -c 'test -f /data/local/tmp/smaps2_$1/started'" >/dev/null 2>&1 && break; sleep 0.1; done
+  log "smaps2 started ($1, interval=${SMAPS2_MS:-5}ms, tail=${SMAPS2_TAIL_MS:-1000,3000})"
+}
+
+anchor_smaps2(){
+  [ "${SMAPS2:-0}" = "1" ] || return 0
+  adbx shell "su -c 'touch /data/local/tmp/smaps2_$1.anchor'" >/dev/null 2>&1
+  log "smaps2 first-frame anchor ($1)"
+}
+
+stop_smaps2(){
+  [ "${SMAPS2:-0}" = "1" ] || return 0
+  adbx shell "su -c 'touch /data/local/tmp/smaps2_$1.stop'" >/dev/null 2>&1
+  for k in $(seq 1 400); do adbx shell "su -c 'test -f /data/local/tmp/smaps2_$1/done'" >/dev/null 2>&1 && break; sleep 0.05; done
+  mkdir -p "$ROOTDIR/results/$1/smaps2"
+  adbx pull "/data/local/tmp/smaps2_$1" "$ROOTDIR/results/$1/smaps2" >/dev/null 2>&1 \
+    && log "smaps2 pulled ($1)" || log "smaps2 pull FAILED"
+  adbx shell "su -c 'rm -rf /data/local/tmp/smaps2_$1 /data/local/tmp/smaps2_$1.anchor /data/local/tmp/smaps2_$1.stop'" >/dev/null 2>&1
+}
+
 # ---------- 启动 mlat (设备端 setsid 脱离会话, -o 落盘设备文件) ----------
 # 必须设备端 setsid: adb-stdout 重定向和 su+nohup& 在 perfetto 高负载下都不可靠
 start_mlat(){
@@ -407,7 +436,7 @@ for i in $(seq 1 "$N"); do
   #    mlat:     BPF 抓主线程 mmap_lock 获取窗口, 8s, 设备端落盘
   snap_vmstat "$RID" before
   start_perfetto "$RID"
-  start_smaps "$RID"
+  if [ "${SMAPS2:-0}" = "1" ]; then start_smaps2 "$RID"; else start_smaps "$RID"; fi
   start_mlat "$RID"
   start_pgl "$RID"
 
@@ -452,11 +481,19 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
     log "WARNING: no Displayed line for $APP_PKG within ${DISP_WAIT_S:-60}s"
   fi
 
-  # -- Step 11: 等冷启动后段 (首帧后的加载高峰也在分析窗内), 然后收尾采集
-  sleep "${DSTATE_FINISH_S:-5}"
+  # 首帧锚点：smaps v2 会在这里 dump 完整 VMA，并按 tail-ms 自己补 +1s/+3s 锚点
+  anchor_smaps2 "$RID"
 
-  snap_vmstat "$RID" after
-  stop_smaps "$RID"
+  # -- Step 11: 等冷启动后段 (首帧后的加载高峰也在分析窗内), 然后收尾采集
+  if [ "${SMAPS2:-0}" = "1" ]; then
+    sleep "${SMAPS2_STOP_S:-4}"
+    snap_vmstat "$RID" after
+    stop_smaps2 "$RID"
+  else
+    sleep "${DSTATE_FINISH_S:-5}"
+    snap_vmstat "$RID" after
+    stop_smaps "$RID"
+  fi
   stop_pgl "$RID"
 
   # -- Step 12: 停 perfetto (先 flush 再杀, 保数据完整), 拉 trace
