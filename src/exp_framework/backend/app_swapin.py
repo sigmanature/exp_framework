@@ -345,7 +345,7 @@ class AppSwapin(Experiment):
             act = self.activity or ""
             cmd = (f"sh {REMOTE_PROBE} {self.package} "
                    f"{self.settle_s:g} {self.gap_s:g} '{act}' "
-                   f"{self.bind_mode} {self.bind_cpu} {self.bind_mask} "
+                   f"{self.bind_mode} {self.bind_cpu} '{self.bind_mask}' "
                    f"{self.target_mb}")
             timeout_s = max(120, int(self.settle_s + self.gap_s * 4 + 60))
             out = transport.shell_root(
