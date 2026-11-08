@@ -34,6 +34,12 @@ while [ "$i" -lt "$MAX_FILES" ] && [ "$STOP" = "0" ]; do
     cat "/proc/$PID/status" > "$OUT/status_${i}_${TS}_${PID}.txt" 2>/dev/null
     # minflt/majflt 等计数（用于看冷启动缺页，尤其 16K 大 folio 是否减少 major fault）
     cat "/proc/$PID/stat" > "$OUT/stat_${i}_${TS}_${PID}.txt" 2>/dev/null
+    # memcg 可读时额外采集（这些内核 cgroup.controllers 为空，通常没有 memory.stat）
+    _cg=$(awk -F: '$1=="0"{print $3; exit}' "/proc/$PID/cgroup" 2>/dev/null)
+    if [ -n "$_cg" ] && [ -f "/sys/fs/cgroup$_cg/memory.stat" ]; then
+      cat "/sys/fs/cgroup$_cg/memory.stat" > "$OUT/memstat_${i}_${TS}_${PID}.txt" 2>/dev/null
+      cat "/sys/fs/cgroup$_cg/memory.current" > "$OUT/memcur_${i}_${TS}_${PID}.txt" 2>/dev/null
+    fi
     echo "smaps_dump: [$i] pid=$PID -> smaps_${i}_${TS}_${PID}.txt"
   else
     echo "smaps_dump: [$i] pid not found ($PKG)"

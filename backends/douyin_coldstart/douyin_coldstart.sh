@@ -306,6 +306,9 @@ reboot_and_prep(){
 snap_vmstat(){
   mkdir -p "$ROOTDIR/results/$1"
   adbx shell "su -c 'grep -E \"^(file_alloc|readahead_)\" /proc/vmstat'" > "$ROOTDIR/results/$1/vmstat_$2.txt" 2>/dev/null
+  # 系统级匿名/文件页（page cache 不能靠 RSS 看，只能看 meminfo/vmstat）
+  adbx shell "su -c 'cat /proc/meminfo'" > "$ROOTDIR/results/$1/meminfo_$2.txt" 2>/dev/null
+  adbx shell "su -c 'grep -E \"^(nr_anon_pages|nr_file_pages|nr_shmem|nr_dirty|nr_writeback|nr_slab)\" /proc/vmstat'" > "$ROOTDIR/results/$1/vmstat_pages_$2.txt" 2>/dev/null
 }
 
 # ---------- 部署 perfetto 配置并后台启动 (必须在 am start 之前!) ----------
