@@ -1,0 +1,68 @@
+#!/system/bin/sh
+# app_swapin probe: cold start -> baseline hot start -> pageout -> hot start.
+# usage: app_swapin_probe.sh <pkg> [settle_s] [gap_s] [activity]
+pkg=$1
+settle=${2:-8}
+gap=${3:-2}
+act=${4:-}
+
+wm dismiss-keyguard
+input keyevent KEYCODE_WAKEUP
+
+if [ -z "$act" ]; then
+	act=$(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$pkg" 2>/dev/null | tail -1)
+fi
+if [ -z "$act" ]; then
+	echo "APP_SWAPIN_RESULT pkg=$pkg error=no_launcher"
+	exit 1
+fi
+
+am force-stop "$pkg"
+timeout 30 am start -W -n "$act" >/dev/null 2>&1
+sleep "$settle"
+
+TOP=$(dumpsys activity activities | grep -m1 ResumedActivity | sed 's/.*u0 //; s/ .*//')
+case "$TOP" in
+"$pkg"/*) ;;
+*) TOP=$act ;;
+esac
+
+PIDS=$(ps -A -o PID,NAME | awk -v p="$pkg" '$2 == p || index($2, p ":") == 1 {print $1}')
+anon=0
+sw0=0
+npid=0
+for p in $PIDS; do
+	a=$(awk '/^RssAnon:/{print $2}' /proc/$p/status 2>/dev/null)
+	s=$(awk '/^VmSwap:/{print $2}' /proc/$p/status 2>/dev/null)
+	anon=$((anon + ${a:-0}))
+	sw0=$((sw0 + ${s:-0}))
+	npid=$((npid + 1))
+done
+
+input keyevent KEYCODE_HOME
+wm dismiss-keyguard
+sleep "$gap"
+ps0=$(awk '/^pswpin/{print $2}' /proc/vmstat)
+t0=$(timeout 30 am start -W -n "$TOP" | awk '/TotalTime:/{print $2}')
+ps1=$(awk '/^pswpin/{print $2}' /proc/vmstat)
+
+input keyevent KEYCODE_HOME
+wm dismiss-keyguard
+sleep "$gap"
+for p in $PIDS; do
+	/data/local/tmp/pageout_pid "$p" >/dev/null 2>&1
+done
+sw1=0
+alive=0
+for p in $PIDS; do
+	s=$(awk '/^VmSwap:/{print $2}' /proc/$p/status 2>/dev/null)
+	sw1=$((sw1 + ${s:-0}))
+	kill -0 "$p" 2>/dev/null && alive=$((alive + 1))
+done
+
+ps2=$(awk '/^pswpin/{print $2}' /proc/vmstat)
+t1=$(timeout 30 am start -W -n "$TOP" | awk '/TotalTime:/{print $2}')
+ps3=$(awk '/^pswpin/{print $2}' /proc/vmstat)
+
+echo "APP_SWAPIN_RESULT pkg=$pkg anon_kb=$anon base_ms=${t0:--1} base_pswpin=$((ps1 - ps0)) pageout_kb=$((sw1 - sw0)) po_ms=${t1:--1} po_pswpin=$((ps3 - ps2)) alive=$alive npid=$npid"
+am force-stop "$pkg"

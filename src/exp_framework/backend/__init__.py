@@ -6,6 +6,7 @@ experiment.REGISTRY。runner 入口应显式 import：
 """
 from . import memstress       # noqa: F401  (register side effect)
 from . import madvise_pagout  # noqa: F401  (register side effect)
+from . import app_swapin      # noqa: F401  (register side effect)
 from . import frag_ab         # noqa: F401  (register side effect)
 from . import douyin_swipe    # noqa: F401  (register side effect)
 from . import prepare_only    # noqa: F401  (register side effect)
