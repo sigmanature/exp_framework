@@ -13,8 +13,10 @@
 """
 from __future__ import annotations
 
+import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Type
 
 from exp_framework.experiment import manifest as mf
@@ -27,16 +29,90 @@ HOOK_TIMEOUT_S = 600.0
 # 设备端每次要 adb 一趟、在设备上从头数行，降低频率。
 RELAY_S_HOST = 0.5
 RELAY_S_DEVICE = 2.0
-NO_OUTPUT_HINT_S = 600.0   # 脚本这么久没有新输出就提示一行（只提示，不杀；挂死与否由人判断）
+NO_OUTPUT_HINT_S = 600.0   # 这么久没有新输出就提示一行
+MAX_SILENCE_S = 1800.0     # 这么久没有新输出判定卡死：抓诊断 -> 杀后端 -> 让本轮失败
+                           # 可用后端 config 的 max_silence_s 覆盖
 RELAY_MAX_LINES = 500      # 单次回显上限；超出只显示最后这么多行并明说省略了多少（完整输出在 stdout.log）
 
 DISCOVERY_ERRORS: Dict[str, str] = {}
 MANIFESTS: Dict[str, mf.Manifest] = {}
 
 
+def _capture_hang_diag(self, m) -> Path:
+    """卡死时抓一份现场：host 端进程树/卡住的 adb + 设备端 logcat/ANR/vmstat/pstore。"""
+    from exp_framework import transport
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    d = Path(self.work_dir) / f"hang_diag_{stamp}"
+    d.mkdir(parents=True, exist_ok=True)
+
+    pid = ""
+    try:
+        pid = Path(self.handle.pidfile).read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+
+    host_cmds = {
+        "host_ps": f"ps -o pid,ppid,etime,stat,wchan:25,args -p {pid} --ppid {pid} 2>&1",
+    }
+    for name, cmd in host_cmds.items():
+        try:
+            out = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                                 timeout=20).stdout
+        except Exception as exc:
+            out = f"<failed: {exc}>"
+        (d / f"{name}.txt").write_text(out, encoding="utf-8")
+
+    # 后端 pid 的整棵子进程树（bash -> timeout -> adb），卡住的那条 adb 会在里面
+    try:
+        table = subprocess.run("ps -eo pid,ppid,etime,stat,wchan:25,args",
+                               shell=True, capture_output=True, text=True,
+                               timeout=20).stdout.splitlines()
+        rows = []
+        for ln in table[1:]:
+            f = ln.split(None, 6)
+            if len(f) >= 7 and f[0].isdigit() and f[1].isdigit():
+                rows.append(f)
+        keep = set()
+        if pid.isdigit():
+            keep.add(pid)
+            changed = True
+            while changed:
+                changed = False
+                for f in rows:
+                    if f[1] in keep and f[0] not in keep:
+                        keep.add(f[0]); changed = True
+        out = "\n".join(" ".join(f) for f in rows if f[0] in keep)
+    except Exception as exc:
+        out = f"<failed: {exc}>"
+    (d / "host_descendants.txt").write_text(out, encoding="utf-8")
+
+    if self.serial:
+        dev_cmds = {
+            "logcat": "logcat -d -b all -v threadtime",
+            "lastanr": "dumpsys activity lastanr",
+            "activities": "dumpsys activity activities",
+            "vmstat": "cat /proc/vmstat",
+            "meminfo": "cat /proc/meminfo",
+            "ps": "ps -A -o PID,PPID,STAT,NAME,ARGS",
+            "uptime": "uptime; cat /proc/uptime",
+            "pstore": "ls -la /sys/fs/pstore 2>&1; "
+                      "tail -200 /sys/fs/pstore/console-ramoops-0 2>/dev/null",
+        }
+        for name, cmd in dev_cmds.items():
+            try:
+                out = transport.shell(self.serial, cmd, timeout_s=25, check=False)
+            except Exception as exc:
+                out = f"<failed: {exc}>"
+            (d / f"device_{name}.txt").write_text(out or "", encoding="utf-8")
+
+    return d
+
+
 def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
     class PackagedBackend(Experiment):
         manifest = m
+        requires_root = m.requires_root
 
         def __init__(self, *a, **kw):
             super().__init__(*a, **kw)
@@ -83,7 +159,7 @@ def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
         def run(self) -> Dict[str, Any]:
             argv = self.argv()
             print(f"[{self.serial}] {m.name}: 运行 {m.runs_on}:{m.entry.name} {' '.join(argv)}"
-                  f"（无超时上限、无进展看门狗：脚本挂死会一直占着设备，需 expf cancel）",
+                  f"（看门狗：无新输出超过 max_silence_s 会抓诊断并杀掉本轮；默认 1800s）",
                   file=sys.stderr)
             self.handle = exec_proc.start(m.runs_on, self.serial, m.name, m.entry, argv)
             t0 = time.monotonic()
@@ -109,6 +185,21 @@ def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
                     hinted_at = now
                     print(f"[{self.serial}] {m.name}: 已 {(now - last_output) / 60:.0f} 分钟没有新输出"
                           f"（进程仍在运行；不会自动终止，确认挂死请 expf cancel）", file=sys.stderr, flush=True)
+                _max_silence = float(
+                    (getattr(self, "backend_config", None) or {}).get(
+                        "max_silence_s", MAX_SILENCE_S) or MAX_SILENCE_S)
+                if now - last_output >= _max_silence:
+                    diag = _capture_hang_diag(self, m)
+                    print(f"[{self.serial}] {m.name}: 已 {(now - last_output) / 60:.1f} 分钟没有新输出，"
+                          f"判定卡死；诊断目录 {diag}", file=sys.stderr, flush=True)
+                    stopped = True
+                    exec_proc.stop(self.handle, "INT")
+                    time.sleep(3)
+                    if exec_proc.is_alive(self.handle):
+                        exec_proc.cleanup(m.runs_on, self.serial, m.name)
+                    raise RuntimeError(
+                        f"后端 {m.name} 卡死：{(now - last_output):.0f}s 没有新输出；"
+                        f"诊断已保存 {diag}；host 侧卡住的 adb 命令见 host_children.txt")
                 time.sleep(POLL_S)
             self._relay(tail.read(final=True))        # 进程已退出：把最后的输出（含不完整的末行）也给出
             code = exec_proc.read_exit_code(self.handle)

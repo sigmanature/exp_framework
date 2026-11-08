@@ -27,6 +27,58 @@ LOCK_PCT=${LOCK_PCT:-0}  # 0=脚本默认(cpuinfo_max)，50/75/100=global_freq_l
 SERIAL=${SERIAL:-}
 [ -n "$SERIAL" ] && A=" -s $SERIAL" || A=""
 
+# ---------------------------------------------------------------------------
+# 统一 adb 封装：超时 + 指数退避重试 + 只在传输层错误时重试
+#   ADB_T0=20  ADB_RETRIES=5  ADB_TMAX=240  -> 20/40/80/160/240
+#   非幂等命令（reboot / am start / kill）只试一次
+# ---------------------------------------------------------------------------
+ADB_T0=${ADB_T0:-20}
+ADB_RETRIES=${ADB_RETRIES:-5}
+ADB_TMAX=${ADB_TMAX:-240}
+
+adbx() {
+  local idem=1 t=$ADB_T0 n=1 rc msg serial=$SERIAL ef
+  [ "$1" = "-s" ] && { serial=$2; shift 2; }
+
+  case "$1" in
+    reboot)          idem=0; t=30 ;;
+    wait-for-device) idem=0; t=300 ;;
+    push)            t=60 ;;
+    pull)            t=120 ;;
+    shell)
+      case "$*" in
+        *"am start"*)       idem=0; t=90 ;;
+        *"input keyevent"*) t=10 ;;
+        *"pkill"*|*"kill "*) idem=0; t=15 ;;
+      esac ;;
+  esac
+
+  while :; do
+    ef=$(mktemp)
+    timeout "$t" adb -s "$serial" "$@" 2>"$ef"
+    rc=$?
+    if [ $rc -eq 0 ]; then rm -f "$ef"; return 0; fi
+    msg=$(cat "$ef" 2>/dev/null); rm -f "$ef"
+    log "adb rc=$rc t=${t}s try=$n/$ADB_RETRIES: adb $*"
+    if [ $idem -eq 0 ]; then
+      [ $rc -eq 124 ] && log "ERROR: adb timeout on non-idempotent call: adb $*"
+      return $rc
+    fi
+    case "$msg" in
+      *"device offline"*|*"device not found"*|*"no devices"*|\
+      *"protocol fault"*|*closed*|"") ;;
+      *) return $rc ;;
+    esac
+    if [ $n -ge $ADB_RETRIES ]; then
+      log "ERROR: adb failed after $ADB_RETRIES attempts: adb $*"
+      return $rc
+    fi
+    n=$((n + 1))
+    t=$((t * 2)); [ $t -gt $ADB_TMAX ] && t=$ADB_TMAX
+    sleep 2
+  done
+}
+
 # 启动组件：这里不强制解析。
 # 设备刚 reboot 时 PackageManager 可能还没就绪，解析会拿到空；
 # 真正解析放在 reboot_and_prep() 的 boot_completed 之后（见下方）。
@@ -44,9 +96,9 @@ cool_down(){
   local t0=$((COOL_BIG_C * 1000)) t2=$((COOL_MID_C * 1000)) deadline=$((SECONDS + COOLDOWN_MAX_S))
   while [ $SECONDS -lt $deadline ]; do
     local big mid bat
-    big=$(adb$A shell "su -c 'cat /sys/class/thermal/thermal_zone0/temp'" 2>/dev/null | tr -d '\r')
-    mid=$(adb$A shell "su -c 'cat /sys/class/thermal/thermal_zone2/temp'" 2>/dev/null | tr -d '\r')
-    bat=$(adb$A shell "su -c 'cat /sys/class/thermal/thermal_zone25/temp'" 2>/dev/null | tr -d '\r')
+    big=$(adbx shell "su -c 'cat /sys/class/thermal/thermal_zone0/temp'" 2>/dev/null | tr -d '\r')
+    mid=$(adbx shell "su -c 'cat /sys/class/thermal/thermal_zone2/temp'" 2>/dev/null | tr -d '\r')
+    bat=$(adbx shell "su -c 'cat /sys/class/thermal/thermal_zone25/temp'" 2>/dev/null | tr -d '\r')
     # 三个温区都达标才算冷; 温度读不到(空)也放行, 避免死等
     if { [ -z "$big" ] || [ "$big" -le "$t0" ]; } && \
        { [ -z "$mid" ] || [ "$mid" -le "$t2" ]; } && \
@@ -62,17 +114,17 @@ cool_down(){
 # ---------- 解锁屏幕: 唤醒 + dismiss-keyguard + 上滑, 校验 keyguard 真消失 ----------
 unlock_keyguard(){
   log "unlock: wake + dismiss-keyguard + swipe, verify isKeyguardShowing"
-  adb$A shell "input keyevent 224" >/dev/null 2>&1
+  adbx shell "input keyevent 224" >/dev/null 2>&1
   sleep 1
   local t=0 KG=""
   while [ "$t" -lt 8 ]; do
     t=$((t+1))
-    adb$A shell "cmd window dismiss-keyguard" >/dev/null 2>&1
-    adb$A shell "wm dismiss-keyguard" >/dev/null 2>&1
-    adb$A shell "input swipe 540 2000 540 500 200" >/dev/null 2>&1
+    adbx shell "cmd window dismiss-keyguard" >/dev/null 2>&1
+    adbx shell "wm dismiss-keyguard" >/dev/null 2>&1
+    adbx shell "input swipe 540 2000 540 500 200" >/dev/null 2>&1
     sleep 2
     # 校验: keyguard 还在就重试 (锁屏未解锁会导致 am start 拿不到 COLD/TotalTime)
-    KG=$(adb$A shell "dumpsys window 2>/dev/null | grep -o 'isKeyguardShowing=[a-z]*' | head -1" | tr -d '\r')
+    KG=$(adbx shell "dumpsys window 2>/dev/null | grep -o 'isKeyguardShowing=[a-z]*' | head -1" | tr -d '\r')
     [ "$KG" = "isKeyguardShowing=false" ] && { log "unlock ok (${KG})"; return 0; }
   done
   log "WARNING: keyguard STILL showing (KG=$KG) - PIN/secure lock? launch will be polluted"
@@ -85,10 +137,10 @@ unlock_keyguard(){
 lock_cpufreq(){
   for c in $(echo "$CPU_LIST" | tr ',' ' '); do
     local base="/sys/devices/system/cpu/cpu$c/cpufreq"
-    local max=$(adb$A shell "su -c 'cat $base/cpuinfo_max_freq'" 2>/dev/null | tr -d '\r')
+    local max=$(adbx shell "su -c 'cat $base/cpuinfo_max_freq'" 2>/dev/null | tr -d '\r')
     [ -z "$max" ] && continue
-    adb$A shell "su -c 'echo performance > $base/scaling_governor; echo $max > $base/scaling_max_freq; echo $max > $base/scaling_min_freq'" >/dev/null 2>&1
-    local cur=$(adb$A shell "su -c 'cat $base/scaling_cur_freq'" 2>/dev/null | tr -d '\r')
+    adbx shell "su -c 'echo performance > $base/scaling_governor; echo $max > $base/scaling_max_freq; echo $max > $base/scaling_min_freq'" >/dev/null 2>&1
+    local cur=$(adbx shell "su -c 'cat $base/scaling_cur_freq'" 2>/dev/null | tr -d '\r')
     log "cpu$c locked: cur=$cur kHz"
   done
 }
@@ -101,33 +153,33 @@ apply_group(){
     4k)  FS=1; MTHP=never;;
     *) log "ERROR: unknown GROUP=$GROUP"; return 1;;
   esac
-  adb$A shell "su -c 'echo $FS > /sys/module/kernel/parameters/fs_disable_large_folio'" >/dev/null 2>&1
+  adbx shell "su -c 'echo $FS > /sys/module/kernel/parameters/fs_disable_large_folio'" >/dev/null 2>&1
   # readahead min_order（sysfs，重启恢复默认，每轮重写）
   if [ -n "${MIN_ORDER:-}" ]; then
-    adb$A shell "su -c 'echo $MIN_ORDER > /sys/kernel/mm/readahead/min_order'" >/dev/null 2>&1
+    adbx shell "su -c 'echo $MIN_ORDER > /sys/kernel/mm/readahead/min_order'" >/dev/null 2>&1
   fi
   if [ -n "${FADVISE_ORDER2:-}" ]; then
-    adb$A shell "su -c 'echo $FADVISE_ORDER2 > /sys/module/kernel/parameters/readahead_fadvise_order2'" >/dev/null 2>&1
+    adbx shell "su -c 'echo $FADVISE_ORDER2 > /sys/module/kernel/parameters/readahead_fadvise_order2'" >/dev/null 2>&1
   fi
   # readahead 优化（模块参数，重启会丢，所以每轮在这里重写）
   for kv in strip_dr:${STRIP_DR:-} strip_kswapd:${STRIP_KSWAPD:-} eexist_skip:${EEXIST_SKIP:-} retry_min:${RETRY_MIN:-}; do
     node=${kv%%:*}; val=${kv#*:}
     [ -z "$val" ] && continue
-    adb$A shell "su -c 'echo $val > /sys/module/kernel/parameters/readahead_$node'" >/dev/null 2>&1
+    adbx shell "su -c 'echo $val > /sys/module/kernel/parameters/readahead_$node'" >/dev/null 2>&1
   done
-  adb$A shell "su -c 'echo $MTHP > /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'" >/dev/null 2>&1
+  adbx shell "su -c 'echo $MTHP > /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'" >/dev/null 2>&1
   local got_fs got_mthp
-  got_fs=$(adb$A shell "su -c 'cat /sys/module/kernel/parameters/fs_disable_large_folio'" 2>/dev/null | tr -d '\r')
-  got_mthp=$(adb$A shell "su -c 'cat /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'" 2>/dev/null | tr -d '\r')
+  got_fs=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/fs_disable_large_folio'" 2>/dev/null | tr -d '\r')
+  got_mthp=$(adbx shell "su -c 'cat /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'" 2>/dev/null | tr -d '\r')
   local got_dr got_ee got_rm
-  got_dr=$(adb$A shell "su -c 'cat /sys/module/kernel/parameters/readahead_strip_dr'" 2>/dev/null | tr -d '\r')
-  got_ks=$(adb$A shell "su -c 'cat /sys/module/kernel/parameters/readahead_strip_kswapd'" 2>/dev/null | tr -d '\r')
-  got_ee=$(adb$A shell "su -c 'cat /sys/module/kernel/parameters/readahead_eexist_skip'" 2>/dev/null | tr -d '\r')
-  got_rm=$(adb$A shell "su -c 'cat /sys/module/kernel/parameters/readahead_retry_min'" 2>/dev/null | tr -d '\r')
+  got_dr=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/readahead_strip_dr'" 2>/dev/null | tr -d '\r')
+  got_ks=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/readahead_strip_kswapd'" 2>/dev/null | tr -d '\r')
+  got_ee=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/readahead_eexist_skip'" 2>/dev/null | tr -d '\r')
+  got_rm=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/readahead_retry_min'" 2>/dev/null | tr -d '\r')
   local got_mo
-  got_mo=$(adb$A shell "su -c 'cat /sys/kernel/mm/readahead/min_order 2>/dev/null'" 2>/dev/null | tr -d '\r')
+  got_mo=$(adbx shell "su -c 'cat /sys/kernel/mm/readahead/min_order 2>/dev/null'" 2>/dev/null | tr -d '\r')
   local got_fa
-  got_fa=$(adb$A shell "su -c 'cat /sys/module/kernel/parameters/readahead_fadvise_order2 2>/dev/null'" 2>/dev/null | tr -d '\r')
+  got_fa=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/readahead_fadvise_order2 2>/dev/null'" 2>/dev/null | tr -d '\r')
   log "GROUP=$GROUP fs_disable_large_folio=$got_fs mthp16k=$got_mthp min_order=$got_mo strip_dr=$got_dr strip_kswapd=$got_ks eexist_skip=$got_ee retry_min=$got_rm fadvise_order2=$got_fa"
 }
 
@@ -143,9 +195,9 @@ lock_freq_pct(){
     100) lit=1803000; mid=2253000; big=2802000;;
     *) log "ERROR: unknown LOCK_PCT=$LOCK_PCT"; return 1;;
   esac
-  for c in 0 1 2 3; do adb$A shell "su -c 'echo $lit > /sys/devices/system/cpu/cpu$c/cpufreq/global_freq_lock'" >/dev/null 2>&1; done
-  for c in 4 5;   do adb$A shell "su -c 'echo $mid > /sys/devices/system/cpu/cpu$c/cpufreq/global_freq_lock'" >/dev/null 2>&1; done
-  for c in 6 7;   do adb$A shell "su -c 'echo $big > /sys/devices/system/cpu/cpu$c/cpufreq/global_freq_lock'" >/dev/null 2>&1; done
+  for c in 0 1 2 3; do adbx shell "su -c 'echo $lit > /sys/devices/system/cpu/cpu$c/cpufreq/global_freq_lock'" >/dev/null 2>&1; done
+  for c in 4 5;   do adbx shell "su -c 'echo $mid > /sys/devices/system/cpu/cpu$c/cpufreq/global_freq_lock'" >/dev/null 2>&1; done
+  for c in 6 7;   do adbx shell "su -c 'echo $big > /sys/devices/system/cpu/cpu$c/cpufreq/global_freq_lock'" >/dev/null 2>&1; done
   log "LOCK_PCT=$LOCK_PCT global_freq_lock=$lit/$mid/$big"
 }
 
@@ -165,26 +217,26 @@ reboot_and_prep(){
     else
       DESIRED="$TAGB"; DESIRED_IMG="$IMGB"
     fi
-    CURRENT=$(adb$A shell 'su -c "cat /sys/module/kernel/parameters/vma_retry_patch 2>/dev/null"' 2>/dev/null | tr -d '\r')
+    CURRENT=$(adbx shell 'su -c "cat /sys/module/kernel/parameters/vma_retry_patch 2>/dev/null"' 2>/dev/null | tr -d '\r')
     if [ -n "$CURRENT" ]; then CURRENT=patched; else CURRENT=base; fi
     if [ "$CURRENT" != "$DESIRED" ]; then
       log "A/B: boot=$CURRENT -> flash $DESIRED ($DESIRED_IMG)"
-      adb$A reboot bootloader
+      adbx reboot bootloader
       sleep 8
       fastboot -s "$SERIAL" flash boot "$DESIRED_IMG" 2>&1 | tail -2
       fastboot -s "$SERIAL" reboot 2>/dev/null
-      adb$A wait-for-device
+      adbx wait-for-device
     else
       log "A/B: boot already $DESIRED, plain reboot"
-      adb$A reboot
+      adbx reboot
     fi
   else
-    adb$A reboot
+    adbx reboot
   fi
   # ---- 等 boot 完成 (最长 180s, 超时即失败退出) ----
-  adb$A wait-for-device
+  adbx wait-for-device
   n=0
-  while [ "$(adb$A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != "1" ]; do
+  while [ "$(adbx shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != "1" ]; do
     sleep 3; n=$((n+1))
     [ "$n" -ge 60 ] && { log "ERROR: boot not completed in 180s"; exit 1; }
   done
@@ -192,7 +244,7 @@ reboot_and_prep(){
   # ---- 启动 Activity 解析：必须在 boot 完成、PM 就绪之后 ----
   if [ -z "${APP_ENTRY:-}" ]; then
     for _k in 1 2 3 4 5; do
-      APP_ENTRY=$(adb$A shell "cmd package resolve-activity --brief $APP_PKG" 2>/dev/null | tail -1 | tr -d '\r')
+      APP_ENTRY=$(adbx shell "cmd package resolve-activity --brief $APP_PKG" 2>/dev/null | tail -1 | tr -d '\r')
       case "$APP_ENTRY" in
         "$APP_PKG"/*) break;;
         *) APP_ENTRY=""; sleep 3;;
@@ -208,10 +260,10 @@ reboot_and_prep(){
   # ---- 关大核 (OFFBIG=1 时): 每轮 reboot 会恢复全核, 所以每轮重做 ----
   if [ "${OFFBIG:-0}" = "1" ]; then
     for c in $(echo "${OFFBIG_CPUS:-6,7}" | tr ',' ' '); do
-      adb$A shell "su -c 'echo 0 > /sys/devices/system/cpu/cpu$c/online'" >/dev/null 2>&1
+      adbx shell "su -c 'echo 0 > /sys/devices/system/cpu/cpu$c/online'" >/dev/null 2>&1
     done
     sleep 1
-    log "OFFBIG: cpus online now $(adb$A shell "su -c 'cat /sys/devices/system/cpu/online'" 2>/dev/null | tr -d '\r')"
+    log "OFFBIG: cpus online now $(adbx shell "su -c 'cat /sys/devices/system/cpu/online'" 2>/dev/null | tr -d '\r')"
   fi
   # ---- 锁频: LOCK_CPU=1 时 governor=performance + max/min 锁到 cpuinfo_max ----
   if [ "${LOCK_CPU:-1}" = "1" ]; then
@@ -221,19 +273,19 @@ reboot_and_prep(){
   fi
   lock_freq_pct || exit 1
   # ---- push 本轮要用的工具 (mlat BPF 采集器 + 设备端 wrapper) ----
-  adb$A push "$ROOTDIR/mmaplock_latency" /data/local/tmp/mmaplock_latency >/dev/null 2>&1
-  adb$A shell "su -c 'chmod 755 /data/local/tmp/mmaplock_latency'"
-  adb$A push "$ROOTDIR/mlat_start.sh" /data/local/tmp/mlat_start.sh >/dev/null 2>&1
-  adb$A shell "su -c 'chmod 755 /data/local/tmp/mlat_start.sh'"
+  adbx push "$ROOTDIR/mmaplock_latency" /data/local/tmp/mmaplock_latency >/dev/null 2>&1
+  adbx shell "su -c 'chmod 755 /data/local/tmp/mmaplock_latency'"
+  adbx push "$ROOTDIR/mlat_start.sh" /data/local/tmp/mlat_start.sh >/dev/null 2>&1
+  adbx shell "su -c 'chmod 755 /data/local/tmp/mlat_start.sh'"
   # ---- pg_lifecycle: 分配/释放 + madvise DONTNEED 归因采集器 ----
   if [ "${PGLIFE:-0}" = "1" ]; then
-    adb$A push "$ROOTDIR/pg_lifecycle" /data/local/tmp/pg_lifecycle >/dev/null 2>&1
-    adb$A push "$ROOTDIR/pgl_start.sh" /data/local/tmp/pgl_start.sh >/dev/null 2>&1
-    adb$A shell "su -c 'chmod 755 /data/local/tmp/pg_lifecycle /data/local/tmp/pgl_start.sh'" >/dev/null 2>&1
+    adbx push "$ROOTDIR/pg_lifecycle" /data/local/tmp/pg_lifecycle >/dev/null 2>&1
+    adbx push "$ROOTDIR/pgl_start.sh" /data/local/tmp/pgl_start.sh >/dev/null 2>&1
+    adbx shell "su -c 'chmod 755 /data/local/tmp/pg_lifecycle /data/local/tmp/pgl_start.sh'" >/dev/null 2>&1
   fi
   # ---- gate 自启检查 (soft, 只打印): 应用若 boot 后自启, 下面 killall 会清掉 ----
   sleep 5
-  DYSELF=$(adb$A shell pidof "$APP_PKG" 2>/dev/null | tr -d '\r')
+  DYSELF=$(adbx shell pidof "$APP_PKG" 2>/dev/null | tr -d '\r')
   if [ -n "$DYSELF" ]; then
     log "note: $APP_PKG SELF-STARTED after boot (pid=$DYSELF) - killall below will clean it"
   else
@@ -244,16 +296,16 @@ reboot_and_prep(){
   log "unlock settle wait ${UNLOCK_SETTLE_S}s"
   sleep "$UNLOCK_SETTLE_S"
   # ---- killall: am kill-all + pkill 残留预加载 (不用 force-stop: 保留冷启动语义) ----
-  adb$A shell "am kill-all" >/dev/null 2>&1
-  adb$A shell "su -c 'pkill -9 -f $APP_PKG'" >/dev/null 2>&1
+  adbx shell "am kill-all" >/dev/null 2>&1
+  adbx shell "su -c 'pkill -9 -f $APP_PKG'" >/dev/null 2>&1
   # ---- drop page cache: 保证 so/dex 页全冷 (真冷启动) ----
-  adb$A shell "su -c 'echo 3 > /proc/sys/vm/drop_caches'" >/dev/null 2>&1
+  adbx shell "su -c 'echo 3 > /proc/sys/vm/drop_caches'" >/dev/null 2>&1
   log "killall + drop_caches done"
 }
 
 snap_vmstat(){
   mkdir -p "$ROOTDIR/results/$1"
-  adb$A shell "su -c 'grep -E \"^(file_alloc|readahead_)\" /proc/vmstat'" > "$ROOTDIR/results/$1/vmstat_$2.txt" 2>/dev/null
+  adbx shell "su -c 'grep -E \"^(file_alloc|readahead_)\" /proc/vmstat'" > "$ROOTDIR/results/$1/vmstat_$2.txt" 2>/dev/null
 }
 
 # ---------- 部署 perfetto 配置并后台启动 (必须在 am start 之前!) ----------
@@ -262,37 +314,37 @@ snap_vmstat(){
 start_perfetto(){
   # 1) 生成配置 (占位符替换包名) 并推到设备 traced 可读位置
   sed "s#__APP_PKG__#$APP_PKG#g" "$ROOTDIR/perfetto_round.cfg.txt" \
-    | adb$A shell "su -c 'cat > /data/misc/perfetto-configs/p.cfg; chmod 644 /data/misc/perfetto-configs/p.cfg'" >/dev/null 2>&1
+    | adbx shell "su -c 'cat > /data/misc/perfetto-configs/p.cfg; chmod 644 /data/misc/perfetto-configs/p.cfg'" >/dev/null 2>&1
   # 2) 后台启动采集 (duration 15s, write_into_file)
-  adb$A shell "perfetto --txt --background -c /data/misc/perfetto-configs/p.cfg -o /data/misc/perfetto-traces/$1.pftrace" >/dev/null 2>&1
+  adbx shell "perfetto --txt --background -c /data/misc/perfetto-configs/p.cfg -o /data/misc/perfetto-traces/$1.pftrace" >/dev/null 2>&1
   log "perfetto started ($1) - BEFORE am start, covers full cold start"
 }
 
 # ---------- smaps 采样：am start 之前起，轮询 pid，进程出现后按间隔 dump VMA ----------
 start_smaps(){
   [ "${SMAPS:-0}" = "1" ] || return 0
-  adb$A push "$ROOTDIR/smaps_dump.sh" /data/local/tmp/smaps_dump.sh >/dev/null 2>&1
-  adb$A shell "su -c 'chmod 755 /data/local/tmp/smaps_dump.sh'" >/dev/null 2>&1
-  adb$A shell "su -c 'rm -rf /data/local/tmp/smaps_$1'" >/dev/null 2>&1
-  adb$A shell "su -c 'EXPF_OUT=/data/local/tmp/smaps_$1 setsid sh /data/local/tmp/smaps_dump.sh --pkg $APP_PKG --interval_ms ${SMAPS_MS:-500} --max_files ${SMAPS_N:-24} >/data/local/tmp/smaps_$1.log 2>&1 &'" >/dev/null 2>&1
+  adbx push "$ROOTDIR/smaps_dump.sh" /data/local/tmp/smaps_dump.sh >/dev/null 2>&1
+  adbx shell "su -c 'chmod 755 /data/local/tmp/smaps_dump.sh'" >/dev/null 2>&1
+  adbx shell "su -c 'rm -rf /data/local/tmp/smaps_$1'" >/dev/null 2>&1
+  adbx shell "su -c 'EXPF_OUT=/data/local/tmp/smaps_$1 setsid sh /data/local/tmp/smaps_dump.sh --pkg $APP_PKG --interval_ms ${SMAPS_MS:-500} --max_files ${SMAPS_N:-24} >/data/local/tmp/smaps_$1.log 2>&1 &'" >/dev/null 2>&1
   log "smaps started ($1, interval=${SMAPS_MS:-500}ms, max=${SMAPS_N:-24})"
 }
 
 stop_smaps(){
   [ "${SMAPS:-0}" = "1" ] || return 0
-  adb$A shell "su -c 'pkill -INT -f smaps_dump.sh'" >/dev/null 2>&1
+  adbx shell "su -c 'pkill -INT -f smaps_dump.sh'" >/dev/null 2>&1
   sleep 1
   mkdir -p "$ROOTDIR/results/$1/smaps"
-  adb$A pull "/data/local/tmp/smaps_$1" "$ROOTDIR/results/$1/smaps" >/dev/null 2>&1 \
+  adbx pull "/data/local/tmp/smaps_$1" "$ROOTDIR/results/$1/smaps" >/dev/null 2>&1 \
     && log "smaps pulled ($1)" || log "smaps pull FAILED"
-  adb$A shell "su -c 'rm -rf /data/local/tmp/smaps_$1'" >/dev/null 2>&1
+  adbx shell "su -c 'rm -rf /data/local/tmp/smaps_$1'" >/dev/null 2>&1
 }
 
 # ---------- 启动 mlat (设备端 setsid 脱离会话, -o 落盘设备文件) ----------
 # 必须设备端 setsid: adb-stdout 重定向和 su+nohup& 在 perfetto 高负载下都不可靠
 start_mlat(){
-  adb$A shell "rm -f /data/local/tmp/mlat_$1.txt" >/dev/null 2>&1
-  adb$A shell "su -c '/data/local/tmp/mlat_start.sh $1 ${MLAT_S:-8} ${MLAT_T_US:-100}'" >/dev/null 2>&1
+  adbx shell "rm -f /data/local/tmp/mlat_$1.txt" >/dev/null 2>&1
+  adbx shell "su -c '/data/local/tmp/mlat_start.sh $1 ${MLAT_S:-8} ${MLAT_T_US:-100}'" >/dev/null 2>&1
   log "mmaplock_latency started ($1, ${MLAT_S:-8}s, >=${MLAT_T_US:-100}us)"
 }
 
@@ -301,9 +353,9 @@ start_mlat(){
 # 否则冷启动最早的分配会漏掉。停止用 stop 文件，避免固定 -d 的竞态。
 start_pgl(){
   [ "${PGLIFE:-0}" = "1" ] || return 0
-  adb$A shell "su -c 'rm -rf /data/local/tmp/pgl_$1 /data/local/tmp/pgl_$1.ready /data/local/tmp/pgl_$1.stop'" >/dev/null 2>&1
-  adb$A shell "su -c '/data/local/tmp/pgl_start.sh $1 ${PGL_DUR:-60}'" >/dev/null 2>&1
-  if adb$A shell "su -c 'i=0; while [ \$i -lt ${PGL_READY_POLLS:-200} ]; do [ -f /data/local/tmp/pgl_$1.ready ] && exit 0; sleep 0.1; i=\$((i+1)); done; exit 1'" >/dev/null 2>&1; then
+  adbx shell "su -c 'rm -rf /data/local/tmp/pgl_$1 /data/local/tmp/pgl_$1.ready /data/local/tmp/pgl_$1.stop'" >/dev/null 2>&1
+  adbx shell "su -c '/data/local/tmp/pgl_start.sh $1 ${PGL_DUR:-60}'" >/dev/null 2>&1
+  if adbx shell "su -c 'i=0; while [ \$i -lt ${PGL_READY_POLLS:-200} ]; do [ -f /data/local/tmp/pgl_$1.ready ] && exit 0; sleep 0.1; i=\$((i+1)); done; exit 1'" >/dev/null 2>&1; then
     log "pg_lifecycle ready ($1) - before am start"
   else
     log "WARNING: pg_lifecycle ready file not seen within ${PGL_READY_POLLS:-200} polls; continuing"
@@ -312,16 +364,16 @@ start_pgl(){
 
 stop_pgl(){
   [ "${PGLIFE:-0}" = "1" ] || return 0
-  adb$A shell "su -c 'touch /data/local/tmp/pgl_$1.stop'" >/dev/null 2>&1
-  adb$A shell "su -c 'i=0; while [ \$i -lt 200 ]; do [ -f /data/local/tmp/pgl_$1/madvise_dontneed.csv ] && exit 0; sleep 0.1; i=\$((i+1)); done; exit 1'" >/dev/null 2>&1
-  adb$A pull "/data/local/tmp/pgl_$1" "$ROOTDIR/results/$1/" >/dev/null 2>&1
+  adbx shell "su -c 'touch /data/local/tmp/pgl_$1.stop'" >/dev/null 2>&1
+  adbx shell "su -c 'i=0; while [ \$i -lt 200 ]; do [ -f /data/local/tmp/pgl_$1/madvise_dontneed.csv ] && exit 0; sleep 0.1; i=\$((i+1)); done; exit 1'" >/dev/null 2>&1
+  adbx pull "/data/local/tmp/pgl_$1" "$ROOTDIR/results/$1/" >/dev/null 2>&1
   if [ -d "$ROOTDIR/results/$1/pgl_$1" ]; then
     mv "$ROOTDIR/results/$1/pgl_$1" "$ROOTDIR/results/$1/pg_lifecycle"
     log "pg_lifecycle pulled ($1)"
   else
     log "pg_lifecycle pull FAILED ($1)"
   fi
-  adb$A shell "su -c 'rm -rf /data/local/tmp/pgl_$1 /data/local/tmp/pgl_$1.ready /data/local/tmp/pgl_$1.stop'" >/dev/null 2>&1
+  adbx shell "su -c 'rm -rf /data/local/tmp/pgl_$1 /data/local/tmp/pgl_$1.ready /data/local/tmp/pgl_$1.stop'" >/dev/null 2>&1
 }
 
 # ============================================================
@@ -335,16 +387,16 @@ for i in $(seq 1 "$N"); do
   reboot_and_prep "$i"
 
   # -- Step 2: 保持亮屏 (稳定的显示信号, 避免 suspend 噪声)
-  adb$A shell "input keyevent 224" >/dev/null 2>&1
-  adb$A shell "su -c 'svc power stayon true'" >/dev/null 2>&1
+  adbx shell "input keyevent 224" >/dev/null 2>&1
+  adbx shell "su -c 'svc power stayon true'" >/dev/null 2>&1
 
   # -- Step 3: 清 logcat 缓冲 (本轮 Displayed 行从干净缓冲里读)
-  adb$A logcat -c >/dev/null 2>&1
+  adbx logcat -c >/dev/null 2>&1
   # -- Step 4: 兜底杀目标应用 (确保本轮是冷进程启动)
-  adb$A shell "am force-stop $APP_PKG" >/dev/null 2>&1
+  adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
 
   # -- Step 5: 记录轮初温度 (观测用)
-  TBIG=$(adb$A shell "su -c 'cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null'" 2>/dev/null | tr -d '\r')
+  TBIG=$(adbx shell "su -c 'cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null'" 2>/dev/null | tr -d '\r')
   log "round $i temps: BIG=$((TBIG / 1000))C"
 
   # -- Step 6: 启动双源采集 (都必须在 am start 之前!)
@@ -357,13 +409,13 @@ for i in $(seq 1 "$N"); do
   start_pgl "$RID"
 
   # -- Step 7: 冷启动目标应用 (am start -W 等到返回, 含 LaunchState/TotalTime)
-  adb$A shell "am start -W -n $APP_ENTRY" > "$ROOTDIR/logs/coldstart_$i.txt" 2>&1 &
+  adbx shell "am start -W -n $APP_ENTRY" > "$ROOTDIR/logs/coldstart_$i.txt" 2>&1 &
   SEQ_PID=$!
 
   # -- Step 8: 轮询等 tgid 出现 (只用于日志/记录 pid, 采集窗已经开着)
   DYPID=""
   for k in $(seq 1 150); do
-    P=$(adb$A shell pidof "$APP_PKG" 2>/dev/null | tr -d '\r')
+    P=$(adbx shell pidof "$APP_PKG" 2>/dev/null | tr -d '\r')
     [ -n "$P" ] && { DYPID=$P; break; }
     sleep 0.2
   done
@@ -383,7 +435,7 @@ for i in $(seq 1 "$N"); do
   #    一行同时拿: +XsYms (首帧耗时 DISP) 和 monotonic 时刻 (DISP_UPT)
   DISP=""; DISPLINE=""
   for k in $(seq 1 "${DISP_WAIT_S:-60}"); do
-    DISPLINE=$(adb$A logcat -d -v monotonic 2>/dev/null | grep "Displayed" | grep "$APP_PKG" | head -1)
+    DISPLINE=$(adbx logcat -d -v monotonic 2>/dev/null | grep "Displayed" | grep "$APP_PKG" | head -1)
     [ -n "$DISPLINE" ] && break
     sleep 1
   done
@@ -405,24 +457,24 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
   stop_pgl "$RID"
 
   # -- Step 12: 停 perfetto (先 flush 再杀, 保数据完整), 拉 trace
-  adb$A shell "perfetto --flush -c /data/misc/perfetto-configs/p.cfg" >/dev/null 2>&1 || true
+  adbx shell "perfetto --flush -c /data/misc/perfetto-configs/p.cfg" >/dev/null 2>&1 || true
   sleep 2
-  adb$A shell "su -c 'pkill -f perfetto'" >/dev/null 2>&1
+  adbx shell "su -c 'pkill -f perfetto'" >/dev/null 2>&1
   sleep 2
   mkdir -p "$ROOTDIR/results/$RID"
-  adb$A pull "/data/misc/perfetto-traces/$RID.pftrace" "$ROOTDIR/results/$RID/trace.pftrace" >/dev/null 2>&1 \
+  adbx pull "/data/misc/perfetto-traces/$RID.pftrace" "$ROOTDIR/results/$RID/trace.pftrace" >/dev/null 2>&1 \
     && log "perfetto trace pulled ($RID)" || log "perfetto pull FAILED"
 
   # -- Step 13: mlat 已自动退出 (-d8s), 拉槽位文件 + 摘要
   sleep 2
-  adb$A pull "/data/local/tmp/mlat_$RID.txt" "$ROOTDIR/results/$RID/mmaplock_latency.txt" >/dev/null 2>&1 \
+  adbx pull "/data/local/tmp/mlat_$RID.txt" "$ROOTDIR/results/$RID/mmaplock_latency.txt" >/dev/null 2>&1 \
     && log "mmaplock_latency pulled ($RID)" || log "mlat pull FAILED"
-  adb$A shell "rm -f /data/local/tmp/mlat_$RID.txt" >/dev/null 2>&1
+  adbx shell "rm -f /data/local/tmp/mlat_$RID.txt" >/dev/null 2>&1
   grep -E "READ|WRITE|slots dumped" "$ROOTDIR/results/$RID/mmaplock_latency.txt" 2>/dev/null \
     | while IFS= read -r ln; do log "  mlat: $ln"; done
 
   # -- Step 14: 存本轮 Displayed 行 (排查哪个 app 拉起过)
-  adb$A logcat -d -v time 2>/dev/null | grep "Displayed" | tail -30 > "$ROOTDIR/results/$RID/logcat_displayed.txt" || true
+  adbx logcat -d -v time 2>/dev/null | grep "Displayed" | tail -30 > "$ROOTDIR/results/$RID/logcat_displayed.txt" || true
 
   # -- Step 15: 记录本轮指标到 CSV
   log "round $i: LaunchState=$STATE TotalTime=${TT:-NA}ms WaitTime=${WT:-NA}ms Displayed=${DISP:-NA}ms"
@@ -430,8 +482,8 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
 
   # -- Step 16: 轮间降温 (非最后一轮): 杀干净应用, 纯 bash 温度轮询到冷机
   if [ "${ROUND_GAP_COOLDOWN:-1}" = "1" ] && [ "$i" -lt "$N" ]; then
-    adb$A shell "am force-stop $APP_PKG" >/dev/null 2>&1
-    adb$A shell "su -c 'pkill -9 -f $APP_PKG'" >/dev/null 2>&1
+    adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
+    adbx shell "su -c 'pkill -9 -f $APP_PKG'" >/dev/null 2>&1
     sleep 2
     log "round gap cool_down (device idle)"
     cool_down
@@ -439,7 +491,7 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
 
   # -- Step 17: 删目标应用系统账号 (AccountManager 会在下轮 boot 拉起它 -> 自启污染)
   if [ "${DELETE_ACCOUNT:-1}" = "1" ]; then
-    adb$A shell "su -c '/data/local/tmp/sqlite3 /data/system_de/0/accounts_de.db \"DELETE FROM accounts WHERE type=\\\"$APP_PKG\\\";\"'" >/dev/null 2>&1 \
+    adbx shell "su -c '/data/local/tmp/sqlite3 /data/system_de/0/accounts_de.db \"DELETE FROM accounts WHERE type=\\\"$APP_PKG\\\";\"'" >/dev/null 2>&1 \
       && log "deleted $APP_PKG system account (prevents next-boot self-start)" \
       || log "WARNING: account delete failed"
   fi
