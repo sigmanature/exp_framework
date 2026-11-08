@@ -7,6 +7,7 @@ gap=${3:-2}
 act=${4:-}
 bind_mode=${5:-none}
 bind_cpu=${6:-7}
+bind_mask=${7:-}
 
 wm dismiss-keyguard
 input keyevent KEYCODE_WAKEUP
@@ -41,8 +42,15 @@ for p in $PIDS; do
 	npid=$((npid + 1))
 done
 
-bind_mask=$(printf '%x' $((1 << bind_cpu)))
-bind_tid() { taskset -p "$bind_mask" "$1" >/dev/null 2>&1; }
+cpu_mask=$(printf '%x' $((1 << bind_cpu)))
+bind_tid() { taskset -p "$cpu_mask" "$1" >/dev/null 2>&1; }
+if [ -n "$bind_mask" ]; then
+	for p in $PIDS; do
+		for t in /proc/$p/task/*; do
+			taskset -p "$bind_mask" "${t##*/}" >/dev/null 2>&1
+		done
+	done
+else
 case "$bind_mode" in
 main)
 	for p in $PIDS; do bind_tid "$p"; done
@@ -61,6 +69,7 @@ all)
 	done
 	;;
 esac
+fi
 
 input keyevent KEYCODE_HOME
 wm dismiss-keyguard
@@ -87,5 +96,5 @@ ps2=$(awk '/^pswpin/{print $2}' /proc/vmstat)
 t1=$(timeout 30 am start -W -n "$TOP" | awk '/TotalTime:/{print $2}')
 ps3=$(awk '/^pswpin/{print $2}' /proc/vmstat)
 
-echo "APP_SWAPIN_RESULT pkg=$pkg anon_kb=$anon base_ms=${t0:--1} base_pswpin=$((ps1 - ps0)) pageout_kb=$((sw1 - sw0)) po_ms=${t1:--1} po_pswpin=$((ps3 - ps2)) alive=$alive npid=$npid bind=$bind_mode bind_cpu=$bind_cpu"
+echo "APP_SWAPIN_RESULT pkg=$pkg anon_kb=$anon base_ms=${t0:--1} base_pswpin=$((ps1 - ps0)) pageout_kb=$((sw1 - sw0)) po_ms=${t1:--1} po_pswpin=$((ps3 - ps2)) alive=$alive npid=$npid bind=$bind_mode bind_cpu=$bind_cpu bind_mask=$bind_mask"
 am force-stop "$pkg"
