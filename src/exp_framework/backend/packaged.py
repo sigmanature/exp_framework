@@ -38,6 +38,14 @@ DISCOVERY_ERRORS: Dict[str, str] = {}
 MANIFESTS: Dict[str, mf.Manifest] = {}
 
 
+class BackendHangError(RuntimeError):
+    """后端卡死（静默超过 max_silence_s）。带诊断目录；runner 会据此重试。"""
+
+    def __init__(self, msg: str, diag_dir: Path):
+        super().__init__(msg)
+        self.diag_dir = diag_dir
+
+
 def _capture_hang_diag(self, m) -> Path:
     """卡死时抓一份现场：host 端进程树/卡住的 adb + 设备端 logcat/ANR/vmstat/pstore。"""
     from exp_framework import transport
@@ -92,6 +100,7 @@ def _capture_hang_diag(self, m) -> Path:
             "logcat": "logcat -d -b all -v threadtime",
             "lastanr": "dumpsys activity lastanr",
             "activities": "dumpsys activity activities",
+            "dmesg": "dmesg",
             "vmstat": "cat /proc/vmstat",
             "meminfo": "cat /proc/meminfo",
             "ps": "ps -A -o PID,PPID,STAT,NAME,ARGS",
@@ -197,9 +206,10 @@ def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
                     time.sleep(3)
                     if exec_proc.is_alive(self.handle):
                         exec_proc.cleanup(m.runs_on, self.serial, m.name)
-                    raise RuntimeError(
+                    raise BackendHangError(
                         f"后端 {m.name} 卡死：{(now - last_output):.0f}s 没有新输出；"
-                        f"诊断已保存 {diag}；host 侧卡住的 adb 命令见 host_children.txt")
+                        f"诊断已保存 {diag}；卡住的 adb 命令行见 host_descendants.txt",
+                        diag)
                 time.sleep(POLL_S)
             self._relay(tail.read(final=True))        # 进程已退出：把最后的输出（含不完整的末行）也给出
             code = exec_proc.read_exit_code(self.handle)

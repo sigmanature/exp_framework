@@ -358,6 +358,38 @@ def _reject(queue_platform: str, queue_device: str, item: Dict[str, Any],
     session.release("failed")
 
 
+def _snapshot_patches(plan: _Plan, out_dir: Path, manifest: Dict[str, Any], serial: str) -> None:
+    """配置里 `patch` 引用的补丁快照进运行目录并记 sha256（experiment/patches.py）。永不让实验失败：这是追溯信息。"""
+    from exp_framework.experiment import patches
+    try:
+        entries = patches.snapshot(plan.global_cfg, out_dir)
+    except Exception as exc:              # noqa: BLE001  追溯信息不该中止一次昂贵的实验，但要明说
+        print(f"[{serial}] 补丁快照失败（不影响实验）: {exc!r}", file=sys.stderr, flush=True)
+        return
+    if entries:
+        manifest["patches"] = entries
+        print(f"[{serial}] 补丁快照 {len(entries)} 个:", file=sys.stderr, flush=True)
+        for ln in patches.summary_lines(entries):
+            print(f"[{serial}]{ln}", file=sys.stderr, flush=True)
+
+
+def _bring_up_privilege(plan: _Plan, serial: str) -> None:
+    """取得特权。adb 照旧：拿不到直接抛错（行为一行没变）。
+
+    local / ssh 在拿不到 root / 免密 sudo 时：这份配置**真的需要** root（要写内核节点、读 root-only 的采样器…）
+    就在改任何东西之前停下并说清原因；不需要（例如只读采样）就醒目地打一行，以普通用户继续。
+    """
+    from exp_framework.experiment import privilege
+    why = transport.ensure_privilege_if_possible(serial)
+    if why is None:
+        return
+    reasons = privilege.needs_root(plan.input_cfg)
+    if reasons:
+        raise RuntimeError(privilege.refusal(reasons, serial, why))
+    print(f"[{serial}] 没有 root / 免密 sudo，以普通用户运行：{privilege.explain_line(reasons)}\n"
+          f"  （原因: {why.splitlines()[0][:160]}）", file=sys.stderr, flush=True)
+
+
 def _bring_up(plan: _Plan, serial: str, out_dir: Path,
               stop_event: threading.Event) -> None:
     """持锁后一次性准备:权限探测 → 创建后端/平台 → boot 参数校验。
@@ -372,7 +404,7 @@ def _bring_up(plan: _Plan, serial: str, out_dir: Path,
             raise RuntimeError(
                 f"device_lost: {serial} not online within 300s "
                 f"(transport={transport.for_serial(serial).name})")
-        transport.ensure_privilege(serial)
+        _bring_up_privilege(plan, serial)
     _LIVE.backend = create_experiment(plan.backend_name, plan.backend_cfg,
                                       plan.global_cfg, serial, out_dir,
                                       stop_event)
@@ -476,6 +508,7 @@ def run_with_config(serial: str, claim_key: str,
                 f"{plan.exp_id}(队首在 peek 与认领之间变了)")
         out_dir.mkdir(parents=True, exist_ok=True)
         manifest.update(new_run_manifest(serial, plan.input_cfg))
+        _snapshot_patches(plan, out_dir, manifest, serial)
         manifest["exp_lock"] = {
             "platform": queue_platform, "exp_id": session.exp_id,
             "claim": "running",
@@ -510,6 +543,38 @@ def _close_session(serial: str, out_dir: Path, sess: Any, session: RunSession,
     所以异常路径的 device_cleanup 在 _finish_with_lock 之前。
     """
     backend, platform = _LIVE.backend, _LIVE.platform
+
+    # 后端卡死（非内核 panic 的静默超时）：先清理设备，再把同一实验放回队头重试，
+    # 最多 3 次；超过则按正常失败处理（告警并取消该实验，队列其它项不受影响）。
+    from exp_framework.backend.packaged import BackendHangError
+    if isinstance(run_exc, BackendHangError):
+        try:
+            device_cleanup(serial, backend, force=True)
+        except BaseException as exc:
+            print(f"[{serial}] 卡死重试前的设备清理失败（继续重试）: {exc!r}",
+                  file=sys.stderr)
+        try:
+            from exp_framework.utils.exp_lock import exp_lock_requeue
+            r = exp_lock_requeue(session.platform, session.device,
+                                 session.exp_id, max_retries=3)
+        except BaseException as exc:
+            r = f"error:{exc}"
+        if r.startswith("ok"):
+            if monitor is not None:
+                monitor.stop()
+            print(f"[{serial}] 后端卡死，已重试入队到队头：{r}；"
+                  f"诊断 {run_exc.diag_dir}", file=sys.stderr, flush=True)
+            session.finalized = True
+            _LIVE.clear()
+            return
+        print(f"[{serial}] 后端卡死且重试已达上限（{r}），本次实验取消；"
+              f"诊断 {run_exc.diag_dir}", file=sys.stderr, flush=True)
+        try:
+            session.set_outcome("crash",
+                                detail=f"backend hang; {r}; diag={run_exc.diag_dir}")
+        except Exception:
+            pass
+
     try:
         if monitor is not None:
             monitor.stop()

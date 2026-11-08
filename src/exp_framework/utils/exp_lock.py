@@ -528,6 +528,47 @@ def exp_lock_move(platform: str, device: str, exp_id: str, *,
 
 
 @_with_lock
+def exp_lock_requeue(platform: str, device: str, exp_id: str,
+                     max_retries: int = 3) -> str:
+    """卡死重试：running -> queued 并放到队头，retry_count+1。
+
+    超过 max_retries 时拒绝（rejected:retry-limit(n)），调用方按正常失败处理。
+    """
+    key = f"{platform}:{device}"
+    d = _read_cursor()
+    entry = d["entries"].get(key)
+    if not entry:
+        return "warn:no-entry"
+    item = _find_item(d, key, exp_id)
+    if not item:
+        return "warn:no-entry"
+    if item.get("state") != "running":
+        return f"rejected:state({item.get('state')})"
+    n = int(item.get("retry_count") or 0) + 1
+    if n > max_retries:
+        item["retry_count"] = n - 1
+        return f"rejected:retry-limit({n - 1}/{max_retries})"
+    item["retry_count"] = n
+    item["state"] = "queued"
+    item["pid"] = None
+    item["claimed_at"] = None
+    item["heartbeat_ts"] = None
+    item["progress_ts"] = None
+    item["progress_detail"] = ""
+    item["launch_pid"] = None
+    item["launch_ts"] = None
+    item["finished_at"] = None
+    item["outcome"] = None
+    runs = entry.get("runs", [])
+    runs.remove(item)
+    idx = next((i for i, r in enumerate(runs) if r.get("state") == "queued"),
+               len(runs))
+    runs.insert(idx, item)
+    _write_cursor(d)
+    return f"ok:requeued(retry={n}/{max_retries})"
+
+
+@_with_lock
 def exp_lock_archive(platform: str, device: str, keep: int = 20) -> str:
     """滚动归档：该设备第 keep 个之后的终态项移入 history。"""
     key = f"{platform}:{device}"

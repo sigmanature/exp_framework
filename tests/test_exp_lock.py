@@ -220,6 +220,24 @@ class ExpLockV2TestCase(unittest.TestCase):
         r = lockmod.exp_lock_move(DOMAIN, DEVICE, "no-such-exp")
         self.assertEqual(r, "warn:no-entry")
 
+
+    def test_requeue_head_and_retry_limit(self):
+        for eid in ("a", "b", "c"):
+            lockmod.exp_lock_enqueue(DOMAIN, DEVICE, _spec(eid))
+        _claim(DOMAIN, DEVICE, "a")
+        self.assertEqual(lockmod.exp_lock_requeue(DOMAIN, DEVICE, "a"), "ok:requeued(retry=1/3)")
+        entry = lockmod.exp_lock_get(DOMAIN, DEVICE)
+        self.assertEqual([x["exp_id"] for x in entry["runs"] if x["state"] == "queued"],
+                         ["a", "b", "c"])
+        for k in (2, 3):
+            _claim(DOMAIN, DEVICE, "a")
+            self.assertEqual(lockmod.exp_lock_requeue(DOMAIN, DEVICE, "a"),
+                             f"ok:requeued(retry={k}/3)")
+        _claim(DOMAIN, DEVICE, "a")
+        self.assertEqual(lockmod.exp_lock_requeue(DOMAIN, DEVICE, "a"),
+                         "rejected:retry-limit(3/3)")
+        self.assertEqual(lockmod.exp_lock_get(DOMAIN, DEVICE)["runs"][0]["exp_id"], "a")
+
     def test_archive_keeps_latest(self):
         # 6 个终态项 + keep=3 → 前 3 个进 history
         for i in range(6):
