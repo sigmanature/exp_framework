@@ -432,7 +432,7 @@ class Memstress(Experiment):
             "description": "每 100ms 写 compaction_proactiveness 的常驻进程；0=关闭，其他值=写入的 proactiveness"},
         "prefrag": {
             "type": "object", "default": {},
-            "description": "打碎配置（enabled/buddy_threshold/max_swipes/gap_s/killall_before/killall_only/lmkd_off/app/wifi_ssid/wifi_security）"},
+            "description": "打碎配置（enabled/mode=douyin|fragmem/app/buddy_threshold/max_swipes/gap_s/alloc_mb/chunk_kb/stride/killall_before/killall_only/lmkd_off/wifi_ssid/wifi_security）"},
         "adb_fail_timeout": {
             "type": "integer", "default": 5,
             "description": "adb 连续失败多少秒判定设备丢失"},
@@ -620,6 +620,24 @@ rm -f "$PID"
             transport.shell(self.serial, "am kill-all || true",
                       timeout_s=15, check=False)
             time.sleep(2)
+
+        if pm.get("mode") == "fragmem":
+            from exp_framework.utils.fragmem_host import (push_fragmem,
+                                                          start_fragmem)
+            push_fragmem(self.serial)
+            r = start_fragmem(
+                self.serial,
+                alloc_mb=int(pm.get("alloc_mb", 4000)),
+                chunk_kb=int(pm.get("chunk_kb", 4)),
+                stride=int(pm.get("stride", 2)),
+                threshold=int(pm.get("buddy_threshold", 2000)),
+                zone=str(pm.get("zone", "Normal")),
+                min_order=2,
+                timeout_s=int(pm.get("timeout_s", 120)))
+            r["mode"] = "fragmem"
+            print(f"[{self.serial}] fragment result: {r}", file=sys.stderr)
+            return {"fragment": r}
+
         if pm.get("lmkd_off", False):
             transport.shell(self.serial, "stop lmkd", timeout_s=15, check=False)
             time.sleep(1)
