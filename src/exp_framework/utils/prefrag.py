@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 import time
 from typing import Dict, List, Optional, Sequence
@@ -48,14 +49,32 @@ def _buddy_high_order_sum(serial: str, min_order: int = 2) -> int:
     return sum(orders[min_order:])
 
 
-def set_network(serial: str, enabled: bool) -> None:
-    """组件级断网/联网（飞行模式标记在 Pixel6 不断网，实测必须 svc）。"""
+def set_network(serial: str, enabled: bool, ssid: str | None = None,
+                security: str = "open") -> None:
+    """组件级断网/联网（飞行模式标记在 Pixel6 不断网，实测必须 svc）。
+
+    ssid 非空时，在 svc wifi enable 之后显式 connect-network；部分设备
+    （例如 1A 的 user build）在飞行模式标记下不会自动连已保存网络，
+    只 enable 会导致 prefrag 刷抖音没有网络。
+    """
     cmd = "svc wifi enable" if enabled else "svc wifi disable"
     transport.shell_root(serial, cmd, timeout_s=15, check=False)
+    if enabled and ssid:
+        transport.shell_root(
+            serial,
+            f"cmd wifi connect-network {shlex.quote(ssid)} {shlex.quote(security)}",
+            timeout_s=15, check=False)
+        for _ in range(10):
+            out = transport.shell_root(serial, "cmd wifi status",
+                                       timeout_s=10, check=False)
+            if "connected to" in (out or ""):
+                break
+            time.sleep(1)
     if not enabled:
         transport.shell_root(serial, "svc data disable",
                                  timeout_s=15, check=False)
-    print(f"[fragment] network {'ON' if enabled else 'OFF（冷启动等效飞行模式）'}",
+    print(f"[fragment] network {'ON' if enabled else 'OFF（冷启动等效飞行模式）'}"
+          f"{(' ssid=' + ssid) if enabled and ssid else ''}",
           flush=True)
 
 

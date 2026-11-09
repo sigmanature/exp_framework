@@ -432,7 +432,7 @@ class Memstress(Experiment):
             "description": "每 100ms 写 compaction_proactiveness 的常驻进程；0=关闭，其他值=写入的 proactiveness"},
         "prefrag": {
             "type": "object", "default": {},
-            "description": "打碎配置（enabled/buddy_threshold/max_swipes/gap_s/killall_before/killall_only/lmkd_off/app）"},
+            "description": "打碎配置（enabled/buddy_threshold/max_swipes/gap_s/killall_before/killall_only/lmkd_off/app/wifi_ssid/wifi_security）"},
         "adb_fail_timeout": {
             "type": "integer", "default": 5,
             "description": "adb 连续失败多少秒判定设备丢失"},
@@ -632,7 +632,9 @@ rm -f "$PID"
                               ("/proc/sys/vm/kfragd_force_reclaim", "0")):
                 _dn.set_node(self.serial, path, val)
 
-            set_network(self.serial, enabled=True)
+            set_network(self.serial, enabled=True,
+                        ssid=pm.get("wifi_ssid"),
+                        security=str(pm.get("wifi_security", "open")))
             r = fragment_douyin_until(
                 self.serial,
                 threshold=int(pm.get("buddy_threshold", 2000)),
