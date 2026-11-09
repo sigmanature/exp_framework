@@ -50,7 +50,8 @@ def _buddy_high_order_sum(serial: str, min_order: int = 2) -> int:
 
 
 def set_network(serial: str, enabled: bool, ssid: str | None = None,
-                security: str = "open") -> None:
+                security: str = "open",
+                password: str | None = None) -> None:
     """组件级断网/联网（飞行模式标记在 Pixel6 不断网，实测必须 svc）。
 
     ssid 非空时，在 svc wifi enable 之后显式 connect-network；部分设备
@@ -60,9 +61,12 @@ def set_network(serial: str, enabled: bool, ssid: str | None = None,
     cmd = "svc wifi enable" if enabled else "svc wifi disable"
     transport.shell_root(serial, cmd, timeout_s=15, check=False)
     if enabled and ssid:
+        args = f"{shlex.quote(ssid)} {shlex.quote(security)}"
+        if password:
+            args += f" {shlex.quote(password)}"
         transport.shell_root(
             serial,
-            f"cmd wifi connect-network {shlex.quote(ssid)} {shlex.quote(security)}",
+            f"cmd wifi connect-network {args}",
             timeout_s=15, check=False)
         for _ in range(10):
             out = transport.shell_root(serial, "cmd wifi status",

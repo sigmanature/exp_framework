@@ -652,7 +652,8 @@ rm -f "$PID"
 
             set_network(self.serial, enabled=True,
                         ssid=pm.get("wifi_ssid"),
-                        security=str(pm.get("wifi_security", "open")))
+                        security=str(pm.get("wifi_security", "open")),
+                        password=pm.get("wifi_password"))
             r = fragment_douyin_until(
                 self.serial,
                 threshold=int(pm.get("buddy_threshold", 2000)),
