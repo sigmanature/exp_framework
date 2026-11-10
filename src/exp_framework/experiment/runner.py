@@ -261,6 +261,8 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
             manifest.update(backend_result)
             final.update({"timing": backend_result.get("timing"),
                           "total_cycles": backend_result.get("total_cycles"),
+                          "valid": backend_result.get("valid", True),
+                          "invalid_reason": backend_result.get("invalid_reason"),
                           "launch_failures":
                               (backend_result.get("launch_failures") or [])[:20]})
     finally:
@@ -471,9 +473,15 @@ def _run_rounds_loop(serial: str, backend: Any, platform: Any,
         manifest["samples"] = sum(s["samples"] for s in rounds_summary)
         manifest["sample_errors"] = sum(
             s["sample_errors"] for s in rounds_summary)
+        manifest["rounds_valid"] = sum(
+            1 for s in rounds_summary if s.get("valid", True))
+        manifest["rounds_invalid"] = (
+            len(rounds_summary) - manifest["rounds_valid"])
         print(f"[{serial}] round {r}/{rounds} done: "
               f"samples={round_summary['samples']} "
-              f"samples_errors={round_summary['sample_errors']}",
+              f"samples_errors={round_summary['sample_errors']} "
+              f"valid={round_summary.get('valid', True)} "
+              f"valid_rounds={manifest['rounds_valid']}",
               file=sys.stderr)
     manifest["rounds_done"] = len(rounds_summary)
     write_run_manifest(manifest, manifest_path)

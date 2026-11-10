@@ -25,7 +25,7 @@ import sys
 sys.path.insert(0, str(SRC))
 
 from exp_framework.experiment import runner
-from exp_framework.experiment.runner import run_with_config
+from exp_framework.experiment.runner import StopRequested, run_with_config
 from exp_framework.experiment.validation import ConfigError
 
 CLAIM_KEY = "pixel:SERIAL"
@@ -45,6 +45,11 @@ class FakePlatform:
         self.teardown_calls = 0
         self.teardown_exc = None
         self.residuals = []
+        self.reboots = []                      # precondition.restart 现在调平台自己的方法，替身自己记
+
+    def reboot_device_and_wait(self, serial, stop_event=None):
+        self.reboots.append(serial)
+        return {"booted": True}
 
     def prepare_device(self):
         self.prepare_calls += 1
@@ -152,13 +157,12 @@ class TestRunnerFlow(unittest.TestCase):
                        return_value="ok"),
             mock.patch("exp_framework.experiment.session.exp_lock_progress",
                        return_value="ok"),
-            mock.patch("exp_framework.experiment.runner.reboot_device_and_wait",
-                       return_value={"booted": True}),
             mock.patch("exp_framework.experiment.session.exp_lock_release",
                        side_effect=lambda d, s, e, st, outcome=None:
                        self.releases.append((st, outcome)) or f"ok:{st}"),
             mock.patch("exp_framework.transport.adb.AdbTransport.ensure_available"),   # 不依赖本机装了 adb
             mock.patch("exp_framework.transport.ensure_privilege"),
+            mock.patch("exp_framework.transport.wait_online", return_value=True),     # runner 启动先等设备上线：测试里设备永远“在线”
             mock.patch("exp_framework.experiment.runner._device_online",
                        return_value=True),
             mock.patch("exp_framework.experiment.runner._device_residual_check",
@@ -207,6 +211,25 @@ class TestRunnerFlow(unittest.TestCase):
         self.assertEqual(manifest["samples"], 3)
         self.assertEqual(manifest["status"], "finished")
 
+    def test_rounds_valid_counts(self):
+        """后端返回 valid=false 的轮次进入 rounds[]，实验级聚合 valid/invalid 数。"""
+        orig_run = self.backend.run
+
+        def run_with_quality():
+            result = orig_run()
+            ok = self.backend.run_calls != 2
+            result.update({"valid": ok,
+                           "invalid_reason": None if ok else "page_cache_not_cold"})
+            return result
+
+        self.backend.run = run_with_quality
+        manifest = self._run(_input_cfg(rounds=3))
+        self.assertEqual(manifest["rounds_valid"], 2)
+        self.assertEqual(manifest["rounds_invalid"], 1)
+        self.assertFalse(manifest["rounds"][1]["valid"])
+        self.assertEqual(manifest["rounds"][1]["invalid_reason"],
+                         "page_cache_not_cold")
+
     def test_precondition_once(self):
         manifest = self._run(_input_cfg(rounds=3, precond_mode="once"))
         self.assertEqual(self.backend.precondition_calls, 1)
@@ -220,11 +243,6 @@ class TestRunnerFlow(unittest.TestCase):
 
     def test_precondition_restart_once(self):
         """restart:true -> 框架层先重启再打碎（once 模式共一次）。"""
-        self.reboots = []
-        extra = [mock.patch(
-            "exp_framework.experiment.runner.reboot_device_and_wait",
-            side_effect=lambda serial, **kw:
-            self.reboots.append(serial) or {"booted": True})]
         manifest = self._run({
             "config_version": 2,
             "config": {
@@ -233,8 +251,8 @@ class TestRunnerFlow(unittest.TestCase):
                 "precondition": {"mode": "once", "restart": True},
             },
             "sample_config": {},
-        }, extra_patches=extra)
-        self.assertEqual(self.reboots, ["SERIAL"])   # 重启先发生一次
+        })
+        self.assertEqual(self.platform.reboots, ["SERIAL"])   # 重启先发生一次（调的是平台自己的 reboot_device_and_wait）
         self.assertEqual(self.backend.precondition_calls, 1)
         self.assertIn("fragment", manifest)
 
@@ -258,7 +276,9 @@ class TestRunnerFlow(unittest.TestCase):
             ev.set()
             return orig_run()
         self.backend.run = run_and_stop
-        self._run(_input_cfg(), stop_event=ev)
+        # 停止请求会在阶段检查点以 StopRequested 抛出（main() 把它转成退出码 130）；锁照常放成 stopped、manifest 一致
+        with self.assertRaises(StopRequested):
+            self._run(_input_cfg(), stop_event=ev)
         self.assertEqual(self.releases[-1][0], "stopped")
         self.assertEqual(self._final_manifest()["status"], "stopped")
 

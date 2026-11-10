@@ -203,6 +203,66 @@ lock_freq_pct(){
   log "LOCK_PCT=$LOCK_PCT global_freq_lock=$lit/$mid/$big"
 }
 
+# ---------- 冷启动质量门禁: t0 无进程 + page cache 真冷 ----------
+# vmtouch 是可选工具：存在就按文件驻留页判定，不存在则只按进程判定并标
+# resident_check=unavailable（不因为工具缺失而误判 invalid）。
+VMTOUCH=${VMTOUCH:-/data/local/tmp/vmtouch}
+HAVE_VMTOUCH=0
+VMTOUCH_CHECKED=0
+APP_CODE=""
+APP_DIR=""
+
+vm_resident_pages(){
+  local f=$1 out
+  out=$(adbx shell "su -c '$VMTOUCH -v \"$f\"'" 2>/dev/null | tr -d '\r' \
+        | awk '/Resident Pages:/{print $3}' | tail -1)
+  echo "${out%%/*}"
+}
+
+write_quality(){
+  local valid=$1 reason=$2 pid=$3 mode=$4 od=$5 vd=$6 apk=$7
+  {
+    printf '{\n'
+    printf '  "valid": %s,\n' "$valid"
+    printf '  "reason": "%s",\n' "$reason"
+    printf '  "pid": "%s",\n' "$pid"
+    printf '  "resident_check": "%s",\n' "$mode"
+    printf '  "resident_pages": {"base.odex": %s, "base.vdex": %s, "base.apk": %s},\n' \
+           "${od:-null}" "${vd:-null}" "${apk:-null}"
+    printf '  "ts": "%s"\n' "$(date +%s)"
+    printf '}\n'
+  } > "$ROOTDIR/quality.json"
+}
+
+check_launch_quality(){
+  local pid="" reason="" valid=true mode="unavailable"
+  local r_od="" r_vd="" r_apk="" sum=0
+  pid=$(adbx shell "pidof $APP_PKG" 2>/dev/null | tr -d '\r')
+  if [ -n "$pid" ]; then
+    valid=false; reason="app_process_alive"
+  fi
+  if [ "$VMTOUCH_CHECKED" = "0" ]; then
+    VMTOUCH_CHECKED=1
+    _vmyes=$(adbx shell "su -c 'test -x $VMTOUCH && echo yes || echo no'" 2>/dev/null | tr -d '\r')
+    [ "$_vmyes" = "yes" ] && HAVE_VMTOUCH=1
+  fi
+  if [ "$HAVE_VMTOUCH" = "1" ] && [ -n "$APP_DIR" ]; then
+    mode="vmtouch"
+    r_od=$(vm_resident_pages "$APP_DIR/oat/arm64/base.odex")
+    r_vd=$(vm_resident_pages "$APP_DIR/oat/arm64/base.vdex")
+    r_apk=$(vm_resident_pages "$APP_DIR/base.apk")
+    sum=$(( ${r_od:-0} + ${r_vd:-0} ))
+    # apk 常被 PackageManager 留少量页，不计入：只看 odex/vdex。
+    if [ "$valid" = "true" ] && [ "$sum" -gt 64 ]; then
+      valid=false; reason="page_cache_not_cold"
+    fi
+  elif [ -z "$APP_CODE" ]; then
+    mode="no_code_path"
+  fi
+  write_quality "$valid" "$reason" "$pid" "$mode" "$r_od" "$r_vd" "$r_apk"
+  [ "$valid" = "true" ]
+}
+
 # ---------- 每轮开头: reboot(含 A/B 镜像交错) → boot 等待 → 关大核 → 锁频
 #            → gate 自启检查 → 解锁 → killall → drop cache ----------
 reboot_and_prep(){
@@ -259,6 +319,12 @@ reboot_and_prep(){
     log "resolved APP_ENTRY=$APP_ENTRY"
   fi
   apply_group || exit 1
+  # ---- 解析代码路径（质量门禁用 vmtouch；必须在 drop 之前，避免 pm path 自己回填 cache） ----
+  if [ -z "$APP_CODE" ]; then
+    APP_CODE=$(adbx shell "pm path $APP_PKG" 2>/dev/null | tr -d '\r' \
+               | sed -n 's/^package://p' | head -1)
+    [ -n "$APP_CODE" ] && APP_DIR=$(dirname "$APP_CODE")
+  fi
   # ---- 关大核 (OFFBIG=1 时): 每轮 reboot 会恢复全核, 所以每轮重做 ----
   if [ "${OFFBIG:-0}" = "1" ]; then
     for c in $(echo "${OFFBIG_CPUS:-6,7}" | tr ',' ' '); do
@@ -313,6 +379,21 @@ reboot_and_prep(){
   fi
   # ---- drop page cache: 进程已死，so/dex 页才能真的被丢掉 ----
   adbx shell "su -c 'echo 3 > /proc/sys/vm/drop_caches'" >/dev/null 2>&1
+  if ! check_launch_quality; then
+    _qreason=$(sed -n 's/.*"reason": "\([^"]*\)".*/\1/p' "$ROOTDIR/quality.json" 2>/dev/null)
+    log "WARNING: launch quality invalid ($_qreason); retry force-stop + drop"
+    adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
+    sleep 1
+    adbx shell "su -c 'echo 3 > /proc/sys/vm/drop_caches'" >/dev/null 2>&1
+    sleep 1
+    if check_launch_quality; then
+      log "quality gate ok after retry"
+    else
+      log "WARNING: launch quality still invalid; round will be marked invalid"
+    fi
+  else
+    log "quality gate ok: no app process, odex/vdex resident<=64 pages"
+  fi
   log "force-stop + drop_caches done"
 }
 

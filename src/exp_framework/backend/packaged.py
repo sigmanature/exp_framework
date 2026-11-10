@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import time
@@ -231,6 +232,17 @@ def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
                       "backend_runs_on": m.runs_on,
                       "backend_wall_s": round(time.monotonic() - t0, 3),
                       "workload_started": True}
+            # packaged 后端的结构化结果（valid/invalid_reason/timing 等）。
+            # run.sh 负责从质量门禁产物聚合；缺失时保持原有字段，不影响其它打包后端。
+            _res_path = Path(self.work_dir) / m.name / "backend_result.json"
+            if _res_path.is_file():
+                try:
+                    _extra = json.loads(_res_path.read_text(encoding="utf-8"))
+                    if isinstance(_extra, dict):
+                        result.update(_extra)
+                except Exception as exc:
+                    print(f"[{self.serial}] {m.name}: backend_result.json 解析失败: {exc}",
+                          file=sys.stderr)
             print(f"[{self.serial}] {m.name}: 结束 exit_code={code} stopped={stopped} "
                   f"产物 {len(files)} 个文件 → {self.work_dir / m.name}", file=sys.stderr)
             if stopped:

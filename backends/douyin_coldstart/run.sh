@@ -148,6 +148,45 @@ cd "$WORK"
 bash douyin_coldstart.sh 1 2>&1 | tee "$OUT/run.log"
 rc=${PIPESTATUS[0]}
 
+# ---- 把本轮质量门禁结果转成框架可消费的 backend_result.json ----
+# valid=false 不改变退出码：本轮数据保留，但分析端必须剔除。
+if [ -f "$WORK/quality.json" ]; then
+  cp "$WORK/quality.json" "$OUT/quality.json"
+  python3 - "$OUT" <<'PY'
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[1])
+q = json.loads((out / "quality.json").read_text(encoding="utf-8"))
+valid = bool(q.get("valid", True))
+reason = "" if valid else str(q.get("reason") or "invalid")
+res = {
+    "valid": valid,
+    "invalid_reason": reason,
+    "timing": {
+        "valid_rounds": 1 if valid else 0,
+        "invalid_rounds": 0 if valid else 1,
+        "resident_check": q.get("resident_check"),
+        "resident_pages": q.get("resident_pages", {}),
+    },
+    "total_cycles": 1,
+    "launch_failures": [] if valid else [f"invalid:{reason}"],
+}
+(out / "backend_result.json").write_text(
+    json.dumps(res, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+PY
+elif [ "$rc" -eq 0 ]; then
+  python3 - "$OUT" <<'PY'
+import json, sys
+from pathlib import Path
+out = Path(sys.argv[1])
+res = {"valid": False, "invalid_reason": "quality_missing",
+       "timing": {"valid_rounds": 0, "invalid_rounds": 1},
+       "total_cycles": 1, "launch_failures": ["invalid:quality_missing"]}
+(out / "backend_result.json").write_text(
+    json.dumps(res, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+PY
+fi
+
 # 移动而不是拷贝：trace 约 38MB/轮，避免产物里出现两份
 rm -rf "$OUT/results" "$OUT/logs"
 mv "$WORK/results" "$OUT/results" 2>/dev/null || mkdir -p "$OUT/results"
