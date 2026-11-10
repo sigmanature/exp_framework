@@ -184,6 +184,8 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
               f"clean system state", file=sys.stderr)
         # 合成编排：重启 → 等上线/boot → 解锁保持亮屏 → settle45s+清理
         platform.reboot_device_and_wait(serial, stop_event=stop_event)
+        # 重启后启动参数变了，必须重新核对（per_round 时每轮都要核）。
+        platform._boot_params_verified = False
     _check_stop(stop_event, serial, "post-reboot")
 
     # 2) prepare：每轮执行（platform 命令式拉起在先，case 准备在后；均幂等）
@@ -435,7 +437,11 @@ def _bring_up(plan: _Plan, serial: str, out_dir: Path,
     # 刷入 → 重启 → 回读;cvd 只读 cmdline。设备要等 prepare 拉起的平台
     # (boot_params_after_prepare)推迟到每轮 prepare 之后。
     boot_params = plan.global_cfg.get("boot_params") or []
-    if boot_params and not _LIVE.platform.boot_params_after_prepare:
+    restart_planned = bool((plan.global_cfg.get("precondition") or {}).get("restart"))
+    # 有计划重启时，当前的启动参数不是实验要的那份（比如 memmap 在重启后才生效），
+    # 推迟到每轮重启之后核对，避免"启动即误报"。
+    if (boot_params and restart_planned is False
+            and not getattr(_LIVE.platform, "boot_params_after_prepare", False)):
         _apply_boot_params(_LIVE.platform, boot_params)
 
 
@@ -449,14 +455,20 @@ def _apply_boot_params(platform: Any, boot_params: List[Dict[str, Any]]) -> None
 
 def _apply_boot_params_after_prepare(platform: Any,
                                      global_cfg: Dict[str, Any]) -> None:
-    """设备由 prepare_device 拉起的平台(如 cvd):启动后做一次 boot 参数处理。"""
-    if not getattr(platform, "boot_params_after_prepare", False):
+    """平台由 prepare_device 拉起、或有计划重启时：在每轮 prepare/重启之后核对 boot 参数。
+
+    有 precondition.restart 时，启动瞬间的 cmdline 不是实验要的那份（memmap 之类
+    是重启后才生效的），所以必须推迟到这里，否则第一轮就会误报。
+    """
+    boot_params = global_cfg.get("boot_params") or []
+    if not boot_params:
+        return
+    restart = bool((global_cfg.get("precondition") or {}).get("restart"))
+    if not (getattr(platform, "boot_params_after_prepare", False) or restart):
         return
     if getattr(platform, "_boot_params_verified", False):
         return
-    boot_params = global_cfg.get("boot_params") or []
-    if boot_params:
-        _apply_boot_params(platform, boot_params)
+    _apply_boot_params(platform, boot_params)
     platform._boot_params_verified = True
 
 

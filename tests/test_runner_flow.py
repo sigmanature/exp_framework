@@ -46,10 +46,17 @@ class FakePlatform:
         self.teardown_exc = None
         self.residuals = []
         self.reboots = []                      # precondition.restart 现在调平台自己的方法，替身自己记
+        self.events = []                       # 调用顺序（reboot / boot_params）
 
     def reboot_device_and_wait(self, serial, stop_event=None):
         self.reboots.append(serial)
+        self.events.append("reboot")
         return {"booted": True}
+
+    def apply_boot_params(self, params):
+        self.events.append("boot_params")
+        return [{"param": p["param"], "expected": p["expected"],
+                 "actual": p["expected"], "ok": True} for p in params]
 
     def prepare_device(self):
         self.prepare_calls += 1
@@ -113,13 +120,17 @@ def _peek_item(launch_pid=None, exp_id="exp-test") -> dict:
             "launch_pid": os.getpid() if launch_pid is None else launch_pid}
 
 
-def _input_cfg(rounds=None, precond_mode=None):
+def _input_cfg(rounds=None, precond_mode=None, boot_params=None, restart=False):
     cfg = {"exp_ctx": {"exp_name": "t", "platform": "pixel"},
            "backend": {"name": "fake", "config": {}}}
     if rounds is not None:
         cfg["rounds"] = rounds
     if precond_mode is not None:
         cfg["precondition"] = {"mode": precond_mode}
+    if restart:
+        cfg.setdefault("precondition", {})["restart"] = True
+    if boot_params:
+        cfg["boot_params"] = boot_params
     return {"config_version": 2, "config": cfg, "sample_config": {}}
 
 
@@ -279,6 +290,23 @@ class TestRunnerFlow(unittest.TestCase):
         self.assertEqual(manifest["rounds_invalid"], 1)
         self.assertEqual(manifest["rounds"][0]["invalid_reason"],
                          "all_backend_rounds_failed")
+
+    def test_boot_params_verified_after_reboot_when_restart_planned(self):
+        """有 precondition.restart 时，boot_params 必须在重启之后核对。"""
+        cfg = _input_cfg(rounds=1, precond_mode="once", restart=True,
+                         boot_params=[{"param": "memmap", "path": "/proc/cmdline",
+                                       "expected": "memmap=32G$0", "contains": True}])
+        manifest = self._run(cfg)
+        self.assertEqual(manifest["status"], "finished")
+        self.assertEqual(self.platform.events[:2], ["reboot", "boot_params"])
+
+    def test_boot_params_verified_at_bring_up_without_restart(self):
+        cfg = _input_cfg(rounds=1,
+                         boot_params=[{"param": "memmap", "path": "/proc/cmdline",
+                                       "expected": "memmap=32G$0", "contains": True}])
+        manifest = self._run(cfg)
+        self.assertEqual(manifest["status"], "finished")
+        self.assertEqual(self.platform.events, ["boot_params"])
 
     def test_precondition_once(self):
         manifest = self._run(_input_cfg(rounds=3, precond_mode="once"))
