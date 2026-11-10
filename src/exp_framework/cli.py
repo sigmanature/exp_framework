@@ -526,6 +526,91 @@ def _find_run_row(exp_id: str, platform: Optional[str],
     return None
 
 
+def _read_run_manifest(run_dir) -> Dict[str, Any]:
+    if not run_dir:
+        return {}
+    path = Path(run_dir) / "run_manifest.json"
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _manifest_elapsed_s(man: Dict[str, Any]):
+    start, end = man.get("start_host_ts"), man.get("end_host_ts")
+    if not start or not end:
+        return None
+    return max(0, int(end) - int(start))
+
+
+def _fmt_elapsed(seconds) -> str:
+    if seconds is None:
+        return ""
+    s = int(seconds)
+    if s >= 3600:
+        return f"{s // 3600}h{s % 3600 // 60:02d}m"
+    if s >= 60:
+        return f"{s // 60}m{s % 60:02d}s"
+    return f"{s}s"
+
+
+def _runner_log_tail(row: Dict[str, Any], lines: int):
+    run_dir = row.get("run_dir")
+    if not lines or not run_dir:
+        return []
+    path = Path(run_dir) / "runner.log"
+    if not path.is_file():
+        return []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return []
+    return text.splitlines()[-lines:]
+
+
+def _print_wait_block(exp_id: str, row: Dict[str, Any], args) -> None:
+    """一条实验结束时的摘要：状态 + 轮次/样本 + 失败原因与日志尾巴。"""
+    outcome = row.get("outcome") or {}
+    man = _read_run_manifest(row.get("run_dir"))
+    elapsed = _fmt_elapsed(_manifest_elapsed_s(man))
+    head = (f"[wait] {exp_id} {row.get('state')} "
+            f"{outcome.get('reason_code', '-')}")
+    if elapsed:
+        head += f" ({elapsed})"
+    print(head, flush=True)
+    if not man:
+        print(f"  run_dir: {row.get('run_dir', '-')}", flush=True)
+        return
+    bits = []
+    if man.get("rounds_done") is not None:
+        bits.append(f"rounds {man.get('rounds_done', 0)}"
+                    f"/{man.get('rounds_total', man.get('rounds_done', 0))}"
+                    f" (valid {man.get('rounds_valid', 0)}, "
+                    f"invalid {man.get('rounds_invalid', 0)})")
+    if man.get("backend_rounds_planned"):
+        bits.append(f"backend {man.get('backend_rounds_valid', 0)}"
+                    f"/{man.get('backend_rounds_planned')} valid")
+    if man.get("samples") is not None:
+        bits.append(f"samples {man.get('samples', 0)}"
+                    f" (errors {man.get('sample_errors', 0)})")
+    if bits:
+        print("  " + " | ".join(bits), flush=True)
+    rounds = man.get("backend_rounds") or []
+    if rounds and any(not r.get("valid") for r in rounds):
+        print("  " + "; ".join(
+            f"round {r.get('round')}/{r.get('of')} "
+            f"{'ok' if r.get('valid') else 'FAIL'} {r.get('wall', '?')}"
+            for r in rounds), flush=True)
+    if outcome.get("reason_code") not in (None, "ok"):
+        detail = outcome.get("reason_detail") or "-"
+        print(f"  reason: {detail}", flush=True)
+        for line in _runner_log_tail(row, 0 if args.no_log else args.lines):
+            print(f"  log| {line}", flush=True)
+    print(f"  run_dir: {row.get('run_dir', '-')}", flush=True)
+
+
 def cmd_wait(args) -> int:
     """阻塞到指定实验全部进入终态；逐个打印 state/outcome，超时返回 1。
 
@@ -554,10 +639,7 @@ def cmd_wait(args) -> int:
             finished[exp_id] = row
             pending.discard(exp_id)
             if not args.json:
-                outcome = row.get("outcome") or {}
-                print(f"[wait] {exp_id} {row.get('state')} "
-                      f"{outcome.get('reason_code', '-')} "
-                      f"run_dir={row.get('run_dir', '-')}", flush=True)
+                _print_wait_block(exp_id, row, args)
         if not pending:
             break
         if deadline is not None and time.monotonic() >= deadline:
@@ -570,9 +652,20 @@ def cmd_wait(args) -> int:
             row = finished.get(exp_id) or _find_run_row(
                 exp_id, args.platform, args.serial) or {}
             outcome = row.get("outcome") or {}
+            man = _read_run_manifest(row.get("run_dir"))
             runs.append({"exp_id": exp_id, "state": row.get("state"),
                          "reason_code": outcome.get("reason_code"),
                          "reason_detail": outcome.get("reason_detail"),
+                         "duration_s": _manifest_elapsed_s(man),
+                         "rounds_done": man.get("rounds_done"),
+                         "rounds_valid": man.get("rounds_valid"),
+                         "rounds_invalid": man.get("rounds_invalid"),
+                         "samples": man.get("samples"),
+                         "sample_errors": man.get("sample_errors"),
+                         "backend_rounds_planned":
+                             man.get("backend_rounds_planned"),
+                         "backend_rounds_done": man.get("backend_rounds_done"),
+                         "backend_rounds_valid": man.get("backend_rounds_valid"),
                          "run_dir": row.get("run_dir")})
         print(json.dumps({"all_terminal": not pending, "runs": runs},
                          ensure_ascii=False))
@@ -803,6 +896,9 @@ def build_parser() -> argparse.ArgumentParser:
     wt.add_argument("--timeout", type=float, default=0.0, help="秒；0=一直等")
     wt.add_argument("--json", action="store_true",
                     help="结束时输出结构化 JSON")
+    wt.add_argument("-n", "--lines", type=int, default=5,
+                    help="实验未成功时附 runner.log 的最后 N 行（默认 5）")
+    wt.add_argument("--no-log", action="store_true", help="不附日志")
     wt.set_defaults(func=cmd_wait)
 
     ca = sub.add_parser("cancel", help="停止指定实验（queued 撤销 / running 发 SIGTERM）")

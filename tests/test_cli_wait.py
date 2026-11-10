@@ -19,7 +19,8 @@ from exp_framework import cli  # noqa: E402
 class WaitTest(unittest.TestCase):
     def args(self, ids, *, timeout=0.0, json_out=False):
         return argparse.Namespace(exp_ids=list(ids), serial=None, platform=None,
-                                  poll_s=0.01, timeout=timeout, json=json_out)
+                                  poll_s=0.01, timeout=timeout, json=json_out,
+                                  lines=5, no_log=False)
 
     def test_returns_zero_when_all_terminal(self):
         states = {"a": "done", "b": "running"}
@@ -44,6 +45,45 @@ class WaitTest(unittest.TestCase):
         text = out.getvalue()
         self.assertIn("[wait] a done ok", text)
         self.assertIn("[wait] b done ok", text)
+
+
+    def test_block_reports_rounds_backend_and_failure_context(self):
+        import tempfile
+        d = Path(tempfile.mkdtemp())
+        (d / "run_manifest.json").write_text(json.dumps({
+            "start_host_ts": 1000, "end_host_ts": 1240,
+            "rounds_done": 1, "rounds_total": 1,
+            "rounds_valid": 0, "rounds_invalid": 1,
+            "samples": 0, "sample_errors": 0,
+            "backend_rounds_planned": 3, "backend_rounds_done": 3,
+            "backend_rounds_valid": 0,
+            "backend_rounds": [
+                {"round": 1, "of": 3, "valid": False, "wall": "1.1s"},
+                {"round": 2, "of": 3, "valid": False, "wall": "1.0s"},
+                {"round": 3, "of": 3, "valid": False, "wall": "1.1s"},
+            ],
+        }), encoding="utf-8")
+        (d / "runner.log").write_text("head\nboom line\n", encoding="utf-8")
+        row = {"exp_id": "x", "state": "failed",
+               "outcome": {"reason_code": "crash",
+                           "reason_detail": "all_backend_rounds_failed"},
+               "run_dir": str(d)}
+        out = io.StringIO()
+        with mock.patch.object(cli, "_resolve_item",
+                               side_effect=lambda e, p, s: {"exp_id": e}), \
+                mock.patch.object(cli, "_find_run_row", return_value=row), \
+                contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = cli.cmd_wait(self.args(["x"]))
+        text = out.getvalue()
+        self.assertEqual(rc, 3)
+        self.assertIn("[wait] x failed crash (4m00s)", text)
+        self.assertIn("rounds 1/1 (valid 0, invalid 1)", text)
+        self.assertIn("backend 0/3 valid", text)
+        self.assertIn("round 1/3 FAIL 1.1s", text)
+        self.assertIn("reason: all_backend_rounds_failed", text)
+        self.assertIn("log| boom line", text)
+        self.assertIn(f"run_dir: {d}", text)
 
     def test_timeout_reports_pending_and_returns_one(self):
         find = lambda e, p, s: {"exp_id": e, "state": "running", "outcome": {}}

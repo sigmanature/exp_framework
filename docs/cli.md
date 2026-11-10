@@ -184,7 +184,7 @@ rounds / precondition、`vendor_hooks`（每个模块的目标状态与参数个
 | `expf status [--serial <s>] [--platform <p>] [--json]` | 每个设备一行状态摘要（running/queued 数/心跳）；不给 `--platform` 时按设备 product 推断 |
 | `expf list [--serial <s>] [--platform <p>] [--all] [--archived] [--json]` | run 项表格；默认仅 `queued`/`running`，`--all` 含 cursor 里的终态（末尾提示另有多少条已归档）；`--archived` 只看已滚动归档到 history 的更早终态项；延时项 STATE 显示 `queued(delay 25m)` |
 | `expf peek [--serial <s>] [--platform <p>] [--json]` | 队首 `queued` 项（下一个会跑的）；不给 `--serial` 列出每个队列的队首 |
-| `expf wait <exp_id>... [--serial <s>] [--poll-s 10] [--timeout 0] [--json]` | 阻塞到这些实验**全部进入终态**（不是"设备空闲"）；每条完成时打印 state/outcome/run_dir。返回码：0 全部成功 / 1 超时 / 2 找不到 exp_id / 3 有实验未成功 |
+| `expf wait <exp_id>... [--serial <s>] [--poll-s 10] [--timeout 0] [--json] [-n 5]` | 阻塞到这些实验**全部进入终态**（不是"设备空闲"）。每条完成时打印：耗时、框架轮/后端轮有效数、样本数；失败时附 reason 和 `runner.log` 最后 N 行。返回码：0 全部成功 / 1 超时 / 2 找不到 exp_id / 3 有实验未成功 |
 | `expf wait-free --serial <s> [--platform <p>] [--poll-s 5] [--timeout 3600]` | 阻塞直到设备无 `running`；输出 `{"free": bool}`，空闲返回 0，超时返回 1 |
 
 ## 调度器
