@@ -1,0 +1,43 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "/proc/meminfo 周期采样（MemFree/MemAvailable/Cached/AnonPages/SwapFree 等）",
+  "requires_root": false,
+  "source": {
+    "read": "/proc/meminfo",
+    "format": "kv",
+    "output": "meminfo_samples.csv"
+  },
+  "params": {
+    "interval_s": {
+      "type": "integer",
+      "description": "采样间隔（秒）；不写则继承 sample_config.cycle_sample.interval_s"
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "MemTotal",
+        "MemFree",
+        "MemAvailable",
+        "Cached",
+        "AnonPages",
+        "SwapTotal",
+        "SwapFree",
+        "Shmem",
+        "SReclaimable",
+        "SUnreclaim"
+      ],
+      "description": "meminfo 字段名（不含冒号）。写了就整表替换默认表"
+    },
+    "extra_keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "在默认 keys（或用户写的 keys）基础上追加字段，去重；只想多采一两项用它"
+    }
+  }
+}

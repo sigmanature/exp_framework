@@ -391,12 +391,15 @@ def _kv_of(lines: Sequence[str]) -> Dict[str, str]:
             if len(parts) < 2:
                 continue
             k, v = parts
-        out[k.strip()] = v.strip()
+        # /proc/meminfo 的键带尾冒号（MemFree:），统一去掉，keys 可以写干净名字
+        out[k.strip().rstrip(":")] = v.strip()
     return out
 
 
 def _to_int(v: str) -> Optional[int]:
-    return int(v) if str(v).isdigit() else None
+    # meminfo 的值带单位（"123456 kB"），取前导整数；纯数字行行为不变
+    m = re.match(r"^-?\d+", str(v).strip())
+    return int(m.group(0)) if m else None
 
 
 def _rows_of(lines: Sequence[str], label_keys: Sequence[str]) -> Dict[str, Any]:

@@ -1,0 +1,58 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "多应用连续冷启动（不带 -W）：force-stop → drop_caches → 临时降水线 → 连续 am start → 等所有 pid → post_launch_s → 恢复水线。默认 5 个应用，不看单应用冷启动时间。",
+  "runs_on": "host",
+  "entry": "run.sh",
+  "params": {
+    "app_pkgs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "com.ss.android.ugc.aweme.lite",
+        "com.phoenix.read",
+        "com.kugou.android",
+        "com.qiyi.video",
+        "com.zhihu.android"
+      ],
+      "description": "并发启动的应用包名列表；列表长度就是并发数"
+    },
+    "post_launch_s": {
+      "type": "integer",
+      "default": 5,
+      "description": "所有应用 pid 出现后再等多少秒收内存快照"
+    },
+    "settle_s": {
+      "type": "integer",
+      "default": 10,
+      "description": "force-stop + drop_caches 后的稳定窗秒数"
+    },
+    "pid_timeout_s": {
+      "type": "integer",
+      "default": 30,
+      "description": "等待所有应用 pid 出现的最长秒数"
+    },
+    "watermark_scale_factor": {
+      "type": "integer",
+      "default": 1,
+      "description": "启动前写入 /proc/sys/vm/watermark_scale_factor；测完恢复原值。1=最低档"
+    },
+    "min_free_kbytes": {
+      "type": "integer",
+      "default": 27386,
+      "description": "启动前写入 /proc/sys/vm/min_free_kbytes；测完恢复原值"
+    },
+    "drop_caches": {
+      "type": "integer",
+      "default": 1,
+      "description": "1=启动前 echo 3 > drop_caches"
+    },
+    "cleanup_apps": {
+      "type": "integer",
+      "default": 1,
+      "description": "1=收完快照后 force-stop 所有应用，避免影响下一轮"
+    }
+  }
+}
