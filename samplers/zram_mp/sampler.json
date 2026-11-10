@@ -1,0 +1,40 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "/sys/block/zram0/multi_pages_stat 周期采样（大块压缩整读/partial 读计数）",
+  "requires_root": false,
+  "source": {
+    "read": "/sys/block/zram0/multi_pages_stat",
+    "output": "zram_mp.csv"
+  },
+  "params": {
+    "interval_s": {
+      "type": "integer",
+      "description": "采样间隔（秒）；不写则继承 sample_config.cycle_sample.interval_s"
+    },
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "order2_large_pages",
+        "obj_malloc",
+        "obj_reuse",
+        "zspage_alloc",
+        "zspage_alloc_fail",
+        "zspage_alloc_memalloc",
+        "zspage_alloc_memalloc_fail",
+        "order2_page_alloc",
+        "order2_page_alloc_fail",
+        "multi_read",
+        "multi_write",
+        "multi_read_partial",
+        "multi_write_partial",
+        "multi_failed_reads",
+        "multi_failed_writes"
+      ],
+      "description": "multi_pages_stat 里的计数项；写了就整表替换默认表"
+    }
+  }
+}
