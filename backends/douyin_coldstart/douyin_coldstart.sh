@@ -586,6 +586,9 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
   # 首帧锚点：smaps v2 会在这里 dump 完整 VMA，并按 tail-ms 自己补 +1s/+3s 锚点
   anchor_smaps2 "$RID"
 
+  # Displayed 时刻的系统级快照：与首帧+5s 的 after 分开，回答"匿名页是首帧时就有，还是之后长出来"
+  snap_vmstat "$RID" displayed
+
   # -- Step 11: 等冷启动后段 (首帧后的加载高峰也在分析窗内), 然后收尾采集
   if [ "${SMAPS2:-0}" = "1" ]; then
     sleep "${SMAPS2_STOP_S:-4}"
