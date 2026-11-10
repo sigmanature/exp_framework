@@ -87,6 +87,19 @@ class Base(unittest.TestCase):
         self._names.append(name)
         return d
 
+    def backend(self, name, script, manifest=None, config=None, files=None, stop=None):
+        """建一个 host 端的打包后端实例（各测试类共用）。"""
+        d = self.package(name, script, {"runs_on": "host", **(manifest or {})},
+                         kind="backend", extra=files)
+        m = mf.load_manifest(d, "backend")
+        name = "tbk_" + name
+        cls = pb.make_packaged_backend(m)
+        from exp_framework.experiment.experiment import register
+        register(name)(cls)
+        stop_event = stop or threading.Event()
+        be = create_experiment(name, config or {}, {}, "SER", self.out, stop_event)
+        return be, stop_event
+
 
 GRACEFUL = """#!/bin/sh
 trap 'echo got_int > "$EXPF_OUT/result.txt"; exit 0' INT
@@ -203,18 +216,6 @@ while true; do sleep 0.1; done
 
 
 class PackagedBackendTest(Base):
-    def backend(self, name, script, manifest=None, config=None, files=None, stop=None):
-        d = self.package(name, script, {"runs_on": "host", **(manifest or {})},
-                         kind="backend", extra=files)
-        m = mf.load_manifest(d, "backend")
-        name = "tbk_" + name
-        cls = pb.make_packaged_backend(m)
-        from exp_framework.experiment.experiment import register
-        register(name)(cls)
-        stop_event = stop or threading.Event()
-        be = create_experiment(name, config or {}, {}, "SER", self.out, stop_event)
-        return be, stop_event
-
     def test_user_just_wants_to_run_one_script(self):
         """核心场景：目录里一个 run.sh + 空清单，config 里写名字，就能完整跑完。"""
         be, _ = self.backend("one", "#!/bin/sh\necho hello > \"$EXPF_OUT/result.txt\"\necho working\n")
@@ -468,6 +469,71 @@ class IdleBackendTest(unittest.TestCase):
     def test_prepare_marks_idle(self):
         be, _ = self.make()
         self.assertEqual(be.prepare(), {"idle": True})
+
+
+class BackendRoundContractTest(Base):
+    """日志即契约：后端打印的 round i/N ok|FAIL 就是框架解析的那一行。"""
+
+    def test_parser_accepts_community_style_lines(self):
+        self.assertEqual(pb.parse_round_line("round1/3 ok"),
+                         {"round": 1, "of": 3, "valid": True})
+        self.assertEqual(pb.parse_round_line("round 2/3 FAIL rc=2"),
+                         {"round": 2, "of": 3, "valid": False, "rc": "2"})
+        self.assertEqual(
+            pb.parse_round_line("round3/3 ok wall=130.2s allocstall=12"),
+            {"round": 3, "of": 3, "valid": True,
+             "wall": "130.2s", "allocstall": "12"})
+
+    def test_parser_rejects_everything_else(self):
+        for line in ("round1 rc=0", "rounding1/3 ok", "round0/3 ok",
+                     "round4/3 ok", "xx round1/3 ok", "", "round1/3 maybe"):
+            self.assertIsNone(pb.parse_round_line(line), line)
+
+    def test_roundlog_keeps_first_of_duplicates_and_warns(self):
+        log = pb.RoundLog("be", "SER")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            log.feed("round1/2 ok")
+            log.feed("round1/2 FAIL")          # 重复轮次：忽略
+            log.feed("round2/3 FAIL")          # 总轮数不一致：以第一行为准
+        s = log.summary()
+        self.assertEqual(s["backend_rounds_planned"], 2)
+        self.assertEqual(s["backend_rounds_done"], 2)
+        self.assertEqual(s["backend_rounds_valid"], 1)
+        self.assertFalse(s["backend_rounds"][1]["valid"])
+        self.assertIn("重复的 round 1", err.getvalue())
+        self.assertIn("总轮数不一致", err.getvalue())
+
+    def test_roundlog_reports_missing_rounds(self):
+        log = pb.RoundLog("be", "SER")
+        log.feed("round1/3 ok")
+        s = log.summary()
+        self.assertEqual(s["backend_rounds_done"], 1)
+        self.assertEqual(s["backend_rounds_missing"], 2)
+
+    def test_backend_run_surfaces_rounds_without_touching_the_log(self):
+        be, _ = self.backend("rounds", (
+            "#!/bin/sh\n"
+            "echo 'round1/2 ok rc=0 wall=100.0s'\n"
+            "echo 'round2/2 FAIL rc=2 reason=oom wall=90.0s'\n"
+        ))
+        with contextlib.redirect_stderr(io.StringIO()):
+            res = be.run()
+        self.assertEqual(res["backend_rounds_done"], 2)
+        self.assertEqual(res["backend_rounds_planned"], 2)
+        self.assertEqual(res["backend_rounds_valid"], 1)
+        self.assertEqual(res["backend_rounds"][1]["reason"], "oom")
+        self.assertFalse(res["backend_rounds"][1]["valid"])
+        # 日志原样保留，框架没有往里面塞任何前缀
+        log = (be.work_dir / "rounds" / "stdout.log").read_text()
+        self.assertIn("round2/2 FAIL rc=2 reason=oom", log)
+        self.assertNotIn("EXPF_", log)
+
+    def test_backend_without_round_lines_has_no_round_fields(self):
+        be, _ = self.backend("norounds", "#!/bin/sh\necho hello\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            res = be.run()
+        self.assertNotIn("backend_rounds", res)
 
 
 if __name__ == "__main__":

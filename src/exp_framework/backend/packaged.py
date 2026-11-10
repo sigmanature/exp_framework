@@ -7,6 +7,8 @@
     超时升级 TERM → KILL。**非 0 退出码 = 实验失败**（用户主动停止除外），退出码、日志文件
     列表写进 manifest。工作目录整个收回 round_dir/<后端名>/。
   - cleanup：清单可选 `cleanup` 脚本；其失败记为清理错误（收尾阶段，不中断其他清理）。
+  - 后端轮：脚本自己打印 `round <i>/<N> <ok|FAIL> [key=value]...`（日志即契约，不引入
+    expf 前缀），框架解析成 `backend_rounds[]`，与框架轮分开记录；不打印就没有这一层。
   - 没有 progress()，所以没有停滞看门狗（未知脚本的进度无从判断），也没有总时长上限；只有存活心跳。
     这是**已接受的风险**（用户决定）：脚本死锁/死循环会一直占着设备直到 expf cancel。
 用户 config：`"backend": {"name": "<包名>", "config": {参数}}`，参数按清单 params 校验并映射成命令行。
@@ -14,11 +16,12 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Type
+from typing import Any, Dict, List, Optional, Type
 
 from exp_framework.experiment import manifest as mf
 from exp_framework.experiment.experiment import REGISTRY, Experiment, register
@@ -34,6 +37,81 @@ NO_OUTPUT_HINT_S = 600.0   # 这么久没有新输出就提示一行
 MAX_SILENCE_S = 1800.0     # 这么久没有新输出判定卡死：抓诊断 -> 杀后端 -> 让本轮失败
                            # 可用后端 config 的 max_silence_s 覆盖
 RELAY_MAX_LINES = 500      # 单次回显上限；超出只显示最后这么多行并明说省略了多少（完整输出在 stdout.log）
+
+# ---- 后端轮日志契约（日志即契约，不引入额外前缀） ----
+#
+# 后端脚本自己打印的这一行既是给人看的日志，也是框架解析的契约：
+#
+#     round <i>/<N> <ok|FAIL> [key=value]...
+#
+# 例（"round" 后的空格可省，<i>/<N> 是区分于普通日志的关键）：
+#     round1/3 ok   wall=123.4s rc=0
+#     round2/3 FAIL wall=118.0s rc=2 reason=oom
+#
+# 只认行首的 "round i/N ok|FAIL"，后面的 key=value 原样收进 manifest；
+# 不解析、也不要求 stdout 里有任何 expf 专有标记，贴到邮件列表里就是普通日志。
+ROUND_LINE_RE = re.compile(r"^round\s*(\d+)/(\d+)\s+(ok|FAIL)\b(.*)$")
+_ROUND_KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)")
+_ROUND_RESERVED = frozenset({"round", "of", "valid"})
+
+
+def parse_round_line(line: str) -> Optional[Dict[str, Any]]:
+    """解析一行后端轮日志；不是契约行返回 None。"""
+    m = ROUND_LINE_RE.match((line or "").strip())
+    if not m:
+        return None
+    i, n = int(m.group(1)), int(m.group(2))
+    if n < 1 or i < 1 or i > n:
+        return None
+    item: Dict[str, Any] = {"round": i, "of": n, "valid": m.group(3) == "ok"}
+    for k, v in _ROUND_KV_RE.findall(m.group(4) or ""):
+        if k not in _ROUND_RESERVED:
+            item[k] = v
+    return item
+
+
+class RoundLog:
+    """收集后端打印的 round i/N 行；重复/总轮数不一致都不静默。"""
+
+    def __init__(self, name: str = "", serial: str = ""):
+        self._name = name
+        self._serial = serial
+        self._items: Dict[int, Dict[str, Any]] = {}
+        self._total: Optional[int] = None
+
+    def feed(self, line: str) -> Optional[Dict[str, Any]]:
+        item = parse_round_line(line)
+        if item is None:
+            return None
+        if self._total is None:
+            self._total = item["of"]
+        elif item["of"] != self._total:
+            print(f"[{self._serial}] {self._name}: round 行里的总轮数不一致"
+                  f"（{item['of']} != {self._total}），以第一行为准", file=sys.stderr)
+        if item["round"] in self._items:
+            print(f"[{self._serial}] {self._name}: 重复的 round {item['round']}"
+                  f" 行，忽略", file=sys.stderr)
+            return None
+        self._items[item["round"]] = item
+        return item
+
+    def summary(self) -> Dict[str, Any]:
+        """并入 backend.run() 的返回值；没有契约行时返回空 dict。"""
+        if not self._items:
+            return {}
+        items = [self._items[k] for k in sorted(self._items)]
+        planned = self._total
+        done = len(items)
+        out: Dict[str, Any] = {
+            "backend_rounds": items,
+            "backend_rounds_planned": planned,
+            "backend_rounds_done": done,
+            "backend_rounds_valid": sum(1 for it in items if it["valid"]),
+        }
+        if planned is not None and done < planned:
+            out["backend_rounds_missing"] = planned - done
+        return out
+
 
 DISCOVERY_ERRORS: Dict[str, str] = {}
 MANIFESTS: Dict[str, mf.Manifest] = {}
@@ -140,6 +218,7 @@ def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
         def __init__(self, *a, **kw):
             super().__init__(*a, **kw)
             self.handle = None
+            self._round_log = RoundLog(m.name, self.serial)
 
         def argv(self) -> List[str]:
             return exec_proc.build_argv(
@@ -184,6 +263,9 @@ def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
             """把脚本新输出的行回显到 stderr（= runner.log = 前台）。带 `[serial] 包名|` 前缀，和框架自己的日志区分。"""
             if not lines:
                 return
+            # 先解析再截断显示：截断只影响屏幕，不能让轮次标记跟着被丢掉。
+            for ln in lines:
+                self._round_log.feed(ln)
             omitted = max(0, len(lines) - RELAY_MAX_LINES)
             if omitted:
                 lines = lines[-RELAY_MAX_LINES:]
@@ -256,6 +338,8 @@ def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
                 except Exception as exc:
                     print(f"[{self.serial}] {m.name}: backend_result.json 解析失败: {exc}",
                           file=sys.stderr)
+            # 日志即契约：round i/N 行是逐轮粒度，比整场的 backend_result.json 更细，优先采用。
+            result.update(self._round_log.summary())
             print(f"[{self.serial}] {m.name}: 结束 exit_code={code} stopped={stopped} "
                   f"产物 {len(files)} 个文件 → {self.work_dir / m.name}", file=sys.stderr)
             if stopped:

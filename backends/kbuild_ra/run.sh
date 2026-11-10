@@ -152,7 +152,8 @@ build)
         ko=$(find "$O" -name '*.ko' 2>/dev/null | wc -l)
         read -r real user sys < "$OUT/time-$i.txt"
         echo "$i,$real,$user,$sys,$((a1-a0)),$((p1-p0)),$rc,$((n1-n0)),$((m1-m0)),$((ok1-ok0)),$((sd1-sd0)),$((st1-st0)),$((c1-c0)),$((cs1-cs0)),$mf,$an,$ca,$b9,$ko,$((asw1-asw0)),$((asf1-asf0))" >> "$OUT/rounds.csv"
-        echo "round $i rc=$rc real=${real}s user=${user}s sys=${sys}s allocstall=$((a1-a0)) oom=$((ok1-ok0)) pgscan_direct=$((sd1-sd0)) compact=$((c1-c0)) buddy9=$b9 ko=$ko"
+        if [ "$rc" -eq 0 ]; then st=ok; else st=FAIL; fi
+        echo "round $i/$rounds $st rc=$rc wall=${real}s user=${user}s sys=${sys}s allocstall=$((a1-a0)) oom=$((ok1-ok0)) pgscan_direct=$((sd1-sd0)) compact=$((c1-c0)) buddy9=$b9 ko=$ko"
         i=$((i+1))
     done
     ;;
@@ -177,7 +178,8 @@ read)
         a1=$(alloc_sum); p1=$(psi_some)
         awk -v i="$i" -v t0="$t0" -v t1="$t1" -v a0="$a0" -v a1="$a1" -v p0="$p0" -v p1="$p1" \
             'BEGIN{printf "%d,%.2f,0,0,%d,%d,0\n", i, (t1-t0)/1e9, a1-a0, p1-p0}' >> "$OUT/rounds.csv"
-        echo "round $i read done allocstall=$((a1-a0))"
+        awk -v i="$i" -v n="$rounds" -v a="$((a1-a0))" \
+            'BEGIN{printf "round %d/%d ok allocstall=%d\n", i, n, a}'
         i=$((i+1))
     done
     ;;

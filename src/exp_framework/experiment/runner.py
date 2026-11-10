@@ -265,6 +265,12 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
                           "invalid_reason": backend_result.get("invalid_reason"),
                           "launch_failures":
                               (backend_result.get("launch_failures") or [])[:20]})
+            # 后端轮（日志即契约：round i/N ok|FAIL）——框架轮之外的独立一层。
+            for _k in ("backend_rounds", "backend_rounds_planned",
+                       "backend_rounds_done", "backend_rounds_valid",
+                       "backend_rounds_missing"):
+                if _k in backend_result:
+                    final[_k] = backend_result[_k]
     finally:
         if sess is not None:
             sample_end(sess)     # 不抛：各采样器停止错误已作为数据收进 sess.errors
@@ -477,6 +483,21 @@ def _run_rounds_loop(serial: str, backend: Any, platform: Any,
             1 for s in rounds_summary if s.get("valid", True))
         manifest["rounds_invalid"] = (
             len(rounds_summary) - manifest["rounds_valid"])
+        # 后端轮：独立的第二层，不和框架轮混在一个计数里。
+        _br = [{**item, "framework_round": s.get("round")}
+               for s in rounds_summary
+               for item in (s.get("backend_rounds") or [])]
+        if _br:
+            manifest["backend_rounds"] = _br
+            manifest["backend_rounds_done"] = sum(
+                s.get("backend_rounds_done") or 0 for s in rounds_summary)
+            manifest["backend_rounds_valid"] = sum(
+                s.get("backend_rounds_valid") or 0 for s in rounds_summary)
+            _planned = [s.get("backend_rounds_planned")
+                        for s in rounds_summary
+                        if s.get("backend_rounds_planned")]
+            manifest["backend_rounds_planned"] = (
+                sum(_planned) if _planned else None)
         print(f"[{serial}] round {r}/{rounds} done: "
               f"samples={round_summary['samples']} "
               f"samples_errors={round_summary['sample_errors']} "

@@ -46,6 +46,7 @@ samplers/mytrace/sampler.json     ← 0 字节、空白、或 {} 都行
 | `schema` | 两者 | `1` | 清单版本；不认识的版本报错 |
 | `description` | 两者 | 包名 | 人读的一句话说明（`manifest check` 会打印） |
 | `runs_on` | 两者 | `device` | `device`：程序推到设备上跑（adb）；`host`：在运行 expf 的机器上跑 |
+| `requires_root` | 两者 | `true` | 运行时是否需要 root。**没写 = 需要**（宁可多要一次特权，也不要跑到一半才发现读不了）。只有确认普通用户就能读 / 不碰设备的才写 `false`；local / ssh 拿不到 root 时据此决定能不能继续，见 [transport.md「特权按需」](transport.md) |
 | `entry` | 两者 | 推断 | 要运行的程序（相对包目录）。与 `source` 互斥 |
 | `source` | 仅采样器 | — | 声明式数据源，见 §4。与 `entry` 互斥 |
 | `params` | 两者 | 未声明 | 参数声明，见 §3 |
@@ -217,15 +218,44 @@ backends/mybench/backend.json
 - 产物写进 `EXPF_OUT`，实验结束回收；`run_manifest.json` 里记 `backend_exit_code`、`backend_files`、`backend_runs_on`。
 - 打包后端没有进度上报，**也没有总时长上限**：看门狗只检查进程存活。脚本死锁或死循环会一直占着设备，
   直到 `expf cancel`（启动时会打印一行提示）。这是已接受的风险；需要上限请在脚本里自己用 `timeout`。
+
+### 后端轮的日志契约（日志即契约）
+
+后端自己管理的轮（例如 `backend.config.rounds`）不需要任何 expf 前缀。每轮结束时打印一行：
+
+```text
+round <i>/<N> <ok|FAIL> [key=value]...
+```
+
+```text
+round1/3 ok   wall=123.4s rc=0
+round2/3 FAIL wall=118.0s rc=2 reason=oom
+```
+
+- `round` 后的空格可省；**`<i>/<N>` 是关键**，普通的 `round 3 done` 不会被误认。
+- 后面的 `key=value` 原样收进 manifest，未知键保留；`round`/`of`/`valid` 是保留键。
+- 一行一轮；重复轮次忽略并告警，总轮数不一致时以第一行为准。
+- 漏打轮次：`done < planned` 时记 `backend_rounds_missing`。
+
+框架据此在 `run_manifest.json` 里写入与框架轮分开的第二层：
+
+```text
+rounds[]                 框架轮（每轮一次 backend.run()）
+rounds_done / rounds_valid
+backend_rounds[]         后端轮，每项带 framework_round
+backend_rounds_planned / done / valid / missing
+```
+
+没有打印这一行的后端什么都不变（manifest 里不会出现 `backend_rounds*`）。
 - 内置后端 `idle` 什么也不做：给了 `duration_s` 就等那么久，否则一直等到被停止——`expf sample` 用它。
 
 ## 7. 一个完整例子
 
-`samplers/swapwatch/swapwatch.sh`（与目录同名 → 自动成为入口）：
+`samplers/swapwatch/swapwatch`（文件名与目录**完全同名、不带后缀** → 自动成为入口；也可以叫 `run.sh`，或在清单里用 `entry` 指定任何文件名）：
 
 ```sh
 #!/bin/sh
-# 用法: swapwatch.sh --interval_s 2 -p a,b
+# 用法: swapwatch --interval_s 2
 trap 'exit 0' INT            # SIGINT = 停止，干净退出
 while true; do
   grep -E 'pswpin|pswpout' /proc/vmstat >> "$EXPF_OUT/swap.txt"

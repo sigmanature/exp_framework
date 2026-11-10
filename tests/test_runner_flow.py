@@ -230,6 +230,32 @@ class TestRunnerFlow(unittest.TestCase):
         self.assertEqual(manifest["rounds"][1]["invalid_reason"],
                          "page_cache_not_cold")
 
+    def test_backend_rounds_are_a_separate_layer(self):
+        """框架轮与后端轮分开统计：rounds_done 只算框架轮，backend_rounds_* 单独累加。"""
+        orig_run = self.backend.run
+
+        def run_with_backend_rounds():
+            result = orig_run()
+            result.update({
+                "backend_rounds": [
+                    {"round": 1, "of": 2, "valid": True},
+                    {"round": 2, "of": 2, "valid": False},
+                ],
+                "backend_rounds_planned": 2,
+                "backend_rounds_done": 2,
+                "backend_rounds_valid": 1,
+            })
+            return result
+
+        self.backend.run = run_with_backend_rounds
+        manifest = self._run(_input_cfg(rounds=2))
+        self.assertEqual(manifest["rounds_done"], 2)          # 框架轮
+        self.assertEqual(manifest["backend_rounds_done"], 4)  # 后端轮
+        self.assertEqual(manifest["backend_rounds_valid"], 2)
+        self.assertEqual(manifest["backend_rounds_planned"], 4)
+        self.assertEqual([r["framework_round"] for r in manifest["backend_rounds"]],
+                         [1, 1, 2, 2])
+
     def test_precondition_once(self):
         manifest = self._run(_input_cfg(rounds=3, precond_mode="once"))
         self.assertEqual(self.backend.precondition_calls, 1)

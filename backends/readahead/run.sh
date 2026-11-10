@@ -130,7 +130,8 @@ while [ "$i" -le "$rounds" ]; do
     g1=$(vkey pgpgin); p1=$(psi_some)
     read -r real < "$OUT/round-$i.log"
     echo "$i,$cur_mb,$real,$((a1-a0)),$((n1-n0)),$((m1-m0)),$((ok1-ok0)),$((sd1-sd0)),$((st1-st0)),$((r1-r0)),$((c1-c0)),$((cs1-cs0)),$((g1-g0)),$((p1-p0)),$mf,$ca,$an,$b9,$rc" >> "$OUT/rounds.csv"
-    echo "round $i mb=$cur_mb rc=$rc real=${real}s allocstall=$((a1-a0)) oom=$((ok1-ok0)) pgscan_direct=$((sd1-sd0)) buddy9=$b9"
+    if [ "$rc" -eq 0 ]; then st=ok; else st=FAIL; fi
+    echo "round $i/$rounds $st rc=$rc wall=${real}s mb=$cur_mb allocstall=$((a1-a0)) oom=$((ok1-ok0)) pgscan_direct=$((sd1-sd0)) buddy9=$b9"
     i=$((i+1))
 done
 
