@@ -256,6 +256,30 @@ class TestRunnerFlow(unittest.TestCase):
         self.assertEqual([r["framework_round"] for r in manifest["backend_rounds"]],
                          [1, 1, 2, 2])
 
+    def test_all_backend_rounds_invalid_marks_the_round_invalid(self):
+        """3 轮全挂不能继续以 valid=true 收场——否则"有效样本"是假的。"""
+        orig_run = self.backend.run
+
+        def run_all_failed():
+            result = orig_run()
+            result.update({
+                "backend_rounds": [
+                    {"round": 1, "of": 2, "valid": False},
+                    {"round": 2, "of": 2, "valid": False},
+                ],
+                "backend_rounds_planned": 2,
+                "backend_rounds_done": 2,
+                "backend_rounds_valid": 0,
+            })
+            return result
+
+        self.backend.run = run_all_failed
+        manifest = self._run(_input_cfg(rounds=1))
+        self.assertEqual(manifest["rounds_valid"], 0)
+        self.assertEqual(manifest["rounds_invalid"], 1)
+        self.assertEqual(manifest["rounds"][0]["invalid_reason"],
+                         "all_backend_rounds_failed")
+
     def test_precondition_once(self):
         manifest = self._run(_input_cfg(rounds=3, precond_mode="once"))
         self.assertEqual(self.backend.precondition_calls, 1)

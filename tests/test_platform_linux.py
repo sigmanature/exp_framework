@@ -281,5 +281,40 @@ class RunnerEndToEndTest(unittest.TestCase):
         self.assertEqual([t.name for t in threading.enumerate() if t.name.startswith("cycle_hb_")], [])
 
 
+class RebootEntryCheck(unittest.TestCase):
+    """grub-reboot 必须读回 next_entry：标题差一个空格时 GRUB 会静默回落。"""
+
+    def _plat(self, entry):
+        return create_platform(P, {"reboot_entry": entry, "reboot_settle_s": 0},
+                               {}, "u@h", Path("/nonexistent"), mock.Mock())
+
+    def _reboot(self, entry, next_entry):
+        env = f"saved_entry=Foo\nnext_entry={next_entry}\n"
+
+        def fake_root(serial, cmd, **kw):
+            if cmd.startswith("grub-editenv"):
+                return env
+            return ""
+
+        with mock.patch.object(transport, "shell_root", side_effect=fake_root), \
+                mock.patch.object(transport, "is_online", side_effect=[False, True]):
+            return self._plat(entry).reboot_device_and_wait("u@h")
+
+    def test_matching_title_is_accepted(self):
+        out = self._reboot("kexp: mmnew-knob (7.4,3G)",
+                           "kexp: mmnew-knob (7.4,3G)")
+        self.assertTrue(out["rebooted"])
+        self.assertEqual(out["reboot_entry"], "kexp: mmnew-knob (7.4,3G)")
+
+    def test_one_space_off_fails_fast(self):
+        with self.assertRaisesRegex(RuntimeError, "grub-reboot 未生效"):
+            self._reboot("kexp: mmnew-knob (7.4,3G)", "")
+
+    def test_other_entry_fails_fast(self):
+        with self.assertRaisesRegex(RuntimeError, "grub-reboot 未生效"):
+            self._reboot("kexp: mmnew-knob (7.4,3G)",
+                         "mmnew (mem 3G, no-GUI, experiment)")
+
+
 if __name__ == "__main__":
     unittest.main()

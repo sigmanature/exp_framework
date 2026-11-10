@@ -39,6 +39,17 @@ class LinuxHost(Platform):
     }
     supports_restart = True
 
+    @classmethod
+    def sample_only_settings(cls):
+        return {"cpu_governor": "", "no_turbo": ""}          # 只采样：不碰 CPU 调频 / turbo
+
+    @classmethod
+    def needs_root(cls, cfg) -> str:
+        """每轮固定 CPU 调频 / 关 turbo 要写 sysfs；两项都置空串就“什么都不碰”，也就不需要 root。
+        另外 precondition.restart 要 systemctl reboot，那一项由配置层的判定负责。"""
+        parts = [n for n, key in (("cpu_governor", "cpu_governor"), ("no_turbo", "no_turbo")) if (cfg.get(key) or "").strip()]
+        return ("每轮写 " + " / ".join(parts) + "（把 config.platform 里它们置为空串则不碰 CPU）") if parts else ""
+
     def prepare_device(self) -> dict:
         """每轮幂等：按 config.platform.cpu_governor / no_turbo 固定 CPU 调频状态，并回读记录。
 
@@ -85,6 +96,20 @@ class LinuxHost(Platform):
         if entry:
             transport.shell_root(serial, f"grub-reboot {shlex.quote(entry)}",
                                  timeout_s=30)
+            # grub-reboot 按标题精确匹配，找不到时 GRUB 会**静默**回落到默认项，
+            # 于是内核对了、cmdline（memmap 之类）却不是实验要的那份。这里先读回核对。
+            env = transport.shell_root(
+                serial, "grub-editenv /boot/grub/grubenv list",
+                timeout_s=15, check=False) or ""
+            next_entry = ""
+            for line in env.splitlines():
+                if line.startswith("next_entry="):
+                    next_entry = line.split("=", 1)[1].strip()
+            if next_entry != entry:
+                raise RuntimeError(
+                    f"grub-reboot 未生效：next_entry={next_entry!r}，请求的是 "
+                    f"{entry!r}。标题必须与 grub.cfg 里的 menuentry 完全一致"
+                    f"（差一个空格就会静默回落到默认内核）")
         transport.shell_root(serial, "sync", timeout_s=60, check=False)
         transport.shell_root(serial, "systemctl reboot", timeout_s=20,
                              check=False)

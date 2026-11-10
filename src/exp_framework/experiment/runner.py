@@ -271,6 +271,17 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
                        "backend_rounds_missing"):
                 if _k in backend_result:
                     final[_k] = backend_result[_k]
+            # 后端轮全部无效时整轮也不能算有效：否则"3 轮全挂"仍会以 valid=true 收场。
+            _done = final.get("backend_rounds_done") or 0
+            _valid = final.get("backend_rounds_valid") or 0
+            if _done and _valid == 0:
+                final["valid"] = False
+                final["invalid_reason"] = (final.get("invalid_reason")
+                                           or "all_backend_rounds_failed")
+            elif final.get("backend_rounds_missing"):
+                final["valid"] = False
+                final["invalid_reason"] = (final.get("invalid_reason")
+                                           or "missing_round_marker")
     finally:
         if sess is not None:
             sample_end(sess)     # 不抛：各采样器停止错误已作为数据收进 sess.errors
