@@ -9,7 +9,7 @@ set -u
 
 SERIAL="${EXPF_SERIAL:-}"
 OUT="${EXPF_OUT:-/tmp/multi_coldstart_out}"
-APP_PKGS_CSV="com.ss.android.ugc.aweme.lite,com.phoenix.read,com.kugou.android,com.qiyi.video,com.zhihu.android"
+APP_PKGS_CSV="com.ss.android.ugc.aweme.lite,com.phoenix.read,com.kugou.android,com.qiyi.video"
 POST_LAUNCH_S=5
 SETTLE_S=10
 PID_TIMEOUT_S=30
@@ -17,6 +17,7 @@ WM_SCALE=1
 MIN_FREE=27386
 DROP_CACHES=1
 CLEANUP_APPS=1
+GROUP=none
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -28,6 +29,7 @@ while [ $# -gt 0 ]; do
     --min_free_kbytes) MIN_FREE="$2"; shift 2;;
     --drop_caches) DROP_CACHES="$2"; shift 2;;
     --cleanup_apps) CLEANUP_APPS="$2"; shift 2;;
+    --group) GROUP="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
@@ -41,11 +43,21 @@ adbx() { adb -s "$SERIAL" "$@"; }
 
 OLD_SCALE=$(adbx shell "su -c 'cat /proc/sys/vm/watermark_scale_factor'" 2>/dev/null | tr -d '\r')
 OLD_MIN=$(adbx shell "su -c 'cat /proc/sys/vm/min_free_kbytes'" 2>/dev/null | tr -d '\r')
+OLD_FS=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/fs_disable_large_folio'" 2>/dev/null | tr -d '\r')
+_old_mthp_raw=$(adbx shell "su -c 'cat /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'" 2>/dev/null | tr -d '\r')
+OLD_MTHP=""
+case "$_old_mthp_raw" in
+  *"[always]"*) OLD_MTHP=always;;
+  *"[madvise]"*) OLD_MTHP=madvise;;
+  *"[never]"*) OLD_MTHP=never;;
+esac
 RESTORED=0
 restore_wm() {
   [ "$RESTORED" = "1" ] && return 0
   [ -n "$OLD_SCALE" ] && adbx shell "su -c 'echo $OLD_SCALE > /proc/sys/vm/watermark_scale_factor'" >/dev/null 2>&1
   [ -n "$OLD_MIN" ] && adbx shell "su -c 'echo $OLD_MIN > /proc/sys/vm/min_free_kbytes'" >/dev/null 2>&1
+  [ -n "$OLD_FS" ] && adbx shell "su -c 'echo $OLD_FS > /sys/module/kernel/parameters/fs_disable_large_folio'" >/dev/null 2>&1
+  [ -n "$OLD_MTHP" ] && adbx shell "su -c 'echo $OLD_MTHP > /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'" >/dev/null 2>&1
   RESTORED=1
 }
 trap restore_wm EXIT INT TERM
@@ -55,6 +67,21 @@ log "serial=$SERIAL apps=${#APP_PKGS[@]} post_launch=${POST_LAUNCH_S}s settle=${
 printf '%s\n' "${APP_PKGS[@]}" > "$OUT/selected_apps.txt"
 
 log "watermark old scale=${OLD_SCALE:-?} min=${OLD_MIN:-?} -> scale=$WM_SCALE min=$MIN_FREE"
+
+apply_group() {
+  [ "$GROUP" = "none" ] && return 0
+  case "$GROUP" in
+    16k) FS=0; MTHP=always;;
+    4k)  FS=1; MTHP=never;;
+    *) log "unknown group=$GROUP"; return 1;;
+  esac
+  adbx shell "su -c 'echo $FS > /sys/module/kernel/parameters/fs_disable_large_folio'" >/dev/null 2>&1
+  adbx shell "su -c 'echo $MTHP > /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'" >/dev/null 2>&1
+  gfs=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/fs_disable_large_folio'" 2>/dev/null | tr -d '\r')
+  gmthp=$(adbx shell "su -c 'cat /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'" 2>/dev/null | tr -d '\r')
+  log "group=$GROUP applied: fs_disable_large_folio=$gfs mthp16k=[$gmthp]"
+}
+apply_group || exit 2
 
 # 1) 清场：force-stop + drop_caches + settle
 for pkg in "${APP_PKGS[@]}"; do

@@ -52,6 +52,16 @@
       "type": "integer",
       "default": 1,
       "description": "1=收完快照后 force-stop 所有应用，避免影响下一轮"
+    },
+    "group": {
+      "type": "string",
+      "enum": [
+        "none",
+        "16k",
+        "4k"
+      ],
+      "default": "none",
+      "description": "none=不改；16k=fs_disable_large_folio0+mTHP always；4k=fs_disable_large_folio1+mTHP never"
     }
   }
 }

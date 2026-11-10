@@ -1,0 +1,25 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "高频采样 /sys/kernel/debug/deferred_split_stats，记录 deferred split 队列里的 folio/page 数随时间变化。",
+  "runs_on": "device",
+  "requires_root": true,
+  "entry": "deferred_split_sampler.sh",
+  "params": {
+    "interval_ms": {
+      "type": "integer",
+      "default": 100,
+      "description": "采样间隔（毫秒）；高频实验可降到 10–20ms"
+    },
+    "duration_s": {
+      "type": "integer",
+      "default": 0,
+      "description": "最长运行秒数；0=一直采到被停止"
+    },
+    "max_samples": {
+      "type": "integer",
+      "default": 0,
+      "description": "最多采样轮数；0=不限"
+    }
+  }
+}
