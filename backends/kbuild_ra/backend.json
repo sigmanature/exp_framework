@@ -38,7 +38,16 @@
     "target": {
       "type": "string",
       "default": "bzImage",
-      "description": "build 模式的 make 目标（如 'bzImage' 或 'bzImage modules'）"
+      "description": "build 模式的 make 目标（如 'Image'、'bzImage' 或 'Image modules'）；架构不同目标名不同"
+    },
+    "arch": {
+      "type": "string",
+      "enum": [
+        "arm64",
+        "x86"
+      ],
+      "default": "arm64",
+      "description": "构建架构：arm64 = 交叉编译（aarch64-linux-gnu-，默认，对齐 leader 的 build_probe）；x86 = 本机原生 x86_64"
     },
     "read_files": {
       "type": "string",

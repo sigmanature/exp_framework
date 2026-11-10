@@ -12,12 +12,13 @@ src=/home/test/kexp-src
 obase=/home/test/expf-kbuild
 kconfig=/home/test/linux-mm-new/linux-arm64/.config
 target=bzImage
+arch=arm64
 mods_n=0
 swap=disk; zram_mb=4096; zram_algo=zstd
 read_files=""; read_mb=0
 
-# arm64 交叉编译（硬编码：本后端只用于 arm64 构建）
-CROSS="ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-"
+# 架构与交叉工具链：默认 arm64 交叉；arch=x86 走本机原生 x86_64。
+CROSS=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -28,6 +29,7 @@ while [ $# -gt 0 ]; do
         --kconfig)    kconfig="$2"; shift 2;;
         --out_dir_base) obase="$2"; shift 2;;
         --target)     target="$2"; shift 2;;
+        --arch)       arch="$2"; shift 2;;
         --mods_n)     mods_n="$2"; shift 2;;
         --swap)       swap="$2"; shift 2;;
         --zram_mb)    zram_mb="$2"; shift 2;;
@@ -38,6 +40,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+case "$arch" in
+    arm64) CROSS="ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-";;
+    x86)   CROSS="ARCH=x86_64";;
+    *)     echo "未知 arch: $arch（arm64 / x86）" >&2; exit 2;;
+esac
+
 OUT="${EXPF_OUT:?EXPF_OUT 未设置}"
 mkdir -p "$OUT"
 
@@ -45,6 +53,9 @@ trap 'echo "[kbuild_ra] interrupted"; exit 0' INT TERM
 
 alloc_sum() { grep -E '^allocstall' /proc/vmstat | awk '{s+=$2} END{print s+0}'; }
 vkey() { awk -v k="$1" '$1==k{v=$2} END{print v+0}' /proc/vmstat; }
+# zram 多页计数器（v3 的 debug_stat 是文本，这里只取其中的数字，顺序：
+# write read failed_write failed_read partial_write partial_read miss_free）
+mp_raw() { tr -cs '0-9' ' ' < /sys/block/zram0/multi_pages_debug_stat 2>/dev/null; }
 psi_some() { awk '/^some/{for(i=1;i<=NF;i++) if($i ~ /^total=/){sub("total=","",$i); print $i; exit}}' /proc/pressure/memory; }
 meminfo() { awk -v k="$1:" '$1==k{print $2}' /proc/meminfo; }
 buddy_o9() { awk '{s+=$14} END{print s+0}' /proc/buddyinfo; }
@@ -82,7 +93,7 @@ setup_swap() {
     echo "kernel=$(uname -r)"
     echo "mem_total_kb=$(meminfo MemTotal)"
     echo "src=$src kconfig=$kconfig target=$target out_dir_base=$obase"
-    echo "arch=arm64 cross_compile=aarch64-linux-gnu-"
+    echo "arch=$arch cross_compile=${CROSS#ARCH=* }"
     echo "mods_n=$mods_n swap=$swap zram_mb=$zram_mb zram_algo=$zram_algo"
     echo "read_files=$read_files read_mb=$read_mb"
     for k in filemap_nodr readahead_nodr readahead_enomem_continue; do
@@ -90,7 +101,7 @@ setup_swap() {
     done
 } | tee "$OUT/meta.txt"
 
-echo "round,real_s,user_s,sys_s,allocstall_sum,psi_mem_some_us,rc,allocstall_normal,allocstall_movable,oom_kill,pgscan_direct,pgsteal_direct,compact_stall,compact_success,memfree_kb,anon_kb,cached_kb,buddy9_free,ko_count,alloc_stall_wmark,alloc_stall_fragment" > "$OUT/rounds.csv"
+echo "round,real_s,user_s,sys_s,allocstall_sum,psi_mem_some_us,rc,allocstall_normal,allocstall_movable,oom_kill,pgscan_direct,pgsteal_direct,compact_stall,compact_success,memfree_kb,anon_kb,cached_kb,buddy9_free,ko_count,alloc_stall_wmark,alloc_stall_fragment,pswpout,pswpin,mp_write,mp_read,mp_fail_write,mp_fail_read,mp_partial_write,mp_partial_read,mp_miss_free" > "$OUT/rounds.csv"
 
 # mods_n>0：裁剪 config 只保留前 N 个 =m 模块（+依赖），构建目标改为 vmlinux+modules
 trim_config() {
@@ -141,6 +152,8 @@ build)
         ok0=$(vkey oom_kill); sd0=$(vkey pgscan_direct); st0=$(vkey pgsteal_direct)
         asw0=$(vkey alloc_stall_wmark); asf0=$(vkey alloc_stall_fragment)
         c0=$(vkey compact_stall); cs0=$(vkey compact_success); p0=$(psi_some)
+        po0=$(vkey pswpout); pi0=$(vkey pswpin)
+        set -- $(mp_raw); mpw0=${1:-0}; mpr0=${2:-0}; mpfw0=${3:-0}; mpfr0=${4:-0}; mppw0=${5:-0}; mppr0=${6:-0}; mpm0=${7:-0}
         cat /sys/kernel/debug/kexp_ra_stats > "$OUT/ra_stats_before-$i.txt" 2>/dev/null || true
         { time make -C "$src" $CROSS O="$O" -j"$jobs" $targets > "$OUT/build-$i.log" 2>&1 ; } 2> "$OUT/time-$i.txt"
         rc=$?
@@ -149,11 +162,13 @@ build)
         ok1=$(vkey oom_kill); sd1=$(vkey pgscan_direct); st1=$(vkey pgsteal_direct)
         asw1=$(vkey alloc_stall_wmark); asf1=$(vkey alloc_stall_fragment)
         c1=$(vkey compact_stall); cs1=$(vkey compact_success); p1=$(psi_some)
+        po1=$(vkey pswpout); pi1=$(vkey pswpin)
+        set -- $(mp_raw); mpw1=${1:-0}; mpr1=${2:-0}; mpfw1=${3:-0}; mpfr1=${4:-0}; mppw1=${5:-0}; mppr1=${6:-0}; mpm1=${7:-0}
         ko=$(find "$O" -name '*.ko' 2>/dev/null | wc -l)
         read -r real user sys < "$OUT/time-$i.txt"
-        echo "$i,$real,$user,$sys,$((a1-a0)),$((p1-p0)),$rc,$((n1-n0)),$((m1-m0)),$((ok1-ok0)),$((sd1-sd0)),$((st1-st0)),$((c1-c0)),$((cs1-cs0)),$mf,$an,$ca,$b9,$ko,$((asw1-asw0)),$((asf1-asf0))" >> "$OUT/rounds.csv"
+        echo "$i,$real,$user,$sys,$((a1-a0)),$((p1-p0)),$rc,$((n1-n0)),$((m1-m0)),$((ok1-ok0)),$((sd1-sd0)),$((st1-st0)),$((c1-c0)),$((cs1-cs0)),$mf,$an,$ca,$b9,$ko,$((asw1-asw0)),$((asf1-asf0)),$((po1-po0)),$((pi1-pi0)),$((mpw1-mpw0)),$((mpr1-mpr0)),$((mpfw1-mpfw0)),$((mpfr1-mpfr0)),$((mppw1-mppw0)),$((mppr1-mppr0)),$((mpm1-mpm0))" >> "$OUT/rounds.csv"
         if [ "$rc" -eq 0 ]; then st=ok; else st=FAIL; fi
-        echo "round $i/$rounds $st rc=$rc wall=${real}s user=${user}s sys=${sys}s allocstall=$((a1-a0)) oom=$((ok1-ok0)) pgscan_direct=$((sd1-sd0)) compact=$((c1-c0)) buddy9=$b9 ko=$ko"
+        echo "round $i/$rounds $st rc=$rc wall=${real}s user=${user}s sys=${sys}s allocstall=$((a1-a0)) oom=$((ok1-ok0)) pgscan_direct=$((sd1-sd0)) compact=$((c1-c0)) buddy9=$b9 ko=$ko pswpout=$((po1-po0)) pswpin=$((pi1-pi0)) mp_write=$((mpw1-mpw0)) mp_read=$((mpr1-mpr0)) mp_partial_w=$((mppw1-mppw0)) mp_partial_r=$((mppr1-mppr0))"
         i=$((i+1))
     done
     ;;
