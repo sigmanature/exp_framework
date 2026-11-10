@@ -34,16 +34,16 @@ class ConfigError(ValueError):
 # 顶层合法键。其它一律报错——以前不管顶层未知键，于是 116 个模板里混进了 `_template`、
 # 从不被读取的 `serial`、以及 39 份 run_manifest 复制来的空占位键（start_host_ts/status/...），
 # 谁也没发现。拼写错误（比如 `delya`）同样会被悄悄忽略，实验按没有延时去跑。
-TOP_LEVEL_KEYS = ("config_version", "name", "config", "sample_config", "delay")
+from exp_framework.experiment import schema  # 核心键的声明表：键名、子字段、说明都读它，这里不再各写一份
+
+TOP_LEVEL_KEYS = schema.keys("file")
 _RUNTIME_KEYS = ("start_host_ts", "end_host_ts", "status", "packages_resolved", "samples", "sample_errors")
 
 
 # config 层与 exp_ctx 层的合法键。同样的道理：未知键以前被静默忽略（拼错 `sysctl_node` 实验照跑、什么都没设）。
-CONFIG_KEYS = ("exp_ctx", "backend", "platform", "transport", "sysctl_nodes", "boot_params", "precondition", "rounds", "zram",
-               "vendor_hooks")
-EXP_CTX_KEYS = ("exp_name", "platform", "serial")
-ZRAM_KEYS = ("device", "disksize", "comp_algorithm", "multi_pages_bypass",
-             "swap_priority", "reset")
+CONFIG_KEYS = schema.keys("config")
+EXP_CTX_KEYS = schema.field_names("exp_ctx")
+ZRAM_KEYS = schema.field_names("zram")
 _DEAD_CONFIG_KEYS = {
     "counters": "没有任何代码读 config.counters（采样的 counters 在 sample_config.counters）",
     "interval_s": "没有任何代码读 config.interval_s（采样间隔在 sample_config.cycle_sample.interval_s 与各采样器的 interval_s）",
@@ -85,7 +85,7 @@ def _vendor_hook_errors(hooks: Any, nodes: Sequence[Dict[str, Any]]) -> List[str
         if not isinstance(item, dict):
             errs.append(f"{where} 必须是对象，得到 {type(item).__name__}")
             continue
-        errs += _unknown_key_errors(item, vh.ITEM_KEYS, where)
+        errs += _unknown_key_errors(item, schema.field_names("vendor_hooks"), where)
         state = item.get("state", "loaded")
         if state not in vh.STATES:
             errs.append(f"{where}.state 必须是 {' / '.join(vh.STATES)}，得到 {state!r}")
@@ -120,6 +120,47 @@ def _vendor_hook_errors(hooks: Any, nodes: Sequence[Dict[str, Any]]) -> List[str
                             f"{path.rsplit('/', 1)[-1]}")
     return errs
 
+
+
+
+def _hooks_errors(hooks: Any) -> List[str]:
+    """config.hooks 形状校验：事件名必须能匹配到生命周期点，条目字段固定。"""
+    if hooks is None:
+        return []
+    if not isinstance(hooks, dict):
+        return [f"config.hooks 必须是对象，得到 {hooks!r}"]
+    from exp_framework.experiment.hooks import HOOK_EVENTS
+    import fnmatch
+    errs: List[str] = []
+    allowed = {"command", "timeout_s", "when"}
+    for pattern, entries in hooks.items():
+        if not isinstance(pattern, str) or not pattern.strip():
+            errs.append(f"config.hooks 的键必须是非空字符串，得到 {pattern!r}")
+            continue
+        if not any(fnmatch.fnmatchcase(e, pattern) for e in HOOK_EVENTS):
+            errs.append(
+                f"config.hooks 的键 {pattern!r} 匹配不到任何生命周期点；"
+                f"可用：{sorted(HOOK_EVENTS)}")
+            continue
+        if not isinstance(entries, list) or not entries:
+            errs.append(f"config.hooks[{pattern!r}] 必须是非空列表")
+            continue
+        for i, entry in enumerate(entries):
+            where = f"config.hooks[{pattern!r}][{i}]"
+            if not isinstance(entry, dict):
+                errs.append(f"{where} 必须是对象")
+                continue
+            unknown = set(entry) - allowed
+            if unknown:
+                errs.append(f"{where} 有未知字段 {sorted(unknown)}；允许：{sorted(allowed)}")
+            if not str(entry.get("command") or "").strip():
+                errs.append(f"{where}.command 必须是非空字符串")
+            ts = entry.get("timeout_s")
+            if ts is not None and (not isinstance(ts, (int, float)) or ts <= 0):
+                errs.append(f"{where}.timeout_s 必须是正数")
+            if "when" in entry and not isinstance(entry["when"], dict):
+                errs.append(f"{where}.when 必须是对象")
+    return errs
 
 def _zram_errors(zram: Any, nodes: Sequence[Dict[str, Any]]) -> List[str]:
     """config.zram 形状校验，并禁止和旧 sysctl_nodes 里的 zram 节点混用。"""
@@ -197,7 +238,9 @@ def validate_config(cfg: Dict[str, Any]) -> None:
     conf = cfg["config"]
     shape_errs = _unknown_key_errors(conf, CONFIG_KEYS, "config", special=_DEAD_CONFIG_KEYS)
     shape_errs += _zram_errors(conf.get("zram"), conf.get("sysctl_nodes") or [])
+    shape_errs += _hooks_errors(conf.get("hooks"))
     shape_errs += _vendor_hook_errors(conf.get("vendor_hooks"), conf.get("sysctl_nodes") or [])
+    shape_errs += schema.check_config(conf)       # sysctl_nodes / boot_params / precondition：未知键、缺必填、类型
 
     # 注册表由 import 副作用填充；放在函数内以避免 CLI 无谓地提前加载后端模块。
     import exp_framework.backend  # noqa: F401

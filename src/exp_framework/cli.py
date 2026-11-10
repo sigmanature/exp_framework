@@ -181,6 +181,14 @@ def enqueue_config(cfg: Dict[str, Any], serial: str, *, exp_name: Optional[str] 
           f" run_dir={run_dir}{delay_txt}")
     if not r.startswith("queued:") and r != "running":
         return 1, exp_id, run_dir
+    from exp_framework.experiment.hooks import HookRunner
+    hook = HookRunner(cfg["config"].get("hooks") or {}, exp_id=exp_id,
+                      run_dir=run_dir, serial=serial, record_events=False)
+    for err in hook.fire("queue.enqueue.after",
+                         {"state": "queued" if r.startswith("queued:") else r,
+                          "out_base": out_base}):
+        print(f"hook {err['hook']} 失败: {err.get('error')} "
+              f"({err.get('command')})", file=sys.stderr)
     if ensure:
         _ensure()
     return 0, exp_id, run_dir

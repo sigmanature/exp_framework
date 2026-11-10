@@ -42,7 +42,10 @@ ROLE_HELP = {
 FRAMEWORK_OUTPUTS: Dict[str, str] = {
     "run_manifest.json": "config",
     "runner.log": "log",
+    "events.jsonl": "log",      # 生命周期 hook 的事件流，见 docs/spec/hooks.md
+    "hooks.log": "log",         # hook 的命令与 stdout/stderr
     "state/*": "evidence",
+    "patches/*": "config",      # 配置里引用的补丁的快照（输入的一部分），见 experiment/patches.py
 }
 
 _KIND_BY_SUFFIX = {

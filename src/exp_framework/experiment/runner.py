@@ -29,6 +29,7 @@ from exp_framework.utils.errors import safe_call
 from exp_framework.utils.exp_lock import exp_lock_peek
 from exp_framework.experiment.session import RunSession
 from exp_framework.experiment.monitor import RunMonitor
+from exp_framework.experiment.hooks import HookRunner
 from exp_framework.experiment.validation import ConfigError, validate_config
 from exp_framework.utils.sysctl_util import apply as sysctl_apply
 
@@ -145,12 +146,23 @@ def _verify_vmstat_keys_present(serial: str,
     return missing
 
 
+def _hook_fire(hooks: Optional[HookRunner], manifest: Dict[str, Any],
+               event: str, payload: Dict[str, Any]) -> None:
+    """触发 hook；失败只进 manifest.hook_errors，绝不影响实验。"""
+    if hooks is None:
+        return
+    errs = hooks.fire(event, payload)
+    if errs:
+        manifest.setdefault("hook_errors", []).extend(errs)
+
+
 def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
                    manifest: Dict[str, Any], global_cfg: Dict[str, Any],
                    stop_event: threading.Event,
                    round_no: int, total_rounds: int,
                    precond_mode: Optional[str],
                    monitor: Optional[RunMonitor] = None,
+                   hooks: Optional[HookRunner] = None,
                    ) -> Tuple[Dict[str, Any], Any]:
     """执行一轮：prepare（每轮平台拉起 + 冷却/锁频/包解析）→ precondition(重启+
     打碎，按 once/per_round) → sysctl 自检 → sample_start → run → sample_end。
@@ -255,6 +267,8 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
         if monitor is not None:
             monitor.begin_workload()
         _check_stop(stop_event, serial, "pre-backend-run")
+        _hook_fire(hooks, manifest, "run.execute.before",
+                   {"round": round_no, "of": total_rounds})
         backend_result = backend.run() or {}
         if monitor is not None:
             monitor.end_workload()
@@ -284,6 +298,15 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
                 final["valid"] = False
                 final["invalid_reason"] = (final.get("invalid_reason")
                                            or "missing_round_marker")
+            _hook_fire(hooks, manifest, "run.execute.after",
+                       {"round": round_no, "of": total_rounds,
+                        "valid": final.get("valid", True),
+                        "invalid_reason": final.get("invalid_reason"),
+                        "backend_exit_code":
+                            backend_result.get("backend_exit_code")})
+            for item in final.get("backend_rounds") or []:
+                _hook_fire(hooks, manifest, "backend_round.execute.after",
+                           {**item, "framework_round": round_no})
     finally:
         if sess is not None:
             sample_end(sess)     # 不抛：各采样器停止错误已作为数据收进 sess.errors
@@ -478,7 +501,8 @@ def _run_rounds_loop(serial: str, backend: Any, platform: Any,
                      manifest_path: Path,
                      stop_event: threading.Event, rounds: int,
                      precond_mode: Optional[str],
-                     monitor: Optional[RunMonitor] = None) -> Any:
+                     monitor: Optional[RunMonitor] = None,
+                     hooks: Optional[HookRunner] = None) -> Any:
     """轮次循环：每轮 precondition(per_round) → 平台拉起+case prepare →
     sysctl 自检 → 采样 → run → 采样收尾。
 
@@ -492,11 +516,13 @@ def _run_rounds_loop(serial: str, backend: Any, platform: Any,
             print(f"[{serial}] stop requested before round {r} "
                   f"({r - 1}/{rounds} done)", file=sys.stderr)
             break
+        _hook_fire(hooks, manifest, "round.execute.before",
+                   {"round": r, "of": rounds})
         round_summary, sess = _run_one_round(
             serial=serial, backend=backend, platform=platform, out_dir=out_dir,
             manifest=manifest, global_cfg=global_cfg,
             stop_event=stop_event, round_no=r, total_rounds=rounds,
-            precond_mode=precond_mode, monitor=monitor)
+            precond_mode=precond_mode, monitor=monitor, hooks=hooks)
         rounds_summary.append(round_summary)
         manifest["rounds"] = rounds_summary
         manifest["samples"] = sum(s["samples"] for s in rounds_summary)
@@ -521,6 +547,14 @@ def _run_rounds_loop(serial: str, backend: Any, platform: Any,
                         if s.get("backend_rounds_planned")]
             manifest["backend_rounds_planned"] = (
                 sum(_planned) if _planned else None)
+        _hook_fire(hooks, manifest, "round.execute.after",
+                   {"round": r, "of": rounds,
+                    "valid": round_summary.get("valid", True),
+                    "samples": round_summary["samples"],
+                    "backend_rounds_done":
+                        round_summary.get("backend_rounds_done"),
+                    "backend_rounds_valid":
+                        round_summary.get("backend_rounds_valid")})
         print(f"[{serial}] round {r}/{rounds} done: "
               f"samples={round_summary['samples']} "
               f"samples_errors={round_summary['sample_errors']} "
@@ -552,6 +586,7 @@ def run_with_config(serial: str, claim_key: str,
     manifest: Dict[str, Any] = {}
     _LIVE.session = session
     sess = monitor = None
+    hooks: Optional[HookRunner] = None
     run_exc: Optional[BaseException] = None
     try:
         if session.exp_id != plan.exp_id:
@@ -559,6 +594,9 @@ def run_with_config(serial: str, claim_key: str,
                 f"claim: 认领到 {session.exp_id},但计划阶段读到的是 "
                 f"{plan.exp_id}(队首在 peek 与认领之间变了)")
         out_dir.mkdir(parents=True, exist_ok=True)
+        hooks = HookRunner(plan.global_cfg.get("hooks") or {},
+                           exp_id=session.exp_id, run_dir=out_dir,
+                           serial=serial)
         manifest.update(new_run_manifest(serial, plan.input_cfg))
         _snapshot_patches(plan, out_dir, manifest, serial)
         manifest["exp_lock"] = {
@@ -574,20 +612,21 @@ def run_with_config(serial: str, claim_key: str,
         sess = _run_rounds_loop(
             serial, _LIVE.backend, _LIVE.platform, manifest, plan.global_cfg,
             out_dir, manifest_path, stop_event, plan.rounds,
-            plan.precond_mode, monitor)
+            plan.precond_mode, monitor, hooks)
     except BaseException as exc:
         run_exc = exc
         raise
     finally:
         _close_session(serial, out_dir, sess, session, monitor, manifest,
-                       manifest_path, stop_event, run_exc)
+                       manifest_path, stop_event, run_exc, hooks)
     return manifest
 
 
 def _close_session(serial: str, out_dir: Path, sess: Any, session: RunSession,
                    monitor: Optional[RunMonitor], manifest: Dict[str, Any],
                    manifest_path: Path, stop_event: threading.Event,
-                   run_exc: Optional[BaseException]) -> None:
+                   run_exc: Optional[BaseException],
+                   hooks: Optional[HookRunner] = None) -> None:
     """锁的唯一出口:停监控 →(异常时)先停设备端遗留 → 统一收尾 → 兜底放锁。
 
     runner 里唯一允许吞 BaseException 的地方:收尾函数自己崩了也必须放锁,
@@ -644,7 +683,8 @@ def _close_session(serial: str, out_dir: Path, sess: Any, session: RunSession,
         _finish_with_lock(serial, out_dir, sess, session, monitor, backend,
                           platform, manifest, manifest_path,
                           stopped=stop_event.is_set() or stop_exc,
-                          run_exc=None if stop_exc else run_exc)
+                          run_exc=None if stop_exc else run_exc,
+                          hooks=hooks)
     except BaseException as exc:
         print(f"[{serial}] 收尾函数崩溃: {exc!r}", file=sys.stderr)
         if not session.finalized:
@@ -713,7 +753,8 @@ def _finish_with_lock(serial: str, out_dir: Path, sess: Any,
                       backend: Any, platform: Any,
                       manifest: Dict[str, Any], manifest_path: Path,
                       stopped: bool,
-                      run_exc: Optional[BaseException]) -> None:
+                      run_exc: Optional[BaseException],
+                      hooks: Optional[HookRunner] = None) -> None:
     """统一收尾：backend.cleanup → platform.teardown → 设备残留检查 →
     状态机更新 → manifest 终态。
 
@@ -806,6 +847,18 @@ def _finish_with_lock(serial: str, out_dir: Path, sess: Any,
         manifest["stop_reason"] = stop_reason
         if cleanup_errors:
             manifest["cleanup_errors"] = list(cleanup_errors)
+        if hooks is not None:
+            hooks.fire("run.finish.after", {
+                "status": manifest["status"],
+                "rounds_done": manifest.get("rounds_done"),
+                "rounds_valid": manifest.get("rounds_valid"),
+                "backend_rounds_done": manifest.get("backend_rounds_done"),
+                "backend_rounds_valid": manifest.get("backend_rounds_valid"),
+                "samples": manifest.get("samples"),
+                "reason": (stop_reason or {}).get("triggered_by"),
+            })
+            if hooks.errors:
+                manifest["hook_errors"] = list(hooks.errors)
         write_run_manifest(manifest, manifest_path)
 
     safe_call("manifest final status", _write_final_manifest,
