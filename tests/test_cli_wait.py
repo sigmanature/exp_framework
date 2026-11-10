@@ -29,7 +29,7 @@ class WaitTest(unittest.TestCase):
             if exp_id == "b":
                 calls["n"] += 1
                 if calls["n"] >= 2:
-                    states["b"] = "failed"
+                    states["b"] = "done"
             out = {"reason_code": "ok" if states[exp_id] == "done" else "oom"}
             return {"exp_id": exp_id, "state": states[exp_id],
                     "outcome": out, "run_dir": f"/runs/{exp_id}"}
@@ -43,7 +43,7 @@ class WaitTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         text = out.getvalue()
         self.assertIn("[wait] a done ok", text)
-        self.assertIn("[wait] b failed oom", text)
+        self.assertIn("[wait] b done ok", text)
 
     def test_timeout_reports_pending_and_returns_one(self):
         find = lambda e, p, s: {"exp_id": e, "state": "running", "outcome": {}}
@@ -64,6 +64,20 @@ class WaitTest(unittest.TestCase):
             rc = cli.cmd_wait(self.args(["nope"]))
         self.assertEqual(rc, 2)
         self.assertIn("找不到", err.getvalue())
+
+    def test_terminal_but_failed_returns_three(self):
+        find = lambda e, p, s: {"exp_id": e, "state": "failed",
+                                "outcome": {"reason_code": "crash"},
+                                "run_dir": "/runs/x"}
+        err = io.StringIO()
+        with mock.patch.object(cli, "_resolve_item",
+                               side_effect=lambda e, p, s: {"exp_id": e}), \
+                mock.patch.object(cli, "_find_run_row", side_effect=find), \
+                contextlib.redirect_stderr(err), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = cli.cmd_wait(self.args(["x"]))
+        self.assertEqual(rc, 3)
+        self.assertIn("没有成功", err.getvalue())
 
     def test_json_shape(self):
         find = lambda e, p, s: {"exp_id": e, "state": "done",

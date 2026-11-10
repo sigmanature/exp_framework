@@ -579,6 +579,12 @@ def cmd_wait(args) -> int:
     if pending:
         print(f"(超时，仍在跑: {', '.join(sorted(pending))})", file=sys.stderr)
         return 1
+    failed = [exp_id for exp_id in ids
+              if ((finished.get(exp_id) or {}).get("outcome") or {}
+                  ).get("reason_code") not in (None, "ok")]
+    if failed:
+        print(f"(这些实验没有成功: {', '.join(failed)})", file=sys.stderr)
+        return 3
     return 0
 
 
