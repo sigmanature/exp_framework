@@ -147,7 +147,20 @@ def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
 
         def _run_hook(self, hook: str, script) -> int:
             name = f"{m.name}_{hook}"
-            h = exec_proc.start(m.runs_on, self.serial, name, script, [])
+            # prepare/cleanup 钩子也要能读后端参数（如 wait_s）：用 EXPF_BACKEND_<KEY>
+            # 环境变量传入，避免要求钩子脚本解析所有 run 参数。
+            def _env_value(v):
+                if isinstance(v, bool):
+                    return "1" if v else "0"
+                if isinstance(v, (list, tuple)):
+                    return ",".join(str(x) for x in v)
+                return str(v)
+            hook_env = {
+                f"EXPF_BACKEND_{k.upper()}": _env_value(v)
+                for k, v in self.backend_config.items() if k != "enabled"
+            }
+            h = exec_proc.start(m.runs_on, self.serial, name, script, [],
+                                env=hook_env)
             deadline = time.monotonic() + HOOK_TIMEOUT_S
             while exec_proc.is_alive(h):
                 if self.stop_event.is_set() or time.monotonic() > deadline:

@@ -1,0 +1,38 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "按进程名采样系统关键进程的 /proc/<pid>/smaps_rollup（Rss/Pss/Pss_Anon/Pss_File/SwapPss），用于开机内存与系统进程常驻分析。",
+  "runs_on": "device",
+  "requires_root": true,
+  "entry": "proc_mem_sampler.sh",
+  "params": {
+    "names": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "system_server",
+        "com.android.systemui",
+        "surfaceflinger",
+        "zygote64"
+      ],
+      "description": "进程名列表（pidof 的名字）；systemui 用 com.android.systemui"
+    },
+    "interval_ms": {
+      "type": "integer",
+      "default": 1000,
+      "description": "采样间隔（毫秒）"
+    },
+    "duration_s": {
+      "type": "integer",
+      "default": 0,
+      "description": "最长运行秒数；0=一直采到被停止"
+    },
+    "max_samples": {
+      "type": "integer",
+      "default": 0,
+      "description": "最多采样轮数；0=不限"
+    }
+  }
+}

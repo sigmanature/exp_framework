@@ -1,0 +1,25 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "开机内存：prepare.sh 负责 reboot + 等 boot_completed + wait_s；采样器在 prepare 之后启动，run.sh 只 hold_s 维持采样窗。",
+  "runs_on": "host",
+  "entry": "run.sh",
+  "prepare": "prepare.sh",
+  "params": {
+    "reboot": {
+      "type": "integer",
+      "default": 1,
+      "description": "1=prepare 里先 reboot 再等 boot_completed；0=不重启，只等 wait_s"
+    },
+    "wait_s": {
+      "type": "integer",
+      "default": 30,
+      "description": "boot_completed 之后再等多少秒才开始采样"
+    },
+    "hold_s": {
+      "type": "integer",
+      "default": 60,
+      "description": "采样窗长度：run.sh 保持多少秒后收尾"
+    }
+  }
+}
