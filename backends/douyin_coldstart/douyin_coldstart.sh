@@ -214,7 +214,7 @@ APP_DIR=""
 
 vm_resident_pages(){
   local f=$1 out
-  out=$(adbx shell "su -c '$VMTOUCH -v \"$f\"'" 2>/dev/null | tr -d '\r' \
+  out=$(adbx shell "su -c '$VMTOUCH -v \"$f\" 2>/dev/null || true'" 2>/dev/null | tr -d '\r' \
         | awk '/Resident Pages:/{print $3}' | tail -1)
   echo "${out%%/*}"
 }
@@ -237,7 +237,7 @@ write_quality(){
 check_launch_quality(){
   local pid="" reason="" valid=true mode="unavailable"
   local r_od="" r_vd="" r_apk="" sum=0
-  pid=$(adbx shell "pidof $APP_PKG" 2>/dev/null | tr -d '\r')
+  pid=$(adbx shell "pidof $APP_PKG || true" 2>/dev/null | tr -d '\r')
   if [ -n "$pid" ]; then
     valid=false; reason="app_process_alive"
   fi
@@ -356,7 +356,7 @@ reboot_and_prep(){
   # 把刚 drop 掉的页重新读回来，使本轮变成半温启动（eexist 高、inserted 低）。
   adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
   sleep 1
-  DYSELF=$(adbx shell "pidof $APP_PKG" 2>/dev/null | tr -d '\r')
+  DYSELF=$(adbx shell "pidof $APP_PKG || true" 2>/dev/null | tr -d '\r')
   if [ -n "$DYSELF" ]; then
     log "WARNING: $APP_PKG still running after force-stop (pid=$DYSELF)"
     adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
@@ -371,7 +371,7 @@ reboot_and_prep(){
   # ---- settle 期间可能被系统重新拉起: 再 force-stop，确认无进程后再 drop ----
   adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
   sleep 1
-  DYSELF=$(adbx shell "pidof $APP_PKG" 2>/dev/null | tr -d '\r')
+  DYSELF=$(adbx shell "pidof $APP_PKG || true" 2>/dev/null | tr -d '\r')
   if [ -n "$DYSELF" ]; then
     log "WARNING: $APP_PKG restarted during settle (pid=$DYSELF); force-stop again"
     adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
@@ -549,7 +549,7 @@ for i in $(seq 1 "$N"); do
   # -- Step 8: 轮询等 tgid 出现 (只用于日志/记录 pid, 采集窗已经开着)
   DYPID=""
   for k in $(seq 1 150); do
-    P=$(adbx shell pidof "$APP_PKG" 2>/dev/null | tr -d '\r')
+    P=$(adbx shell "pidof $APP_PKG || true" 2>/dev/null | tr -d '\r')
     [ -n "$P" ] && { DYPID=$P; break; }
     sleep 0.2
   done
