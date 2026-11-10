@@ -285,24 +285,35 @@ reboot_and_prep(){
     adbx push "$ROOTDIR/pgl_start.sh" /data/local/tmp/pgl_start.sh >/dev/null 2>&1
     adbx shell "su -c 'chmod 755 /data/local/tmp/pg_lifecycle /data/local/tmp/pgl_start.sh'" >/dev/null 2>&1
   fi
-  # ---- gate 自启检查 (soft, 只打印): 应用若 boot 后自启, 下面 killall 会清掉 ----
-  sleep 5
-  DYSELF=$(adbx shell pidof "$APP_PKG" 2>/dev/null | tr -d '\r')
+  # ---- gate 自启检查（硬门禁）: 先 force-stop，避免自启动进程把 odex/vdex 留在 cache ----
+  # 不用 am kill-all + pkill: 它们不设置 stopped 标志，应用会在 drop_caches 期间重启，
+  # 把刚 drop 掉的页重新读回来，使本轮变成半温启动（eexist 高、inserted 低）。
+  adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
+  sleep 1
+  DYSELF=$(adbx shell "pidof $APP_PKG" 2>/dev/null | tr -d '\r')
   if [ -n "$DYSELF" ]; then
-    log "note: $APP_PKG SELF-STARTED after boot (pid=$DYSELF) - killall below will clean it"
+    log "WARNING: $APP_PKG still running after force-stop (pid=$DYSELF)"
+    adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
+    sleep 1
   else
-    log "gate ok: $APP_PKG not self-started after boot"
+    log "gate ok: $APP_PKG force-stopped after boot"
   fi
   # ---- 解锁屏幕 + settle (解锁动作本身会拉起 system/launcher 负载, 等 settle_s 消化) ----
   unlock_keyguard
   log "unlock settle wait ${UNLOCK_SETTLE_S}s"
   sleep "$UNLOCK_SETTLE_S"
-  # ---- killall: am kill-all + pkill 残留预加载 (不用 force-stop: 保留冷启动语义) ----
-  adbx shell "am kill-all" >/dev/null 2>&1
-  adbx shell "su -c 'pkill -9 -f $APP_PKG'" >/dev/null 2>&1
-  # ---- drop page cache: 保证 so/dex 页全冷 (真冷启动) ----
+  # ---- settle 期间可能被系统重新拉起: 再 force-stop，确认无进程后再 drop ----
+  adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
+  sleep 1
+  DYSELF=$(adbx shell "pidof $APP_PKG" 2>/dev/null | tr -d '\r')
+  if [ -n "$DYSELF" ]; then
+    log "WARNING: $APP_PKG restarted during settle (pid=$DYSELF); force-stop again"
+    adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
+    sleep 1
+  fi
+  # ---- drop page cache: 进程已死，so/dex 页才能真的被丢掉 ----
   adbx shell "su -c 'echo 3 > /proc/sys/vm/drop_caches'" >/dev/null 2>&1
-  log "killall + drop_caches done"
+  log "force-stop + drop_caches done"
 }
 
 snap_vmstat(){
