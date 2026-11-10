@@ -44,18 +44,33 @@ def derive_vmstat_csv(raw_csv: Path, out_csv: Path) -> int:
     if len(rows) < 2:
         return 0
 
-    numeric_cols = [c for c in rows[0] if c != "host_ts"
-                    and str(rows[0][c]).replace(".", "").replace("-", "").isdigit()]
+    def _int_or_none(v):
+        try:
+            return int(str(v).strip())
+        except (TypeError, ValueError):
+            return None
+
+    # 某些采样点可能因设备忙/权限瞬时失败而整行空；不能因为首行空就把列全丢掉，
+    # 也不能让 int("") 把整轮 finalize 打断（真机 1A 上暴露）。
+    numeric_cols = []
+    for c in rows[0]:
+        if c == "host_ts":
+            continue
+        vals = [_int_or_none(r.get(c)) for r in rows]
+        if any(v is not None for v in vals):
+            numeric_cols.append(c)
     fieldnames = ["host_ts", "dt_s"] + [f"d_{k}" for k in numeric_cols]
     with out_csv.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fieldnames)
         w.writeheader()
         for i in range(1, len(rows)):
             prev, cur = rows[i - 1], rows[i]
-            dt = int(cur["host_ts"]) - int(prev["host_ts"])
-            derived = {"host_ts": cur["host_ts"], "dt_s": dt}
+            dt = (_int_or_none(cur.get("host_ts")) or 0) - (_int_or_none(prev.get("host_ts")) or 0)
+            derived = {"host_ts": cur.get("host_ts", ""), "dt_s": dt}
             for k in numeric_cols:
-                derived[f"d_{k}"] = int(cur.get(k, 0)) - int(prev.get(k, 0))
+                a = _int_or_none(prev.get(k))
+                b = _int_or_none(cur.get(k))
+                derived[f"d_{k}"] = (b - a) if a is not None and b is not None else ""
             w.writerow(derived)
 
     return len(rows) - 1
