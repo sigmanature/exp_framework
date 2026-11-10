@@ -2,7 +2,7 @@
 
 对外契约（docs/cli.md；数据格式 docs/queue/protocol.md）：
 - 入队：expf enqueue --config <path> --serial <s> [--out-base <dir>]
-- 只读：status/list/peek/wait-free
+- 只读：status/list/peek/wait/wait-free
   * 不带 --serial/--platform：默认看全局（遍历所有队列），这是专业 CLI
     工具的标准默认行为（对齐 docker ps / kubectl get，先给概览再筛选，
     而不是逼用户先精确定位才能问任何问题）。
@@ -514,6 +514,74 @@ def cmd_wait_free(args) -> int:
     return 0 if ok else 1
 
 
+def _find_run_row(exp_id: str, platform: Optional[str],
+                  serial: Optional[str]) -> Optional[Dict[str, Any]]:
+    """按完整 exp_id 找行：先 cursor（含终态），再归档历史。"""
+    for r in exp_lock_iter_runs(platform=platform, device=serial, states=None):
+        if r.get("exp_id") == exp_id:
+            return r
+    for r in _archived_rows(platform, serial):
+        if r.get("exp_id") == exp_id:
+            return r
+    return None
+
+
+def cmd_wait(args) -> int:
+    """阻塞到指定实验全部进入终态；逐个打印 state/outcome，超时返回 1。
+
+    和 wait-free 的区别：wait-free 等的是"设备空闲"（不知道你要等哪几条），
+    wait 等的是"这些 exp_id 都结束"，并且能给出每条的结果和 run_dir。
+    """
+    ids: List[str] = []
+    for arg in args.exp_ids:
+        row = _resolve_item(arg, args.platform, args.serial)
+        if row is None:
+            print(f"(找不到对应的 run: {arg})", file=sys.stderr)
+            return 2
+        ids.append(str(row.get("exp_id")))
+    ids = list(dict.fromkeys(ids))
+
+    pending = set(ids)
+    finished: Dict[str, Dict[str, Any]] = {}
+    deadline = (time.monotonic() + args.timeout
+                if args.timeout and args.timeout > 0 else None)
+
+    while pending:
+        for exp_id in list(pending):
+            row = _find_run_row(exp_id, args.platform, args.serial)
+            if row is None or row.get("state") in _ACTIVE_STATES:
+                continue
+            finished[exp_id] = row
+            pending.discard(exp_id)
+            if not args.json:
+                outcome = row.get("outcome") or {}
+                print(f"[wait] {exp_id} {row.get('state')} "
+                      f"{outcome.get('reason_code', '-')} "
+                      f"run_dir={row.get('run_dir', '-')}", flush=True)
+        if not pending:
+            break
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        time.sleep(args.poll_s)
+
+    if args.json:
+        runs = []
+        for exp_id in ids:
+            row = finished.get(exp_id) or _find_run_row(
+                exp_id, args.platform, args.serial) or {}
+            outcome = row.get("outcome") or {}
+            runs.append({"exp_id": exp_id, "state": row.get("state"),
+                         "reason_code": outcome.get("reason_code"),
+                         "reason_detail": outcome.get("reason_detail"),
+                         "run_dir": row.get("run_dir")})
+        print(json.dumps({"all_terminal": not pending, "runs": runs},
+                         ensure_ascii=False))
+    if pending:
+        print(f"(超时，仍在跑: {', '.join(sorted(pending))})", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_cancel(args) -> int:
     """停止指定项：queued → 撤销；running → SIGTERM 让 runner 收尾。"""
     from exp_framework.queue_control import cancel
@@ -720,6 +788,16 @@ def build_parser() -> argparse.ArgumentParser:
     wf.add_argument("--poll-s", type=float, default=5.0)
     wf.add_argument("--timeout", type=float, default=3600.0)
     wf.set_defaults(func=cmd_wait_free)
+
+    wt = sub.add_parser("wait", help="等待指定实验进入终态（可多条，超时返回 1）")
+    wt.add_argument("exp_ids", nargs="+", metavar="EXP_ID")
+    wt.add_argument("--serial", default=None)
+    wt.add_argument("--platform", default=None)
+    wt.add_argument("--poll-s", type=float, default=10.0)
+    wt.add_argument("--timeout", type=float, default=0.0, help="秒；0=一直等")
+    wt.add_argument("--json", action="store_true",
+                    help="结束时输出结构化 JSON")
+    wt.set_defaults(func=cmd_wait)
 
     ca = sub.add_parser("cancel", help="停止指定实验（queued 撤销 / running 发 SIGTERM）")
     ca.add_argument("exp_ids", nargs="+", metavar="EXP_ID")
