@@ -17,9 +17,6 @@ WM_SCALE=1
 MIN_FREE=27386
 DROP_CACHES=1
 CLEANUP_APPS=1
-DEXOPT_POLICY=auto
-MAX_APPS_COMPILED=4
-MAX_APPS_UNCOMPILED=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -31,9 +28,6 @@ while [ $# -gt 0 ]; do
     --min_free_kbytes) MIN_FREE="$2"; shift 2;;
     --drop_caches) DROP_CACHES="$2"; shift 2;;
     --cleanup_apps) CLEANUP_APPS="$2"; shift 2;;
-    --dexopt_policy) DEXOPT_POLICY="$2"; shift 2;;
-    --max_apps_compiled) MAX_APPS_COMPILED="$2"; shift 2;;
-    --max_apps_uncompiled) MAX_APPS_UNCOMPILED="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
@@ -58,42 +52,6 @@ trap restore_wm EXIT INT TERM
 
 log "serial=$SERIAL apps=${#APP_PKGS[@]} post_launch=${POST_LAUNCH_S}s settle=${SETTLE_S}s"
 
-# 0) dexopt 策略：auto 时看设备上这些包的实际编译状态。
-#    dumpsys 的 "Dexopt state" 里 status=run-from-apk / [location is error] 视为未编译。
-dexopt_status() {
-  local pkg="$1" block
-  block=$(adbx shell "dumpsys package $pkg 2>/dev/null | grep -A8 'Dexopt state:'" 2>/dev/null | tr -d '\r')
-  case "$block" in
-    *"status=run-from-apk"*|*"location is error"*) echo "not-compiled";;
-    *"status="*) echo "compiled";;
-    *) echo "unknown";;
-  esac
-}
-DEXOPT_STATUS=()
-ALL_COMPILED=true
-for pkg in "${APP_PKGS[@]}"; do
-  st=$(dexopt_status "$pkg")
-  DEXOPT_STATUS+=("$pkg:$st")
-  [ "$st" = "compiled" ] || ALL_COMPILED=false
-done
-: > "$OUT/dexopt.txt"
-printf '%s\n' "${DEXOPT_STATUS[@]}" > "$OUT/dexopt.txt"
-LIMIT=0
-case "$DEXOPT_POLICY" in
-  first4) LIMIT=$MAX_APPS_COMPILED;;
-  all) LIMIT=0;;
-  auto)
-    if [ "$ALL_COMPILED" = "true" ]; then LIMIT=$MAX_APPS_COMPILED; else LIMIT=$MAX_APPS_UNCOMPILED; fi;;
-  *) log "unknown dexopt_policy=$DEXOPT_POLICY, fallback auto"; 
-     if [ "$ALL_COMPILED" = "true" ]; then LIMIT=$MAX_APPS_COMPILED; else LIMIT=$MAX_APPS_UNCOMPILED; fi;;
-esac
-log "dexopt status: ${DEXOPT_STATUS[*]}"
-if [ "$LIMIT" -gt 0 ] && [ "$LIMIT" -lt "${#APP_PKGS[@]}" ]; then
-  APP_PKGS=("${APP_PKGS[@]:0:$LIMIT}")
-  log "dexopt policy=$DEXOPT_POLICY all_compiled=$ALL_COMPILED -> 只取前 $LIMIT 个应用"
-else
-  log "dexopt policy=$DEXOPT_POLICY all_compiled=$ALL_COMPILED -> 使用全部 ${#APP_PKGS[@]} 个应用"
-fi
 printf '%s\n' "${APP_PKGS[@]}" > "$OUT/selected_apps.txt"
 
 log "watermark old scale=${OLD_SCALE:-?} min=${OLD_MIN:-?} -> scale=$WM_SCALE min=$MIN_FREE"
@@ -234,17 +192,10 @@ failures = [x for x in reason.split(",") if x]
 selected = []
 if (out / "selected_apps.txt").exists():
     selected = [x.strip() for x in (out / "selected_apps.txt").read_text().splitlines() if x.strip()]
-dexopt = []
-if (out / "dexopt.txt").exists():
-    for line in (out / "dexopt.txt").read_text().splitlines():
-        if line.strip():
-            pkg, _, status = line.partition(":")
-            dexopt.append({"pkg": pkg, "status": status})
 result = {
     "valid": valid,
     "invalid_reason": "" if valid else reason,
     "app_pkgs": selected or list(pids),
-    "dexopt": dexopt,
     "selected_apps": selected,
     "pids": pids,
     "launch_failures": failures,

@@ -1,30 +1,10 @@
 {
   "$schema": "../manifest.schema.json",
   "schema": 1,
-  "description": "多应用连续冷启动（不带 -W）：force-stop → drop_caches → 临时降水线 → 连续 am start → 等所有 pid → post_launch_s → 恢复水线。默认 5 个应用，不看单应用冷启动时间。",
+  "description": "多应用连续冷启动（不带 -W）：force-stop → drop_caches → 临时降水线 → 连续 am start → 等所有 pid → post_launch_s → 恢复水线。默认 4 个应用，不看单应用冷启动时间。",
   "runs_on": "host",
   "entry": "run.sh",
   "params": {
-    "dexopt_policy": {
-      "type": "string",
-      "enum": [
-        "auto",
-        "all",
-        "first4"
-      ],
-      "default": "auto",
-      "description": "auto=按设备 dexopt 状态决定；all=全起；first4=强制只起前4个"
-    },
-    "max_apps_compiled": {
-      "type": "integer",
-      "default": 4,
-      "description": "所有列表应用都 dexopt 编译时最多起几个"
-    },
-    "max_apps_uncompiled": {
-      "type": "integer",
-      "default": 0,
-      "description": "存在未编译应用时最多起几个；0=全起"
-    },
     "app_pkgs": {
       "type": "array",
       "items": {
@@ -34,8 +14,7 @@
         "com.ss.android.ugc.aweme.lite",
         "com.phoenix.read",
         "com.kugou.android",
-        "com.qiyi.video",
-        "com.zhihu.android"
+        "com.qiyi.video"
       ],
       "description": "并发启动的应用包名列表；列表长度就是并发数"
     },
