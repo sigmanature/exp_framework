@@ -518,6 +518,16 @@ for i in $(seq 1 "$N"); do
   adbx logcat -c >/dev/null 2>&1
   # -- Step 4: 兜底杀目标应用 (确保本轮是冷进程启动)
   adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
+  # -- Step 4.1: 采集启动前最后确认一次（防止 Step1 之后系统又把它拉起来）
+  if ! check_launch_quality; then
+    _qreason=$(sed -n 's/.*"reason": "\([^"]*\)".*/\1/p' "$ROOTDIR/quality.json" 2>/dev/null)
+    log "WARNING: pre-start quality invalid ($_qreason); force-stop + drop again"
+    adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
+    sleep 1
+    adbx shell "su -c 'echo 3 > /proc/sys/vm/drop_caches'" >/dev/null 2>&1
+    sleep 1
+    check_launch_quality || log "WARNING: pre-start quality still invalid"
+  fi
 
   # -- Step 5: 记录轮初温度 (观测用)
   TBIG=$(adbx shell "su -c 'cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null'" 2>/dev/null | tr -d '\r')
