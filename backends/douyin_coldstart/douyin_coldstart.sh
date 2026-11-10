@@ -303,6 +303,14 @@ reboot_and_prep(){
     [ "$n" -ge 60 ] && { log "ERROR: boot not completed in 180s"; exit 1; }
   done
   log "boot completed"
+  # ---- debugfs：deferred_split_stats 快照需要它；每轮 reboot 后重新确认 ----
+  adbx shell "su -c 'grep -q \" /sys/kernel/debug \" /proc/mounts || mount -t debugfs none /sys/kernel/debug'" >/dev/null 2>&1
+  _dsready=$(adbx shell "su -c 'test -e /sys/kernel/debug/deferred_split_stats && echo yes || echo no'" 2>/dev/null | tr -d '\r')
+  if [ "$_dsready" = "yes" ]; then
+    log "debugfs ready: deferred_split_stats present"
+  else
+    log "WARNING: deferred_split_stats absent (debugfs mount or kernel patch missing)"
+  fi
   # ---- 启动 Activity 解析：必须在 boot 完成、PM 就绪之后 ----
   if [ -z "${APP_ENTRY:-}" ]; then
     for _k in 1 2 3 4 5; do
