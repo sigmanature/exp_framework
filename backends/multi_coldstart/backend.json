@@ -5,6 +5,26 @@
   "runs_on": "host",
   "entry": "run.sh",
   "params": {
+    "dexopt_policy": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "all",
+        "first4"
+      ],
+      "default": "auto",
+      "description": "auto=按设备 dexopt 状态决定；all=全起；first4=强制只起前4个"
+    },
+    "max_apps_compiled": {
+      "type": "integer",
+      "default": 4,
+      "description": "所有列表应用都 dexopt 编译时最多起几个"
+    },
+    "max_apps_uncompiled": {
+      "type": "integer",
+      "default": 0,
+      "description": "存在未编译应用时最多起几个；0=全起"
+    },
     "app_pkgs": {
       "type": "array",
       "items": {
