@@ -1,11 +1,13 @@
 #!/bin/bash
-# boot_mem 的 prepare 钩子：重启 + 等 boot_completed + wait_s。
+# boot_mem 的 prepare 钩子：重启 + 等 boot_completed + 校验 boot arg 组状态 + wait_s。
 # 该钩子在 sample_start 之前执行，所以 reboot 和等待都不计入采样窗口。
+# 组状态（mTHP / fs_disable_large_folio）必须来自 boot arg；prepare 只校验不写 sysfs。
 set -u
 
 SERIAL="${EXPF_SERIAL:-}"
 WAIT_S="${EXPF_BACKEND_WAIT_S:-30}"
 REBOOT="${EXPF_BACKEND_REBOOT:-1}"
+GROUP="${EXPF_BACKEND_GROUP:-none}"
 
 log() { echo "[boot_mem.prepare $(date +%H:%M:%S)] $*"; }
 
@@ -25,6 +27,31 @@ if [ "$REBOOT" = "1" ]; then
   log "boot_completed"
 else
   log "reboot=0, skip reboot"
+fi
+
+# 组状态必须由 boot arg 决定（vendor_boot bootconfig 的 thp_anon /
+# fs_disable_large_folio）。boot 完成后再写 sysfs 只影响新分配，不会拆掉
+# boot 阶段已经进 deferred split 队列的 folio——早期 A/B 就是被这个污染的。
+# 这里只读回校验，不写任何 sysfs；不匹配直接失败，避免继续产出脏数据。
+case "$GROUP" in
+  16k) WANT_THP="16K:always"; WANT_FS=0;;
+  4k)  WANT_THP="16K:never";  WANT_FS=1;;
+  none) WANT_THP=""; WANT_FS="";;
+  *) echo "unknown group=$GROUP" >&2; exit 2;;
+esac
+if [ -n "$WANT_THP" ]; then
+  cmdline=$(adb -s "$SERIAL" shell "cat /proc/cmdline" 2>/dev/null | tr -d '\r')
+  echo "$cmdline" | tr ' ' '\n' | grep -qx "thp_anon=$WANT_THP" \
+    || { echo "boot arg mismatch: want thp_anon=$WANT_THP; have: $(echo "$cmdline" | tr ' ' '\n' | grep -E 'thp_anon|fs_disable_large_folio' | tr '\n' ' ')" >&2; exit 3; }
+  gfs=$(adb -s "$SERIAL" shell "su -c 'cat /sys/module/kernel/parameters/fs_disable_large_folio'" 2>/dev/null | tr -d '\r')
+  [ "$gfs" = "$WANT_FS" ] \
+    || { echo "fs_disable_large_folio=$gfs, want $WANT_FS (boot arg not in effect)" >&2; exit 3; }
+  gmthp=$(adb -s "$SERIAL" shell "cat /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled" 2>/dev/null | tr -d '\r')
+  echo "$gmthp" | grep -q "\[$([ "$GROUP" = 16k ] && echo always || echo never)\]" \
+    || { echo "mthp16k=[$gmthp], boot arg thp_anon did not take effect" >&2; exit 3; }
+  log "group=$GROUP verified from boot arg: thp_anon=$WANT_THP fs_disable_large_folio=$gfs mthp16k=[$gmthp]"
+else
+  log "group=none, no boot-arg arm check"
 fi
 
 log "wait ${WAIT_S}s before sampling"

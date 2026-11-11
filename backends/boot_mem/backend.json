@@ -20,6 +20,16 @@
       "type": "integer",
       "default": 60,
       "description": "采样窗长度：run.sh 保持多少秒后收尾"
+    },
+    "group": {
+      "type": "string",
+      "enum": [
+        "none",
+        "16k",
+        "4k"
+      ],
+      "default": "none",
+      "description": "boot arg 组别：只读回校验 boot 时的 thp_anon / fs_disable_large_folio 和 mTHP sysfs；16k=thp_anon16K:always+fs0，4k=thp_anon16K:never+fs1；不匹配直接失败。不写 sysfs"
     }
   }
 }
