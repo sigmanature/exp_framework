@@ -123,5 +123,6 @@
       "default": 0,
       "description": "1=am start 前开启 filemap ftrace（按 app 代码 inode 过滤），轮末拉 trace，调试用"
     }
-  }
+  },
+  "prepare": "prepare.sh"
 }

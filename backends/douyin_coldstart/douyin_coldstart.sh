@@ -26,6 +26,8 @@ SMAPS2=${SMAPS2:-0}; SMAPS2_MS=${SMAPS2_MS:-5}
 SMAPS2_TAIL_MS=${SMAPS2_TAIL_MS:-1000,3000}; SMAPS2_STOP_S=${SMAPS2_STOP_S:-4}
 EXTRA_SNAP=${EXTRA_SNAP:-0}; EXTRA_SNAP_MS=${EXTRA_SNAP_MS:-5000,10000,15000,20000}; EXTRA_SNAP_PID=""
 EXTRA_FTRACE=${EXTRA_FTRACE:-0}
+PREPARE_ONLY=${PREPARE_ONLY:-0}; SKIP_PREP=${SKIP_PREP:-0}
+STATE_FILE=${STATE_FILE:-/tmp/opencode/expf_prepare_state_${SERIAL:-unknown}.env}
 MIN_ORDER=${MIN_ORDER:-2}
 LOCK_PCT=${LOCK_PCT:-0}  # 0=脚本默认(cpuinfo_max)，50/75/100=global_freq_lock
 SERIAL=${SERIAL:-}
@@ -581,8 +583,30 @@ for i in $(seq 1 "$N"); do
   RID=$(date +%Y%m%d_%H%M%S)
   log "==== round $i (rid=$RID) ===="
 
-  # -- Step 1: reboot + 环境准备 (镜像交错/关大核/锁频/解锁/killall/drop cache)
-  reboot_and_prep "$i"
+  # -- Step 1: reboot + 环境准备。prepare.sh 已做过时用 SKIP_PREP 跳过 --
+  if [ "${SKIP_PREP:-0}" = "1" ]; then
+    if [ -f "$STATE_FILE" ]; then
+      source "$STATE_FILE"
+      log "skip reboot_and_prep (state=$STATE_FILE APP_ENTRY=$APP_ENTRY APP_DIR=$APP_DIR)"
+    else
+      log "ERROR: SKIP_PREP=1 but state file missing: $STATE_FILE"
+      exit 1
+    fi
+  else
+    reboot_and_prep "$i"
+  fi
+
+  # -- Step 1.5: prepare-only 模式：写状态后退出，不进入采集/启动 --
+  if [ "${PREPARE_ONLY:-0}" = "1" ]; then
+    mkdir -p "$(dirname "$STATE_FILE")"
+    {
+      echo "APP_ENTRY=$APP_ENTRY"
+      echo "APP_CODE=$APP_CODE"
+      echo "APP_DIR=$APP_DIR"
+    } > "$STATE_FILE"
+    log "prepare only done -> $STATE_FILE"
+    exit 0
+  fi
 
   # -- Step 2: 保持亮屏 (稳定的显示信号, 避免 suspend 噪声)
   adbx shell "input keyevent 224" >/dev/null 2>&1

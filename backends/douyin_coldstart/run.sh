@@ -151,6 +151,8 @@ SMAPS2_STOP_S=$SMAPS2_STOP_S
 EXTRA_SNAP=$EXTRA_SNAP
 EXTRA_SNAP_MS=$EXTRA_SNAP_MS
 EXTRA_FTRACE=$EXTRA_FTRACE
+SKIP_PREP=1
+STATE_FILE=/tmp/opencode/expf_prepare_state_$SERIAL.env
 EOF
 
 echo "[douyin_coldstart] serial=$SERIAL group=$GROUP lock_pct=$LOCK_PCT settle=${SETTLE}s pglife=$PGLIFE smaps2=$SMAPS2"
