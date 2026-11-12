@@ -107,6 +107,21 @@
       "type": "integer",
       "default": 4,
       "description": "首帧之后等待多少秒再停止 smaps2（必须覆盖 tail-ms 的最大值）"
+    },
+    "extra_snap": {
+      "type": "integer",
+      "default": 0,
+      "description": "1=首帧后按 extra_snap_ms 抓 mm_probe 快照（pagemap/mincore 映射 vs page cache），调试用"
+    },
+    "extra_snap_ms": {
+      "type": "string",
+      "default": "5000,10000,15000,20000",
+      "description": "extra_snap=1 时的快照时刻（毫秒，相对首帧）"
+    },
+    "extra_ftrace": {
+      "type": "integer",
+      "default": 0,
+      "description": "1=am start 前开启 filemap ftrace（按 app 代码 inode 过滤），轮末拉 trace，调试用"
     }
   }
 }

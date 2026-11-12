@@ -29,6 +29,9 @@ SMAPS2=0
 SMAPS2_MS=5
 SMAPS2_TAIL_MS=1000,3000
 SMAPS2_STOP_S=4
+EXTRA_SNAP=0
+EXTRA_SNAP_MS=5000,10000,15000,20000
+EXTRA_FTRACE=0
 OFFBIG=1
 CPU_LIST=0,1,2,3,4,5,6
 
@@ -51,6 +54,9 @@ while [ $# -gt 0 ]; do
     --smaps2_ms) SMAPS2_MS="$2"; shift 2;;
     --smaps2_tail_ms) SMAPS2_TAIL_MS="$2"; shift 2;;
     --smaps2_stop_s) SMAPS2_STOP_S="$2"; shift 2;;
+    --extra_snap) EXTRA_SNAP="$2"; shift 2;;
+    --extra_snap_ms) EXTRA_SNAP_MS="$2"; shift 2;;
+    --extra_ftrace) EXTRA_FTRACE="$2"; shift 2;;
     --offbig) OFFBIG="$2"; shift 2;;
     --cpu_list) CPU_LIST="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
@@ -83,6 +89,7 @@ cp "$PKG/perfetto_round.cfg.txt" "$WORK/"
 cp "$PKG/mlat_start.sh" "$WORK/"
 cp "$PKG/pgl_start.sh" "$WORK/"
 cp "$PKG/smaps_dump.sh" "$WORK/"
+[ -f "$PKG/mm_probe" ] && cp "$PKG/mm_probe" "$WORK/"
 if [ "$SMAPS2" = "1" ]; then
   if [ ! -x "$PKG/smaps_sampler" ]; then
     echo "[douyin_coldstart] building smaps_sampler ..."
@@ -141,6 +148,9 @@ SMAPS2=$SMAPS2
 SMAPS2_MS=$SMAPS2_MS
 SMAPS2_TAIL_MS=$SMAPS2_TAIL_MS
 SMAPS2_STOP_S=$SMAPS2_STOP_S
+EXTRA_SNAP=$EXTRA_SNAP
+EXTRA_SNAP_MS=$EXTRA_SNAP_MS
+EXTRA_FTRACE=$EXTRA_FTRACE
 EOF
 
 echo "[douyin_coldstart] serial=$SERIAL group=$GROUP lock_pct=$LOCK_PCT settle=${SETTLE}s pglife=$PGLIFE smaps2=$SMAPS2"
