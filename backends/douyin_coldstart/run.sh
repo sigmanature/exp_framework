@@ -31,7 +31,6 @@ SMAPS2_TAIL_MS=1000,3000
 SMAPS2_STOP_S=4
 EXTRA_SNAP=0
 EXTRA_SNAP_MS=5000,10000,15000,20000
-EXTRA_FTRACE=0
 OFFBIG=1
 CPU_LIST=0,1,2,3,4,5,6
 
@@ -56,7 +55,6 @@ while [ $# -gt 0 ]; do
     --smaps2_stop_s) SMAPS2_STOP_S="$2"; shift 2;;
     --extra_snap) EXTRA_SNAP="$2"; shift 2;;
     --extra_snap_ms) EXTRA_SNAP_MS="$2"; shift 2;;
-    --extra_ftrace) EXTRA_FTRACE="$2"; shift 2;;
     --offbig) OFFBIG="$2"; shift 2;;
     --cpu_list) CPU_LIST="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
@@ -150,7 +148,6 @@ SMAPS2_TAIL_MS=$SMAPS2_TAIL_MS
 SMAPS2_STOP_S=$SMAPS2_STOP_S
 EXTRA_SNAP=$EXTRA_SNAP
 EXTRA_SNAP_MS=$EXTRA_SNAP_MS
-EXTRA_FTRACE=$EXTRA_FTRACE
 SKIP_PREP=1
 STATE_FILE=/tmp/opencode/expf_prepare_state_$SERIAL.env
 EOF

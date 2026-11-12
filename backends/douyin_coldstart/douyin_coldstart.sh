@@ -25,7 +25,6 @@ SMAPS=${SMAPS:-1}; SMAPS_MS=${SMAPS_MS:-500}; SMAPS_N=${SMAPS_N:-24}
 SMAPS2=${SMAPS2:-0}; SMAPS2_MS=${SMAPS2_MS:-5}
 SMAPS2_TAIL_MS=${SMAPS2_TAIL_MS:-1000,3000}; SMAPS2_STOP_S=${SMAPS2_STOP_S:-4}
 EXTRA_SNAP=${EXTRA_SNAP:-0}; EXTRA_SNAP_MS=${EXTRA_SNAP_MS:-5000,10000,15000,20000}; EXTRA_SNAP_PID=""
-EXTRA_FTRACE=${EXTRA_FTRACE:-0}
 PREPARE_ONLY=${PREPARE_ONLY:-0}; SKIP_PREP=${SKIP_PREP:-0}
 STATE_FILE=${STATE_FILE:-/tmp/opencode/expf_prepare_state_${SERIAL:-unknown}.env}
 MIN_ORDER=${MIN_ORDER:-2}
@@ -510,39 +509,6 @@ stop_extra_snap(){
   log "extra snap done"
 }
 
-# ---------- 调试用：filemap ftrace，按 app 代码 inode 过滤 ----------
-start_ftrace(){
-  [ "${EXTRA_FTRACE:-0}" = "1" ] || return 0
-  local rid=$1 T=/sys/kernel/tracing paths inodes filt i e
-  paths=$(adbx shell "pm path $APP_PKG" 2>/dev/null | tr -d '\r' | sed -n 's/^package://p')
-  [ -n "${APP_DIR:-}" ] && paths="$paths $APP_DIR/oat/arm64/base.odex $APP_DIR/oat/arm64/base.vdex"
-  inodes=$(adbx shell "su -c 'for f in $paths; do [ -e \$f ] && stat -c %i \$f; done'" 2>/dev/null | tr -d '\r' | sort -u | tr '\n' ' ')
-  [ -z "$inodes" ] && { log "ftrace: no inode resolved"; return 0; }
-  filt=""
-  for i in $inodes; do
-    [ -n "$filt" ] && filt="$filt || "
-    filt="${filt}i_ino == $i"
-  done
-  local I=$T/instances/filemap_$rid
-  adbx shell "su -c 'mkdir -p $I; echo 131072 > $I/buffer_size_kb; echo 0 > $I/tracing_on'" >/dev/null 2>&1
-  for e in mm_filemap_fault mm_filemap_map_pages mm_filemap_add_to_page_cache mm_filemap_delete_from_page_cache mm_filemap_get_pages; do
-    adbx shell "su -c 'echo \"$filt\" > $I/events/filemap/$e/filter; echo 1 > $I/events/filemap/$e/enable'" >/dev/null 2>&1
-  done
-  adbx shell "su -c 'echo 1 > $I/tracing_on; echo tracing_on=\$(cat $I/tracing_on) fault_enable=\$(cat $I/events/filemap/mm_filemap_fault/enable)'" >/dev/null 2>&1
-  log "ftrace started (rid=$rid inodes=$inodes instance=filemap_$rid)"
-}
-stop_ftrace(){
-  [ "${EXTRA_FTRACE:-0}" = "1" ] || return 0
-  local rid=$1
-  local T=/sys/kernel/tracing
-  local I=$T/instances/filemap_$rid
-  mkdir -p "$ROOTDIR/results/$rid"
-  adbx shell "su -c 'echo 0 > $I/tracing_on; cat $I/trace > /data/local/tmp/ftrace_$rid.txt; wc -l /data/local/tmp/ftrace_$rid.txt'" >/dev/null 2>&1
-  adbx pull "/data/local/tmp/ftrace_$rid.txt" "$ROOTDIR/results/$rid/ftrace.txt" >/dev/null 2>&1 \
-    && log "ftrace pulled ($rid)" || log "ftrace pull FAILED"
-  adbx shell "su -c 'echo 0 > $I/events/enable; rmdir $I 2>/dev/null; rm -f /data/local/tmp/ftrace_$rid.txt'" >/dev/null 2>&1
-}
-
 # ---------- 启动 mlat (设备端 setsid 脱离会话, -o 落盘设备文件) ----------
 # 必须设备端 setsid: adb-stdout 重定向和 su+nohup& 在 perfetto 高负载下都不可靠
 start_mlat(){
@@ -642,7 +608,6 @@ for i in $(seq 1 "$N"); do
   if [ "${SMAPS2:-0}" = "1" ]; then start_smaps2 "$RID"; else start_smaps "$RID"; fi
   start_mlat "$RID"
   start_pgl "$RID"
-  start_ftrace "$RID"
 
   # -- Step 7: 冷启动目标应用 (am start -W 等到返回, 含 LaunchState/TotalTime)
   adbx shell "am start -W -n $APP_ENTRY" > "$ROOTDIR/logs/coldstart_$i.txt" 2>&1 &
@@ -698,7 +663,6 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
     snap_vmstat "$RID" after
     stop_smaps2 "$RID"
     stop_extra_snap
-    stop_ftrace "$RID"
   else
     sleep "${DSTATE_FINISH_S:-5}"
     snap_vmstat "$RID" after

@@ -117,11 +117,6 @@
       "type": "string",
       "default": "5000,10000,15000,20000",
       "description": "extra_snap=1 时的快照时刻（毫秒，相对首帧）"
-    },
-    "extra_ftrace": {
-      "type": "integer",
-      "default": 0,
-      "description": "1=am start 前开启 filemap ftrace（按 app 代码 inode 过滤），轮末拉 trace，调试用"
     }
   },
   "prepare": "prepare.sh"
