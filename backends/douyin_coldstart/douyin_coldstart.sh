@@ -266,8 +266,22 @@ check_launch_quality(){
   [ "$valid" = "true" ]
 }
 
+# ---------- force-stop 所有三方应用：消除 reboot 后后台驻留集合的 boot-to-boot 差异 ----------
+force_stop_all_thirds(){
+  local n
+  n=$(adbx shell "su -c 'pm list packages -3 | wc -l'" 2>/dev/null | tr -d '\r')
+  if [ -z "$n" ] || [ "$n" = "0" ]; then
+    log "WARNING: pm list packages -3 returned n=${n:-empty}; force-stop all skipped"
+    return 0
+  fi
+  log "force-stop all third-party apps (n=$n)"
+  adbx shell "su -c 'pm list packages -3 | sed \"s/^package://\" | while read p; do am force-stop \$p; done'" >/dev/null 2>&1
+  sleep 2
+  log "force-stop all done"
+}
+
 # ---------- 每轮开头: reboot(含 A/B 镜像交错) → boot 等待 → 关大核 → 锁频
-#            → gate 自启检查 → 解锁 → killall → drop cache ----------
+#            → gate 自启检查 → 解锁 → settle → force-stop all thirds → drop cache ----------
 reboot_and_prep(){
   ROUND_NO=${1:-1}
   # ---- A/B 镜像交错: 奇数轮用第一档, 偶数轮用第二档.
@@ -388,6 +402,8 @@ reboot_and_prep(){
     adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
     sleep 1
   fi
+  # ---- force-stop 所有三方应用: 消除 boot-to-boot 后台驻留集合差异 ----
+  force_stop_all_thirds
   # ---- drop page cache: 进程已死，so/dex 页才能真的被丢掉 ----
   adbx shell "su -c 'echo 3 > /proc/sys/vm/drop_caches'" >/dev/null 2>&1
   if ! check_launch_quality; then
