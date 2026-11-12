@@ -415,6 +415,9 @@ snap_vmstat(){
   # 系统级匿名/文件页（page cache 不能靠 RSS 看，只能看 meminfo/vmstat）
   adbx shell "su -c 'cat /proc/meminfo'" > "$ROOTDIR/results/$1/meminfo_$2.txt" 2>/dev/null
   adbx shell "su -c 'grep -E \"^(nr_anon_pages|nr_file_pages|nr_shmem|nr_dirty|nr_writeback|nr_slab)\" /proc/vmstat'" > "$ROOTDIR/results/$1/vmstat_pages_$2.txt" 2>/dev/null
+  # 水线读数: 用来证明 kswapd 为什么(不)在该时刻醒来 —— free 与 high/low 的比较
+  adbx shell "su -c 'printf \"wm_scale=\"; cat /proc/sys/vm/watermark_scale_factor; printf \" min_free_kbytes=\"; cat /proc/sys/vm/min_free_kbytes; printf \" boost_factor=\"; cat /proc/sys/vm/watermark_boost_factor 2>/dev/null; echo'" > "$ROOTDIR/results/$1/vm_sysctl_$2.txt" 2>/dev/null
+  adbx shell "su -c 'grep -A24 \"zone   Normal\" /proc/zoneinfo'" > "$ROOTDIR/results/$1/zoneinfo_$2.txt" 2>/dev/null
   # deferred_split 队列快照（需要内核带 deferred_split_stats debugfs；没有则空文件）
   adbx shell "su -c 'cat /sys/kernel/debug/deferred_split_stats 2>/dev/null'" > "$ROOTDIR/results/$1/deferred_split_stats_$2.txt" 2>/dev/null
 }
