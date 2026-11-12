@@ -54,6 +54,24 @@ else
   log "group=none, no boot-arg arm check"
 fi
 
+MEMCG="${EXPF_BACKEND_MEMCG:-none}"
+case "$MEMCG" in
+  on)
+    ctl=$(adb -s "$SERIAL" shell "su -c 'cat /sys/fs/cgroup/cgroup.controllers'" 2>/dev/null | tr -d '\r')
+    echo "$ctl" | grep -qw memory \
+      || { echo "memcg=on requested but cgroup.controllers='$ctl'" >&2; exit 3; }
+    log "memcg=on verified: cgroup.controllers=[$ctl]"
+    ;;
+  off)
+    ctl=$(adb -s "$SERIAL" shell "su -c 'cat /sys/fs/cgroup/cgroup.controllers'" 2>/dev/null | tr -d '\r')
+    echo "$ctl" | grep -qw memory \
+      && { echo "memcg=off requested but cgroup.controllers='$ctl'" >&2; exit 3; }
+    log "memcg=off verified: cgroup.controllers=[$ctl]"
+    ;;
+  none) ;;
+  *) echo "unknown memcg=$MEMCG" >&2; exit 2;;
+esac
+
 log "wait ${WAIT_S}s before sampling"
 sleep "$WAIT_S"
 log "ready; samplers may start"
