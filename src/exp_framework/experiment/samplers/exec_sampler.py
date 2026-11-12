@@ -35,6 +35,8 @@ def make_exec_sampler(m: mf.Manifest) -> Type[Sampler]:
         required = False
         order = 35          # 外部工具：先于所有基线快照（与 tasktime/trace/simpleperf 同类）
         manifest = m
+        requires_root = m.requires_root
+        requires_os = m.requires_os
         outputs = {f"{m.name}/*": "sample"}                     # exec_proc.collect 把产物收进 <运行目录>/<包名>/
 
         def __init__(self, sess):

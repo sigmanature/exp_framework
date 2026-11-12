@@ -150,7 +150,8 @@ class DockerExec(Transport):
 “logcat 需要 Android”是**目标系统**的属性，不是传输的属性（经 docker 或跳板机连 Android 设备也行）。所以：
 
 - 平台声明 `target_os`（`android`、`linux`…），默认 `android`（所有现有平台都是）；
-- 采样器/后端声明 `requires_os = ("android",)`；内置的 simpleperf、power、tasktime、logcat 和 memstress、douyin_swipe、frag_ab、madvise_pagout 已标；
+- 采样器/后端声明 `requires_os = ("android",)`；Python 插件写在类上（simpleperf、power、tasktime、logcat、memstress、douyin_swipe、frag_ab），
+  清单型包写在 `sampler.json` / `backend.json` 里（如打包后端 `madvise_pagout` 的 `requires_os: ["android"]`）；
 - 不匹配在校验阶段就报错：`采样器 'simpleperf' 需要目标系统 ['android']，平台 'host1' 的目标系统是 'linux'`。
   没声明 `requires_os` 的（vmstat、buddyinfo、counters、pagetypeinfo、thermal、cpufreq、drop_caches、lock_stat、trace、idle…）在任何目标上都放行。
 
@@ -193,7 +194,7 @@ ssh 和本机传输需要一个声明了它们的平台，框架内置了最小�
 | | 行为 |
 |---|---|
 | 传输 | `ssh`（默认）、`local`；`adb` 会被校验拒绝 |
-| 目标系统 | `linux`：安卓专用的采样器（simpleperf / power / tasktime）和后端（memstress / douyin_swipe / frag_ab / madvise_pagout）在校验阶段就被拒绝，并说明原因 |
+| 目标系统 | `linux`：安卓专用的采样器（simpleperf / power / tasktime）和后端（memstress / douyin_swipe / frag_ab，以及声明了 `requires_os` 的打包后端如 madvise_pagout）在校验阶段就被拒绝，并说明原因 |
 | 通用采样器与后端 | vmstat / buddyinfo / counters / thermal / pagetypeinfo / cpufreq / drop_caches / lock_stat / trace …；`idle` / `prepare_only`，以及你自己的后端插件（如编译内核） |
 | `config.sysctl_nodes` | 照常写入并回读 |
 | `config.boot_params` | **只读检查**，不匹配就中止实验；框架不会改启动参数 |

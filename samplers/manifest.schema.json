@@ -25,6 +25,14 @@
     "requires_root": {
       "type": "boolean"
     },
+    "requires_os": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
     "entry": {
       "type": "string",
       "minLength": 1

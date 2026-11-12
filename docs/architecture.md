@@ -63,7 +63,7 @@
 │   │   │                      #   pyplugins（单文件 Python 插件加载）、artifacts（产物索引）、monitor、session
 │   │   └── samplers/          # 内置采样器（Python 类）
 │   ├── transport/             # 传输层：怎么到达设备侧。adb.py / ssh.py / local.py + 契约与注册表（__init__）
-│   ├── backend/               # 内置后端（memstress、madvise_pagout、frag_ab、idle…）+ packaged（外部脚本后端）
+│   ├── backend/               # 内置后端（memstress、frag_ab、idle…）+ packaged（外部脚本后端，如 backends/madvise_pagout）
 │   ├── platform/              # 平台插件，**每个平台一个目录，平台专有代码全在里面**
 │   │   ├── pixel/             #   Pixel 6：冷却/锁频（prep.py）、热模型、重打包刷 vendor_boot（boot.py、vendor_boot.py）
 │   │   ├── cvd/        #   虚拟设备 CVD：拉起/停止、guest 准备、装 synthetic APK
@@ -225,18 +225,23 @@ config 里写 `"backend": {"name": "<名>"}` 即可；退出码非 0 = 实验失
 自动回收。可选 `prepare` / `cleanup` 钩子与 `params`。规范见 [spec/manifest.md](spec/manifest.md) §6，
 检查用 `expf manifest check`。
 
-**需要 Python（复杂业务逻辑）**——以 madvise pagout micro bench 为例：
+**现成的完整例子**：`backends/madvise_pagout/`（host 模式 + `prepare` / `cleanup` 钩子 + 设备侧脚本）。
+它把“编译/推送/停 framework/设 zram 这些会污染采样窗口的事”放在 `prepare`，`entry` 只在采样窗内跑负载；
+参数用清单里的 `flag` 映射到脚本命令行，`requires_os: ["android"]` 让 linux 目标在校验阶段就被拒绝。
 
-1. **新建 `experiments/madvise_pagout.py`**：
+**需要 Python（复杂业务逻辑）**——以 `my_bench` 为例：
+
+1. **新建 `src/exp_framework/backend/my_bench.py`**：
 
 ```python
 from exp_framework.experiment.experiment import Experiment, register
 
-@register("madvise_pagout")
-class MadvisePagout(Experiment):
+@register("my_bench")
+class MyBench(Experiment):
+    requires_os = ("android",)      # 只对安卓目标有意义时才写
 
     def prepare(self):
-        # 设备准备（唤醒/解锁）+ bench 构建/推送/参数校验。冷却/锁频是 Pixel 平台的事
+        # 设备准备（唤醒/解锁）+ 负载构建/推送/参数校验。冷却/锁频是 Pixel 平台的事
         # （platform/pixel/prep.py，由 config.platform 开关），后端不直接碰。
         from exp_framework.utils.android_device import unlock_and_stay_awake
         unlock_and_stay_awake(self.serial, retries=3, retry_sleep_s=2,
@@ -246,19 +251,19 @@ class MadvisePagout(Experiment):
     def run(self):
         rounds = 0
         while not self.stop_event.is_set():
-            # ... 跑一轮 bench（adb shell），结果写 self.work_dir
+            # ... 跑一轮负载（adb shell），结果写 self.work_dir
             rounds += 1
         return {"rounds": rounds, "results": ...}   # 并入 run_manifest.json
 ```
 
-2. **新建 `config/madvise_pagout_config.json`**：定义 `backend.config` 参数
-   与需要的 `sample_config` 采样项（模板可复制 baseline_4k_config.json）；别忘了 `config_version: 2` 与
+2. **新建 `config/my_bench_config.json`**：定义 `backend.config` 参数
+   与需要的 `sample_config` 采样项；别忘了 `config_version: 2` 与
    `exp_ctx.platform`。
 
 3. **运行**：
 
 ```bash
-expf enqueue --config config/madvise_pagout_config.json --serial <serial>
+expf enqueue --config config/my_bench_config.json --serial <serial>
 ```
 
 采样、设备准备、Ctrl-C 打断、清理、归档全部自动获得。新后端需要关心的

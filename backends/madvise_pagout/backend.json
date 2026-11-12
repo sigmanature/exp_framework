@@ -1,0 +1,196 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "MADV_PAGEOUT 微基准（android + adb）：4K/16K folio × zram 大块压缩 × 数据 pattern，单进程跑完所有轮次，带 pageout/swapin 计时、zram/zsmalloc 计数与 TSV 汇总。设备准备在 prepare 钩子里完成（编译推送、zram、mTHP、锁频、可选 stop framework），entry 只在采样窗内跑 bench。顶层 config.rounds 必须为 1：内部轮数用 bench_rounds。",
+  "runs_on": "host",
+  "requires_root": true,
+  "requires_os": [
+    "android"
+  ],
+  "entry": "run.sh",
+  "prepare": "prepare.sh",
+  "cleanup": "cleanup.sh",
+  "params": {
+    "mode": {
+      "type": "string",
+      "enum": [
+        "4k",
+        "16k_bypass",
+        "16k_no_bypass"
+      ],
+      "required": true,
+      "flag": "--modes",
+      "description": "受控变量组合：4k=THP16K never + zram bypass 1（纯 4K folio）；16k_bypass=THP16K always + bypass 1（16K folio 按 4K 压缩）；16k_no_bypass=THP16K always + bypass 0（整块压缩，需要多页压缩补丁）"
+    },
+    "group": {
+      "type": "string",
+      "default": "",
+      "flag": "--group",
+      "description": "产物标签（TSV 的 group 列与 per-group 目录名）；默认 = mode。兼容旧值：4k_singlepage/16k_singlepage/16k_multipage 等会按表校验与 mode 是否冲突"
+    },
+    "bench_rounds": {
+      "type": "integer",
+      "default": 10,
+      "flag": "--rounds",
+      "description": "bench 进程内部轮数（同一个进程跑完，不用框架轮）；不要和顶层 config.rounds 混用"
+    },
+    "pattern": {
+      "type": "string",
+      "enum": [
+        "legacy",
+        "period2k",
+        "counter4k"
+      ],
+      "default": "period2k",
+      "flag": "--pattern",
+      "description": "合成数据 pattern：legacy=i&0xfff 递增；period2k=2KB 随机块重复；counter4k=每页递增计数器。同一组对比里两边必须用同一个值"
+    },
+    "size_mb": {
+      "type": "integer",
+      "default": 100,
+      "flag": "--size-mb",
+      "description": "每轮匿名内存大小（MiB）；bench_file 非空时失效（按文件实际大小算）"
+    },
+    "seed": {
+      "type": "integer",
+      "flag": "--seed",
+      "description": "pattern=period2k 的随机种子（支持 0x）；不写 = bench 内置默认值"
+    },
+    "swapin": {
+      "type": "boolean",
+      "default": false,
+      "flag": "--swapin",
+      "description": "pageout 之后把区域读回来并计时（必须在轮间 MADV_DONTNEED 之前，否则 swap entry 已被释放）"
+    },
+    "fault_probe": {
+      "type": "boolean",
+      "default": false,
+      "flag": "--fault-probe",
+      "description": "正式跑之前额外跑一次 fault/写拆分（把首次建页与页已建立后的整块写分开计时），产物 fault_probe.log"
+    },
+    "bench_file": {
+      "type": "string",
+      "default": "",
+      "flag": "--file",
+      "description": "corpus 模式：设备上的绝对路径；bench 按 4K 逐页 pread 进匿名内存，此时 size_mb/pattern/seed 失效"
+    },
+    "pin_cpu": {
+      "type": "string",
+      "default": "0x80",
+      "flag": "--pin",
+      "description": "taskset 掩码（十六进制，0x80=CPU7）；脚本会去掉 0x 前缀再交给 toybox"
+    },
+    "bench_pid_file": {
+      "type": "string",
+      "default": "",
+      "flag": "--pid-file",
+      "description": "bench 启动时先写 pid、sleep 后再 exec（供 simpleperf/perfetto attach）；空 = 只写后端自己的固定 pidfile"
+    },
+    "bench_start_delay_s": {
+      "type": "integer",
+      "default": 0,
+      "flag": "--start-delay",
+      "description": "上面那个 sleep 的秒数；配合 bench_pid_file 让采样器在负载开始前 attach"
+    },
+    "framework_stop": {
+      "type": "boolean",
+      "default": false,
+      "flag": "--framework-stop",
+      "description": "进测试前 stop Android framework（等 system_server 消失）；本后端只 stop、不 start，跑完手动恢复。停掉后依赖 framework 的采样器会拿不到数据"
+    },
+    "lock_freq": {
+      "type": "string",
+      "enum": [
+        "global",
+        "scaling_max",
+        "none"
+      ],
+      "default": "global",
+      "flag": "--lock-freq",
+      "description": "锁频方式：global=写 cpufreq/global_freq_lock（Pixel 6 等有该节点的内核）；scaling_max=通用兜底；none=不锁（轮间波动会变大）"
+    },
+    "lock_freq_little": {
+      "type": "integer",
+      "default": 1803000,
+      "flag": "--lock-freq-little",
+      "description": "global 模式 little 簇频点（kHz）"
+    },
+    "lock_freq_mid": {
+      "type": "integer",
+      "default": 2253000,
+      "flag": "--lock-freq-mid",
+      "description": "global 模式 mid 簇频点（kHz）"
+    },
+    "lock_freq_big": {
+      "type": "integer",
+      "default": 2630000,
+      "flag": "--lock-freq-big",
+      "description": "global 模式 big 簇频点（kHz）"
+    },
+    "alg": {
+      "type": "string",
+      "default": "lzo-rle",
+      "flag": "--alg",
+      "description": "zram 压缩算法；必须在内核 comp_algorithm 的可用列表里"
+    },
+    "disksize": {
+      "type": "integer",
+      "default": 8589934592,
+      "flag": "--disksize",
+      "description": "zram 容量（字节）"
+    },
+    "zram_reset": {
+      "type": "string",
+      "enum": [
+        "always",
+        "auto",
+        "never"
+      ],
+      "default": "auto",
+      "flag": "--reset",
+      "description": "zram 重建策略；用 config.zram 管理时保持 auto（值已匹配就不动），单独跑工具时可 always"
+    },
+    "settle_s": {
+      "type": "integer",
+      "default": 5,
+      "flag": "--settle",
+      "description": "设备准备完静置多少秒再返回（等退出/回收收敛），随后采样才启动"
+    },
+    "bench_remote": {
+      "type": "string",
+      "default": "/data/local/tmp/madvise_pagout_bench",
+      "flag": "--bench-remote",
+      "description": "设备上 bench 二进制的绝对路径；simpleperf 的 target 取它的 basename（如 /data/local/tmp/apbench -> apbench）"
+    },
+    "remote_dir": {
+      "type": "string",
+      "default": "/data/local/tmp/mpbench",
+      "flag": "--remote-dir",
+      "description": "设备侧工作目录（脚本、device.env、原始日志、pidfile）"
+    },
+    "bench_src": {
+      "type": "string",
+      "default": "",
+      "flag": "--bench-src",
+      "description": "本地 bench.c 覆盖路径；默认用包内 src/bench.c"
+    },
+    "bench_out": {
+      "type": "string",
+      "default": "",
+      "flag": "--bench-out",
+      "description": "本地编译产物覆盖路径；默认包内 out/madvise_pagout_bench（源比它新且有 NDK 时才重编）"
+    },
+    "ndk": {
+      "type": "string",
+      "default": "",
+      "flag": "--ndk",
+      "description": "NDK 根目录；默认取环境变量 NDK，再回退 /home/user/android-sdk/ndk/android-ndk-r27d"
+    },
+    "build": {
+      "type": "boolean",
+      "default": false,
+      "flag": "--build",
+      "description": "强制重新编译 bench（默认只在源比二进制新或缺二进制时编译）"
+    }
+  }
+}

@@ -33,7 +33,8 @@ SCALAR_TYPES = ("boolean", "integer", "number", "string")
 FORMATS = ("kv", "rows")
 STAGES = ("start", "stop")
 
-_COMMON_KEYS = ("$schema", "schema", "description", "runs_on", "requires_root", "params", "entry")
+_COMMON_KEYS = ("$schema", "schema", "description", "runs_on", "requires_root",
+                "requires_os", "params", "entry")
 _TOP_KEYS = {
     "sampler": _COMMON_KEYS + ("source",),
     "backend": _COMMON_KEYS + ("prepare", "cleanup"),
@@ -70,6 +71,16 @@ class Manifest:
     def requires_root(self) -> bool:
         """这个包在设备 / 主机上运行时是否需要 root。没写 = 需要（保守默认）。"""
         return bool(self.raw.get("requires_root", True))
+
+    @property
+    def requires_os(self) -> Optional[tuple]:
+        """这个包只对哪些目标系统有意义（如 ("android",)）；没写 = 不限。
+
+        与 Python 插件的 Declared.requires_os 同义：校验阶段就拒绝不匹配的平台，
+        不要等脚本跑到一半才发现这台机器上没有 adb / 对应节点。
+        """
+        raw = self.raw.get("requires_os")
+        return tuple(raw) if raw else None
 
     @property
     def manifest_path(self) -> Path:
@@ -306,6 +317,13 @@ def load_manifest(pkg_dir: Path, kind: str) -> Manifest:
         raise ManifestError(f"{where}: description 必须是字符串")
     if "requires_root" in raw and not isinstance(raw["requires_root"], bool):
         raise ManifestError(f"{where}: requires_root 必须是布尔（true / false），得到 {raw['requires_root']!r}")
+    if "requires_os" in raw:
+        need = raw["requires_os"]
+        if not (isinstance(need, list) and need
+                and all(isinstance(x, str) and x for x in need)):
+            raise ManifestError(
+                f"{where}: requires_os 必须是非空字符串数组（如 [\"android\"]），"
+                f"得到 {need!r}")
 
     params: Optional[Dict[str, Dict[str, Any]]] = None
     if "params" in raw:
@@ -545,6 +563,10 @@ def json_schema(kind: str) -> Dict[str, Any]:
         "description": {"type": "string"},
         "runs_on": {"enum": list(RUNS_ON)},
         "requires_root": {"type": "boolean"},
+        "requires_os": {
+            "type": "array", "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+        },
         "entry": {"type": "string", "minLength": 1},
         "params": {
             "type": "object",

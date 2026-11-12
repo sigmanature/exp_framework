@@ -153,6 +153,14 @@ class TopLevelFieldsTest(Base):
         with self.assertRaisesRegex(ManifestError, "文件不存在"):
             self.load("c", {"prepare": "missing.sh"}, kind="backend")
 
+    def test_requires_os_is_a_nonempty_string_array(self):
+        self.assertIsNone(self.load("a", {}).requires_os)
+        self.assertEqual(self.load("b", {"requires_os": ["android"]}).requires_os,
+                         ("android",))
+        for i, bad in enumerate(("android", [], [""], [1])):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ManifestError, "requires_os"):
+                self.load(f"e{i}", {"requires_os": bad})
+
 
 class ParamsTest(Base):
     def test_type_inferred_from_default(self):

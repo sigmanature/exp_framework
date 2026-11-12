@@ -47,6 +47,7 @@ samplers/mytrace/sampler.json     ← 0 字节、空白、或 {} 都行
 | `description` | 两者 | 包名 | 人读的一句话说明（`manifest check` 会打印） |
 | `runs_on` | 两者 | `device` | `device`：程序推到设备上跑（adb）；`host`：在运行 expf 的机器上跑 |
 | `requires_root` | 两者 | `true` | 运行时是否需要 root。**没写 = 需要**（宁可多要一次特权，也不要跑到一半才发现读不了）。只有确认普通用户就能读 / 不碰设备的才写 `false`；local / ssh 拿不到 root 时据此决定能不能继续，见 [transport.md「特权按需」](transport.md) |
+| `requires_os` | 两者 | 不限 | 这个包只对哪些目标系统有意义，如 `["android"]`。不在其中时 `expf validate` 在**校验阶段**就拒绝，不会跑到一半才发现没有 adb / 对应节点。与 Python 插件的 `requires_os` 同义；内置的 android 专用后端（如 `madvise_pagout`）都声明了 |
 | `entry` | 两者 | 推断 | 要运行的程序（相对包目录）。与 `source` 互斥 |
 | `source` | 仅采样器 | — | 声明式数据源，见 §4。与 `entry` 互斥 |
 | `params` | 两者 | 未声明 | 参数声明，见 §3 |

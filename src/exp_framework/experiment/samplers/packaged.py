@@ -33,6 +33,8 @@ def make_source_sampler(m: mf.Manifest) -> Type[Sampler]:
         periodic = True
         order = 70
         manifest = m
+        requires_root = m.requires_root
+        requires_os = m.requires_os
         outputs = {s["output"]: "sample" for s in m.sources}      # 每个 source 的 output 文件
 
         @classmethod

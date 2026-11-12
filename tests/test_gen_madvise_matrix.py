@@ -16,7 +16,7 @@ SPEC.loader.exec_module(gen)
 def make_args():
     return SimpleNamespace(
         serial="S", platform="pixel", bench_rounds=2, size_mb=50, seed=7,
-        bench_src=gen.DEFAULT_BENCH_SRC, bench_out=gen.DEFAULT_BENCH_OUT,
+        bench_src=gen.DEFAULT_BENCH_SRC,
         bench_remote="/data/local/tmp/bench", pin_cpu="80",
         framework_stop=True, swapin=False, thp_defrag="",
         disksize=8589934592, restart_each=False,

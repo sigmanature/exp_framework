@@ -30,11 +30,13 @@ from exp_framework.experiment.validation import ConfigError, validate_config  # 
 P = "linux"
 
 
-def _cfg(*, serial=None, transport_block=None, platform_block=None, backend="idle", sample=None, **conf):
+def _cfg(*, serial=None, transport_block=None, platform_block=None, backend="idle",
+         backend_config=None, sample=None, **conf):
     ctx = {"exp_name": "t", "platform": P}
     if serial:
         ctx["serial"] = serial
-    base = {"exp_ctx": ctx, "backend": {"name": backend, "config": {}}}
+    base = {"exp_ctx": ctx,
+            "backend": {"name": backend, "config": backend_config or {}}}
     if transport_block is not None:
         base["transport"] = transport_block
     if platform_block is not None:
@@ -103,9 +105,10 @@ class ValidationTest(unittest.TestCase):
                 self.assertIn("目标系统不匹配", err)
                 self.assertIn(f"采样器 {key!r}", err)
                 self.assertIn("'linux'", err)
-        for backend in ("memstress", "douyin_swipe", "frag_ab", "madvise_pagout"):
+        for backend, bcfg in (("memstress", {}), ("douyin_swipe", {}),
+                              ("frag_ab", {}), ("madvise_pagout", {"mode": "4k"})):
             with self.subTest(backend=backend):
-                err = _errors(_cfg(backend=backend))
+                err = _errors(_cfg(backend=backend, backend_config=bcfg))
                 self.assertIn(f"后端 {backend!r} 需要目标系统", err)
 
     def test_generic_samplers_and_backends_are_accepted(self):

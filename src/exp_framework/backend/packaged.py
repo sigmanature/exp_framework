@@ -214,6 +214,7 @@ def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
     class PackagedBackend(Experiment):
         manifest = m
         requires_root = m.requires_root
+        requires_os = m.requires_os
 
         def __init__(self, *a, **kw):
             super().__init__(*a, **kw)
@@ -275,6 +276,9 @@ def make_packaged_backend(m: mf.Manifest) -> Type[Experiment]:
                 print(f"[{self.serial}] {m.name}| {ln}", file=sys.stderr, flush=True)
 
         def run(self) -> Dict[str, Any]:
+            # 框架层多轮会复用同一个后端实例：每轮重新收集 round 行，
+            # 否则第二轮的 "round 1/N" 会被当成重复而丢弃。
+            self._round_log = RoundLog(m.name, self.serial)
             argv = self.argv()
             print(f"[{self.serial}] {m.name}: 运行 {m.runs_on}:{m.entry.name} {' '.join(argv)}"
                   f"（看门狗：无新输出超过 max_silence_s 会抓诊断并杀掉本轮；默认 1800s）",

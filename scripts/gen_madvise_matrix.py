@@ -27,13 +27,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from exp_framework.backend.madvise_pagout import MODES, PATTERNS  # noqa: E402
+# mode -> 两个受控变量（backend/madvise_pagout 后端会回读校验）
+MODES = {
+    "4k": {"thp16k": "never", "bypass": 1},
+    "16k_bypass": {"thp16k": "always", "bypass": 1},
+    "16k_no_bypass": {"thp16k": "always", "bypass": 0},
+}
+PATTERNS = ("legacy", "period2k", "counter4k")
 
-DEFAULT_BENCH_SRC = (
-    "/home/user/workspace/.worklog/madvise_pagout_bench/src/bench.c")
-DEFAULT_BENCH_OUT = (
-    "/home/user/workspace/.worklog/madvise_pagout_bench/out/"
-    "madvise_pagout_bench")
+DEFAULT_BENCH_SRC = str(
+    ROOT / "backends" / "madvise_pagout" / "src" / "bench.c")
 DEFAULT_OUT_DIR = (
     "/home/user/workspace/.worklog/zram_compress_matrix_20261028/configs")
 DEFAULT_RUN_BASE = (
@@ -67,17 +70,14 @@ def build_config(args, *, algorithm: str, mode: str, pattern: str,
         "size_mb": args.size_mb,
         "seed": args.seed,
         "bench_file": bench_file,
-        "bench_src": args.bench_src,
-        "bench_out": args.bench_out,
         "bench_remote": args.bench_remote,
         "pin_cpu": args.pin_cpu,
         "framework_stop": args.framework_stop,
         "swapin": args.swapin,
-        "lock_freq": {
-            "little": args.lock_freq_little,
-            "mid": args.lock_freq_mid,
-            "big": args.lock_freq_big,
-        },
+        "lock_freq": "global",
+        "lock_freq_little": args.lock_freq_little,
+        "lock_freq_mid": args.lock_freq_mid,
+        "lock_freq_big": args.lock_freq_big,
     }
     sysctl_nodes = [
         {
@@ -169,7 +169,6 @@ def main() -> int:
                     help="pageout 后读回区域测 swapin（zram slot 必须保留到"
                          "读回之后；bench 会在轮间 DONTNEED 前完成）")
     ap.add_argument("--bench-src", default=DEFAULT_BENCH_SRC)
-    ap.add_argument("--bench-out", default=DEFAULT_BENCH_OUT)
     ap.add_argument("--bench-remote",
                     default="/data/local/tmp/madvise_pagout_bench")
     ap.add_argument("--out-dir", default=DEFAULT_OUT_DIR)
