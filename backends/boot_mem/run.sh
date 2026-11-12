@@ -6,7 +6,7 @@ HOLD_S=60
 while [ $# -gt 0 ]; do
   case "$1" in
     --hold_s) HOLD_S="$2"; shift 2;;
-    --wait_s|--reboot) shift 2;;
+    --wait_s|--reboot|--group|--memcg) shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
