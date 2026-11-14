@@ -30,22 +30,179 @@ from exp_framework.utils.exec_proc import (  # noqa: E402
     stop,
 )
 
+# 下面两个 fixture 都“跑到被信号杀掉为止”。循环以工作目录存在为前提（用例崩了把 workdir 删掉之后
+# 它们自己就退出），再加一个约 5min 的转数上限（pytest 被 SIGKILL 时没人收尾，只能靠它兜底），
+# 不会像 `while true` 那样一路转到重启。
 SCRIPT_GRACEFUL = """#!/bin/sh
 trap 'echo got_int > "$EXPF_OUT/result.txt"; exit 0' INT
 echo started > "$EXPF_OUT/started.txt"
-while true; do sleep 0.1; done
+i=0; while [ -d "$EXPF_OUT" ] && [ $i -lt 3000 ]; do i=$((i+1)); sleep 0.1; done
 """
 
 SCRIPT_STUBBORN = """#!/bin/sh
 trap '' INT TERM
 echo started > "$EXPF_OUT/started.txt"
-while true; do sleep 0.1; done
+i=0; while [ -d "$EXPF_OUT" ] && [ $i -lt 3000 ]; do i=$((i+1)); sleep 0.1; done
 """
 
 SCRIPT_QUICK = """#!/bin/sh
 echo "$@" > "$EXPF_OUT/args.txt"
 exit 3
 """
+
+
+# --- 宿主 sh 跑 device_wrapper 的收尾装置 -----------------------------------
+# 这些用例的 fixture 脚本都“跑到被信号杀掉为止”。用例一旦中途失败（断言失败、超时、被打断），
+# 测试体里的 os.killpg 就跑不到：wrapper 和脚本一直活到重启；而 addCleanup 先把临时目录删了，
+# 等 @D/entry_gone 的循环就再也等不到（一次被打断的 pytest 这样漏了 41 个壳跑了 11 天）。
+# 三条防线：每个用例都登记“按 stop() 的升级序列清整个进程组”；fixture 循环以工作目录存在为前提；
+# 每个循环还有转数上限（见 WrapperCase.PRELUDE），连 pytest 被 SIGKILL 也不会无限期留着。
+
+def _pid_dead(pid: int) -> bool:
+    """进程已死或已成僵尸。"""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return True
+    return stat[stat.rfind(")") + 1:].split()[0] == "Z"
+
+
+def _wait_until(cond, t=8.0, interval=0.05) -> bool:
+    end = time.monotonic() + t
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(interval)
+    return bool(cond())
+
+
+def _group_alive(pgid: int) -> bool:
+    """进程组里还有非僵尸成员吗。"""
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        fields = stat[stat.rfind(")") + 1:].split()
+        if len(fields) >= 3 and fields[0] != "Z" and fields[2] == str(pgid):
+            return True
+    return False
+
+
+def _sweep_workdir(d: Path) -> None:
+    """清掉工作目录里 pidfile 指向的整个进程组：INT → TERM → KILL，与 exec_proc.stop 同序。
+
+    动手前校验 /proc/<pid>/cmdline 含本工作目录（同设备端 _device_is_ours）：pidfile 里的号码
+    可能已被无关进程复用，test_a_non_leader_wrapper_neither_waits_nor_sweeps 更是故意让 pid
+    落在调用方的组里，照原样 killpg 就会杀掉 pytest 自己。
+    """
+    try:
+        pid = int((d / "pid").read_text().strip())
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return
+    if str(d) not in cmdline:
+        return
+    for sig, wait_s in ((signal.SIGINT, 2.0), (signal.SIGTERM, 2.0), (signal.SIGKILL, 5.0)):
+        if not _group_alive(pid):
+            return
+        try:
+            os.killpg(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            return
+        _wait_until(lambda: not _group_alive(pid), t=wait_s)
+
+
+def _reap_wrapper(d: Path, proc: subprocess.Popen) -> None:
+    """收尾：先清组，再回收外层 setsid——顺序反了 wait 会卡在跑不完的脚本上。"""
+    _sweep_workdir(d)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+class WrapperCase(unittest.TestCase):
+    """在宿主 sh 里真跑 device_wrapper 的用例的公共装置：建目录、起 wrapper、登记收尾。"""
+
+    TMP_PREFIX = "expf_wrap_"
+
+    # 每个 fixture 脚本的公共开头。fixture 的循环都用 running 作条件：
+    # 工作目录还在、且没跑过上限（约 3000 × sleep 0.1 ≈ 5min）。pytest 被 SIGKILL 时没有任何
+    # 收尾会执行，目录也还在，只有这个上限能保证 fixture 不会一路跑到重启。
+    PRELUDE = ("n=0\n"
+               "running() { n=$((n+1)); [ \"$n\" -le 3000 ] && [ -d @D ]; }\n")
+
+    def _mk(self, body: str) -> Path:
+        d = Path(tempfile.mkdtemp(prefix=self.TMP_PREFIX))
+        self.addCleanup(shutil.rmtree, d, True)
+        self.addCleanup(_sweep_workdir, d)          # LIFO：先杀进程组，再删目录
+        text = (self.PRELUDE + body).replace("@D", str(d))
+        (d / "e.sh").write_text("#!/bin/sh\n" + text)
+        (d / "e.sh").chmod(0o755)
+        return d
+
+    @staticmethod
+    def _inner(d: Path, grace_s: int, args_str: str = "") -> str:
+        return exec_proc.device_wrapper(str(d / "pid"), str(d / "log"),
+                                        str(d / "exit_code"), "e.sh", args_str,
+                                        grace_s=grace_s)
+
+    def _start(self, d: Path, grace_s: int = 0) -> subprocess.Popen:
+        """独立会话（组长）起 wrapper。收尾在 _reap_wrapper 里，用例没走到 os.killpg 也不会漏。"""
+        proc = subprocess.Popen(["setsid", "sh", "-c", self._inner(d, grace_s)], cwd=d,
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(_reap_wrapper, d, proc)
+        return proc
+
+    def _run_once(self, d: Path, grace_s: int = 0, args_str: str = "",
+                  inner: str = "") -> None:
+        """同步跑一遍（脚本自己会退出）；超时也先清组再抛出。"""
+        try:
+            subprocess.run(["setsid", "-w", "sh", "-c", inner or self._inner(d, grace_s, args_str)],
+                           cwd=d, timeout=30, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            _sweep_workdir(d)
+            raise
+
+
+class WrapperFixtureHygieneTest(WrapperCase):
+    """fixture 脚本自己也要能收尾。
+
+    真事：一次被打断的 pytest 留下 41 个 `while true; do sleep 0.1; done` 的壳；cleanup 把临时目录
+    删掉后它们永远不会退出，在主机上跑了 11 天（而且不是实验，是测试用例）。所以 fixture 的循环
+    一律以工作目录存在为前提：目录一消失，等信号的、等哨兵的都自己退。
+    """
+
+    TMP_PREFIX = "expf_hyg_"
+
+    def test_fixture_loop_ends_when_its_workdir_disappears(self):
+        d = self._mk("touch @D/ready\nwhile running; do sleep 0.1; done\n")
+        proc = self._start(d)
+        self.assertTrue(_wait_until(lambda: (d / "ready").exists()))
+        pid = int((d / "pid").read_text())
+        self.assertTrue(_group_alive(pid), "脚本应当还在循环里")
+        shutil.rmtree(d)
+        self.assertTrue(_wait_until(lambda: not _group_alive(pid)),
+                        "目录消失后 fixture 必须自己退出，不能像 while true 那样转到重启")
+        proc.wait(timeout=10)
+
+    def test_sentinel_wait_loop_also_gives_up_when_the_workdir_is_gone(self):
+        """等 @D/entry_gone 的子孙：目录被删就永远等不到哨兵，所以循环必须同时看目录还在不在。"""
+        d = self._mk("( while [ ! -e @D/entry_gone ] && [ -d @D ]; do sleep 0.05; done ) &\n"
+                     "touch @D/ready\n"
+                     "while running; do sleep 0.1; done\n")
+        proc = self._start(d)
+        self.assertTrue(_wait_until(lambda: (d / "ready").exists()))
+        pid = int((d / "pid").read_text())
+        shutil.rmtree(d)
+        self.assertTrue(_wait_until(lambda: not _group_alive(pid)), "等哨兵文件的子孙也必须能退出")
+        proc.wait(timeout=10)
 
 
 class BuildArgvTest(unittest.TestCase):
@@ -331,35 +488,18 @@ class DeviceCommandTest(unittest.TestCase):
         self.assertNotIn("rm ", cmd)
 
 
-class DeviceWrapperTest(unittest.TestCase):
+class DeviceWrapperTest(WrapperCase):
     """设备端包装命令的行为。真机 1A 上发现的缺陷：整组信号把外层 shell 一起杀掉，
     exit_code 丢失。这里用本机 sh 实际执行同一段包装，守住三条性质。"""
 
-    def run_wrapper(self, script_body, sig="INT"):
-        import shutil
-        import signal as sigmod
-        import subprocess
-        import tempfile
-        import time
-        d = Path(tempfile.mkdtemp(prefix="expf_wrap_"))
-        self.addCleanup(shutil.rmtree, d, True)
-        (d / "e.sh").write_text("#!/bin/sh\n" + script_body.replace("@D", str(d)))
-        (d / "e.sh").chmod(0o755)
-        inner = exec_proc.device_wrapper(str(d / "pid"), str(d / "log"), str(d / "exit_code"), "e.sh", "", grace_s=0)
-        proc = subprocess.Popen(["setsid", "sh", "-c", inner], cwd=d, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        end = time.monotonic() + 5
-        while time.monotonic() < end and not (d / "ready").exists():
-            time.sleep(0.05)
-        self.assertTrue((d / "ready").exists(), "脚本没有起来")
-        pid = int((d / "pid").read_text())
-        os.killpg(pid, getattr(sigmod, "SIG" + sig))
-        proc.wait(timeout=10)
-        return d
-
     def test_exit_code_survives_a_group_signal_and_script_trap_still_works(self):
-        d = self.run_wrapper("trap 'echo got_int > @D/result.txt; exit 7' INT\n"
-                             "touch @D/ready\nwhile true; do sleep 0.1; done\n")
+        d = self._mk("trap 'echo got_int > @D/result.txt; exit 7' INT\n"
+                     "touch @D/ready\n"
+                     "while running; do sleep 0.1; done\n")
+        proc = self._start(d)
+        self.assertTrue(_wait_until(lambda: (d / "ready").exists()), "脚本没有起来")
+        os.killpg(int((d / "pid").read_text()), signal.SIGINT)
+        proc.wait(timeout=10)
         self.assertEqual((d / "result.txt").read_text().strip(), "got_int", "脚本自己的 trap INT 必须仍然生效")
         self.assertEqual((d / "exit_code").read_text().strip(), "7", "信号终止后退出码必须被记录")
 
@@ -369,44 +509,24 @@ class DeviceWrapperTest(unittest.TestCase):
         注意 shell 差异：POSIX 规定非交互 shell 里 `cmd &` 启动的命令**忽略 SIGINT**（dash 如此，
         Android 的 mksh 实测不会）。所以这里发 TERM——这正是 exec_proc.stop 在 INT 之后的升级一级，
         保证无论 shell 怎么处置 INT，序列走完后不残留。"""
-        import time
-        d = self.run_wrapper("sleep 300 &\necho $! > @D/child.pid\ntouch @D/ready\nwait\n", sig="TERM")
+        d = self._mk("sleep 300 &\necho $! > @D/child.pid\ntouch @D/ready\n"
+                     "while running; do sleep 0.1; done\n")
+        self._start(d)
+        self.assertTrue(_wait_until(lambda: (d / "ready").exists()))
         child = int((d / "child.pid").read_text())
-
-        def dead():
-            try:
-                stat = Path(f"/proc/{child}/stat").read_text()
-            except OSError:
-                return True                      # 已被回收
-            return stat[stat.rfind(")") + 1:].split()[0] == "Z"   # 僵尸 = 已死（容器里 PID 1 可能不回收）
-        end = time.monotonic() + 3
-        while time.monotonic() < end and not dead():
-            time.sleep(0.05)
-        self.assertTrue(dead(), "派生的子进程必须随进程组被杀")
+        os.killpg(int((d / "pid").read_text()), signal.SIGTERM)
+        self.assertTrue(_wait_until(lambda: _pid_dead(child), t=3),
+                        "派生的子进程必须随进程组被杀")
 
     def test_natural_exit_code_recorded(self):
-        import subprocess
-        import shutil
-        import tempfile
-        d = Path(tempfile.mkdtemp(prefix="expf_wrap_"))
-        self.addCleanup(shutil.rmtree, d, True)
-        (d / "e.sh").write_text("#!/bin/sh\nexit 3\n")
-        (d / "e.sh").chmod(0o755)
-        inner = exec_proc.device_wrapper(str(d / "pid"), str(d / "log"), str(d / "exit_code"), "e.sh", "", grace_s=0)
-        subprocess.run(["sh", "-c", inner], cwd=d, timeout=10)
+        d = self._mk("exit 3\n")
+        self._run_once(d)
         self.assertEqual((d / "exit_code").read_text().strip(), "3")
 
     def test_arguments_are_passed_and_shell_special_chars_survive(self):
-        import subprocess
-        import shutil
-        import tempfile
-        d = Path(tempfile.mkdtemp(prefix="expf_wrap_"))
-        self.addCleanup(shutil.rmtree, d, True)
-        (d / "e.sh").write_text('#!/bin/sh\nprintf "%s|" "$@" > out.txt\n')
-        (d / "e.sh").chmod(0o755)
+        d = self._mk('printf "%s|" "$@" > out.txt\n')
         args = " ".join(exec_proc.q(a) for a in ["--x", "a b", "$HOME", "it's"])
-        inner = exec_proc.device_wrapper(str(d / "pid"), str(d / "log"), str(d / "exit_code"), "e.sh", args, grace_s=0)
-        subprocess.run(["sh", "-c", inner], cwd=d, timeout=10)
+        self._run_once(d, args_str=args)
         self.assertEqual((d / "out.txt").read_text(), "--x|a b|$HOME|it's|")
 
 
@@ -510,49 +630,25 @@ class DeviceIdentityGuardTest(unittest.TestCase):
         self.assertEqual(order[:3], ["residual-check", "sweep", "rm"])
 
 
-class WrapperCleanupTest(unittest.TestCase):
+class WrapperCleanupTest(WrapperCase):
     """入口退出后的宽限 + 清场（真机 1A 验证过的行为，这里用本机 sh 守住）。"""
 
-    def _mk(self, body):
-        d = Path(tempfile.mkdtemp(prefix="expf_wc_"))
-        self.addCleanup(shutil.rmtree, d, True)
-        (d / "e.sh").write_text("#!/bin/sh\n" + body.replace("@D", str(d)))
-        (d / "e.sh").chmod(0o755)
-        return d
-
-    def _inner(self, d, grace_s):
-        return exec_proc.device_wrapper(str(d / "pid"), str(d / "log"), str(d / "exit_code"), "e.sh", "", grace_s=grace_s)
-
-    @staticmethod
-    def _dead(pid):
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text()
-        except OSError:
-            return True
-        return stat[stat.rfind(")") + 1:].split()[0] == "Z"
-
-    def _wait(self, cond, t=8):
-        end = time.monotonic() + t
-        while time.monotonic() < end:
-            if cond():
-                return True
-            time.sleep(0.05)
-        return False
+    TMP_PREFIX = "expf_wc_"
 
     def test_orphan_that_ignores_int_is_swept_after_the_entry_exits(self):
         """入口因 INT 退出，留下忽略 INT 的后台子进程：以前变成孤儿，stop()/residuals 只看组长，发现不了。"""
         d = self._mk("( trap '' INT; exec sleep 300 ) &\necho $! > @D/child.pid\n"
-                     "trap 'exit 0' INT\ntouch @D/ready\nwhile true; do sleep 0.1; done\n")
-        proc = subprocess.Popen(["setsid", "sh", "-c", self._inner(d, 1)], cwd=d,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.assertTrue(self._wait(lambda: (d / "ready").exists()))
+                     "trap 'exit 0' INT\ntouch @D/ready\n"
+                     "while running; do sleep 0.1; done\n")
+        proc = self._start(d, grace_s=1)
+        self.assertTrue(_wait_until(lambda: (d / "ready").exists()))
         child = int((d / "child.pid").read_text())
         os.killpg(int((d / "pid").read_text()), signal.SIGINT)
-        self.assertTrue(self._wait(lambda: (d / "exit_code").exists()))
+        self.assertTrue(_wait_until(lambda: (d / "exit_code").exists()))
         self.assertEqual((d / "exit_code").read_text().strip(), "0")
-        self.assertFalse(self._dead(child), "宽限期内孤儿还活着——给子孙收尾的时间")
+        self.assertFalse(_pid_dead(child), "宽限期内孤儿还活着——给子孙收尾的时间")
         proc.wait(timeout=10)
-        self.assertTrue(self._wait(lambda: self._dead(child)), "宽限结束后孤儿必须被清掉")
+        self.assertTrue(_wait_until(lambda: _pid_dead(child)), "宽限结束后孤儿必须被清掉")
 
     def test_children_get_the_grace_period_to_finish_flushing(self):
         """入口先退时，子孙还需要时间落盘：不能入口一退就 KILL。
@@ -560,12 +656,12 @@ class WrapperCleanupTest(unittest.TestCase):
         不用 INT 触发子进程收尾：POSIX 规定非交互 shell 里 `cmd &` 忽略 SIGINT（本机 dash 如此，
         Android mksh 实测不会），测试会随 shell 而变。改成子进程轮询哨兵文件（入口退出时创建），
         看到后再花 0.4s “落盘”——验证的是宽限期的长度语义，与 shell 的信号处置无关。"""
-        d = self._mk("( while [ ! -e @D/entry_gone ]; do sleep 0.05; done; sleep 0.4; echo flushed > @D/flush.txt ) &\n"
+        d = self._mk("( while [ ! -e @D/entry_gone ] && running; do sleep 0.05; done; "
+                     "sleep 0.4; echo flushed > @D/flush.txt ) &\n"
                      "trap 'touch @D/entry_gone; exit 0' INT\ntouch @D/ready\n"
-                     "while true; do sleep 0.1; done\n")
-        proc = subprocess.Popen(["setsid", "sh", "-c", self._inner(d, 3)], cwd=d,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.assertTrue(self._wait(lambda: (d / "ready").exists()))
+                     "while running; do sleep 0.1; done\n")
+        proc = self._start(d, grace_s=3)
+        self.assertTrue(_wait_until(lambda: (d / "ready").exists()))
         os.killpg(int((d / "pid").read_text()), signal.SIGINT)
         proc.wait(timeout=10)
         self.assertEqual((d / "flush.txt").read_text().strip(), "flushed",
@@ -573,12 +669,12 @@ class WrapperCleanupTest(unittest.TestCase):
 
     def test_zero_grace_does_cut_off_slow_children(self):
         """对照：宽限为 0 时同样的场景会截断子孙——证明上一个测试确实是宽限期在起作用，而不是巧合。"""
-        d = self._mk("( while [ ! -e @D/entry_gone ]; do sleep 0.05; done; sleep 0.4; echo flushed > @D/flush.txt ) &\n"
+        d = self._mk("( while [ ! -e @D/entry_gone ] && running; do sleep 0.05; done; "
+                     "sleep 0.4; echo flushed > @D/flush.txt ) &\n"
                      "trap 'touch @D/entry_gone; exit 0' INT\ntouch @D/ready\n"
-                     "while true; do sleep 0.1; done\n")
-        proc = subprocess.Popen(["setsid", "sh", "-c", self._inner(d, 0)], cwd=d,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.assertTrue(self._wait(lambda: (d / "ready").exists()))
+                     "while running; do sleep 0.1; done\n")
+        proc = self._start(d, grace_s=0)
+        self.assertTrue(_wait_until(lambda: (d / "ready").exists()))
         os.killpg(int((d / "pid").read_text()), signal.SIGINT)
         proc.wait(timeout=10)
         time.sleep(0.8)
@@ -598,25 +694,20 @@ class WrapperCleanupTest(unittest.TestCase):
 
     def test_group_leader_sweeps_the_whole_group(self):
         d = self._mk("sleep 300 &\necho $! > @D/child.pid\nexit 5\n")
-        subprocess.run(["setsid", "-w", "sh", "-c", self._inner(d, 0)], cwd=d, timeout=10,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._run_once(d)
         child = int((d / "child.pid").read_text())
         self.assertEqual((d / "exit_code").read_text().strip(), "5")
-        self.assertTrue(self._wait(lambda: self._dead(child)))
+        self.assertTrue(_wait_until(lambda: _pid_dead(child)))
 
     def test_grace_is_measured_in_wall_clock_not_in_number_of_checks(self):
         """每次检查要花扫描时间（进程多的机器上约 0.1s）。按“检查几次”算宽限的话，实际等待会比声明的长一截
         （曾经：声明 3s，实测 3.5s+）。这里把扫描人为拖慢到 0.5s/次且永远有成员，宽限 2s：
         墙钟计时 ≈ 2~3.3s；按次数（2s×5=10 次）算会 ≈ 7s。"""
-        d = Path(tempfile.mkdtemp(prefix="expf_wall_"))
-        self.addCleanup(shutil.rmtree, d, True)
-        (d / "e.sh").write_text("#!/bin/sh\nexit 0\n")
-        (d / "e.sh").chmod(0o755)
-        inner = exec_proc.device_wrapper(str(d / "pid"), str(d / "log"), str(d / "exit_code"), "e.sh", "", grace_s=2)
-        inner = inner.replace(exec_proc._COUNT_OTHERS, "others() { sleep 0.5; OTHERS=1; }; ").replace("kill -s KILL 0", "true")
+        d = self._mk("exit 0\n")
+        inner = self._inner(d, 2).replace(exec_proc._COUNT_OTHERS, "others() { sleep 0.5; OTHERS=1; }; ")
+        inner = inner.replace("kill -s KILL 0", "true")
         t0 = time.monotonic()
-        subprocess.run(["setsid", "-w", "sh", "-c", inner], cwd=d, timeout=30,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._run_once(d, inner=inner)
         took = time.monotonic() - t0
         self.assertGreaterEqual(took, 1.9)
         self.assertLess(took, 4.5, f"宽限 2s 却等了 {took:.1f}s——像是按检查次数算的")
@@ -642,14 +733,14 @@ class HostWorkdirLeakTest(unittest.TestCase):
     """host 模式每次运行用 mkdtemp(prefix="expf_") 建工作目录；collect 之后源目录不再有用，
     不删就是每次运行泄漏一个 /tmp/expf_xxxx（一轮测试攒了 184 个）。"""
 
-    def _run_to_end(self, body="exit 0"):
+    def _run_to_end(self, body="exit 0", wait_s=8):
         d = Path(tempfile.mkdtemp(prefix="expf_hl_"))
         self.addCleanup(shutil.rmtree, d, True)
         entry = d / "e.sh"
         entry.write_text(f"#!/bin/sh\necho out > \"$EXPF_OUT/result.txt\"\n{body}\n")
         entry.chmod(0o755)
         h = exec_proc.start("host", "SER", "leakcheck", entry, [])
-        end = time.monotonic() + 8
+        end = time.monotonic() + wait_s
         while exec_proc.is_alive(h) and time.monotonic() < end:
             time.sleep(0.05)
         while exec_proc.read_exit_code(h) is None and time.monotonic() < end:
@@ -667,7 +758,9 @@ class HostWorkdirLeakTest(unittest.TestCase):
         self.assertNotIn(h.workdir, exec_proc._HOST_PROCS)
 
     def test_collect_keeps_the_dir_while_the_process_is_still_running(self):
-        h, d = self._run_to_end("sleep 30")  # 还没跑完就返回（8s 上限）
+        # 这个用例要的就是“进程还活着”：等到进程结束是等不到的（sleep 30），以前每次都白等满 8 秒上限。
+        # 给 1 秒让它启动并写出 result.txt 就够；进程已退出的用例仍用默认的 8 秒上限。
+        h, d = self._run_to_end("sleep 30", wait_s=1)
         try:
             self.assertTrue(exec_proc.is_alive(h))
             exec_proc.collect(h, d / "out")                             # 中途 collect
@@ -709,7 +802,7 @@ class HostExitCodeRaceTest(unittest.TestCase):
         d = Path(tempfile.mkdtemp(prefix="expf_race_"))
         self.addCleanup(shutil.rmtree, d, True)
         entry = d / "e.sh"
-        entry.write_text("#!/bin/sh\ntrap 'exit 0' INT\nwhile true; do sleep 0.1; done\n")
+        entry.write_text('#!/bin/sh\ntrap \'exit 0\' INT\nwhile [ -d "$EXPF_OUT" ]; do sleep 0.1; done\n')
         entry.chmod(0o755)
         h = exec_proc.start("host", "SER", "racecheck2", entry, [])
         try:
@@ -735,36 +828,17 @@ class HostExitCodeRaceTest(unittest.TestCase):
         self.assertFalse(exec_proc.is_alive(h))
 
 
-class WrapperGraceTimingTest(unittest.TestCase):
+class WrapperGraceTimingTest(WrapperCase):
     """入口退出后的等待时间：组里没有别的成员就立即结束，不再无条件 sleep 3。
     （这次改动的价值全在时间上，既有测试只看“最终结果”，看不出来。）"""
 
+    TMP_PREFIX = "expf_gt_"
+
     def _run(self, body, grace_s):
-        d = Path(tempfile.mkdtemp(prefix="expf_gt_"))
-        self.addCleanup(shutil.rmtree, d, True)
-        (d / "e.sh").write_text("#!/bin/sh\n" + body.replace("@D", str(d)))
-        (d / "e.sh").chmod(0o755)
-        inner = exec_proc.device_wrapper(str(d / "pid"), str(d / "log"), str(d / "exit_code"), "e.sh", "", grace_s=grace_s)
+        d = self._mk(body)
         t0 = time.monotonic()
-        subprocess.run(["setsid", "-w", "sh", "-c", inner], cwd=d, timeout=30,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._run_once(d, grace_s)
         return d, time.monotonic() - t0
-
-    @staticmethod
-    def _dead(pid):
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text()
-        except OSError:
-            return True
-        return stat[stat.rfind(")") + 1:].split()[0] == "Z"
-
-    def _wait_dead(self, pid, t=5):
-        end = time.monotonic() + t
-        while time.monotonic() < end:
-            if self._dead(pid):
-                return True
-            time.sleep(0.05)
-        return False
 
     def test_natural_exit_with_no_leftovers_does_not_wait_the_grace(self):
         # 宽限设成 8s：断言“远小于宽限”，机器再忙（扫描变慢）也不会和“无条件等满”混淆
@@ -782,27 +856,25 @@ class WrapperGraceTimingTest(unittest.TestCase):
         d, took = self._run("sleep 300 &\necho $! > @D/child.pid\nexit 0\n", grace_s=1)
         self.assertGreaterEqual(took, 0.9, "遗留成员在时要等满宽限")
         self.assertLess(took, 3.0)
-        self.assertTrue(self._wait_dead(int((d / "child.pid").read_text())), "到期后整组清场")
+        self.assertTrue(_wait_until(lambda: _pid_dead(int((d / "child.pid").read_text()))),
+                        "到期后整组清场")
 
     def test_zero_grace_sweeps_immediately(self):
         d, took = self._run("sleep 300 &\necho $! > @D/child.pid\nexit 0\n", grace_s=0)
         self.assertLess(took, 1.0)
-        self.assertTrue(self._wait_dead(int((d / "child.pid").read_text())))
+        self.assertTrue(_wait_until(lambda: _pid_dead(int((d / "child.pid").read_text()))))
 
     def test_a_non_leader_wrapper_neither_waits_nor_sweeps(self):
         """没有 setsid（不是组长）：不等待也不清场——否则既慢又会误杀调用方。"""
-        d = Path(tempfile.mkdtemp(prefix="expf_gt_"))
-        self.addCleanup(shutil.rmtree, d, True)
-        (d / "e.sh").write_text("#!/bin/sh\nsleep 300 &\necho $! > %s/child.pid\nexit 0\n" % d)
-        (d / "e.sh").chmod(0o755)
-        inner = exec_proc.device_wrapper(str(d / "pid"), str(d / "log"), str(d / "exit_code"), "e.sh", "", grace_s=3)
+        d = self._mk("sleep 300 &\necho $! > @D/child.pid\nexit 0\n")
         t0 = time.monotonic()
-        subprocess.run(["sh", "-c", inner], cwd=d, timeout=30)
+        subprocess.run(["sh", "-c", self._inner(d, 3)], cwd=d, timeout=30)   # 故意不 setsid
         took = time.monotonic() - t0
         child = int((d / "child.pid").read_text())
-        self.addCleanup(lambda: os.kill(child, signal.SIGKILL) if not self._dead(child) else None)
+        # 非组长不清场，孤儿只能由用例自己收；pid 落在调用方组里，绝不能 killpg
+        self.addCleanup(lambda: os.kill(child, signal.SIGKILL) if not _pid_dead(child) else None)
         self.assertLess(took, 1.0, "非组长不应等待")
-        self.assertFalse(self._dead(child), "非组长不应清场")
+        self.assertFalse(_pid_dead(child), "非组长不应清场")
 
     def test_count_function_ignores_itself_and_zombies(self):
         """_COUNT_OTHERS 在本机 sh 里的行为：2 个后台成员数出 2，杀掉后数出 0（不会把自己算进去）。"""
