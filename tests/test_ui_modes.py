@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "src"))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QToolBar
     HAVE_QT = True
 except Exception:                                        # pragma: no cover
     HAVE_QT = False
@@ -103,6 +103,21 @@ class ModeStageTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as run_dir:
             win._audit_load(run_dir)
             self.assertEqual(win.current_mode(), MODE_AUDIT)
+
+    def test_enqueue_action_stays_visible_when_the_toolbar_narrows(self):
+        """入队是主操作，不能被挤进工具栏末尾的“»”溢出菜单。
+
+        回归背景：它原在最右端，窗口窄于约 1240px 就整个消失（Qt 收走工具栏
+        末尾的动作），看起来像按钮被删了。放在运行参数之后，先被牺牲的是
+        模板文件操作。"""
+        win = _make_window(self)
+        win.resize(1000, 800)
+        QApplication.processEvents()
+        toolbar = win.findChild(QToolBar, "toolbar_main")
+        btn = toolbar.widgetForAction(win.act_run)
+        self.assertIsNotNone(btn)
+        self.assertTrue(btn.isVisible(), "窗口 1000px 时入队按钮必须仍可见")
+        self.assertEqual(win.act_run.shortcut().toString(), "Ctrl+Return")
 
 
 if __name__ == "__main__":

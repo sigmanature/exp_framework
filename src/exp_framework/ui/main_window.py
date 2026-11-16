@@ -382,6 +382,17 @@ class MainWindow(QMainWindow):
         browse.clicked.connect(self._browse_out)
         tb.addWidget(browse)
 
+        # 主操作紧跟它消费的运行参数，不放到最右端：窄窗口时 Qt 先收走工具栏末尾的
+        # 动作（收进“»”溢出菜单），窗口右侧被裁掉时最右端也最先消失，入队按钮会看起来
+        # “没了”。放在参数后面，先被牺牲的是模板文件操作。
+        tb.addSeparator()
+        act_run = QAction("入队运行", self)
+        self.act_run = act_run
+        act_run.setToolTip("按当前最终配置入队（设备空闲时调度器自动拉起）")
+        act_run.triggered.connect(self._enqueue)
+        tb.addAction(act_run)
+        tb.widgetForAction(act_run).setObjectName("primary")
+
         tb.addSeparator()
         for text, tip, slot in (
                 ("用编辑器打开", "用外部编辑器打开当前模板", self._open_editor),
@@ -392,19 +403,13 @@ class MainWindow(QMainWindow):
             act.setToolTip(tip)
             act.triggered.connect(slot)
             tb.addAction(act)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        tb.addWidget(spacer)
         self.act_preferences = QAction("首选项…", self)
         self.act_preferences.setToolTip("首选项：编辑器命令 / 模板目录 / 输出目录（Ctrl+,）")
         self.act_preferences.triggered.connect(self._open_settings)
         tb.addAction(self.act_preferences)
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        tb.addWidget(spacer)
-        act_run = QAction("入队运行", self)
-        self.act_run = act_run
-        act_run.setToolTip("按当前最终配置入队（设备空闲时调度器自动拉起）")
-        act_run.triggered.connect(self._enqueue)
-        tb.addAction(act_run)
-        tb.widgetForAction(act_run).setObjectName("primary")
 
         self.platform_label = QLabel("平台: -")
         self.platform_label.setToolTip(
