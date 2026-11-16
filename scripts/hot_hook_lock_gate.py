@@ -16,7 +16,7 @@ import json
 import subprocess
 import sys
 
-GATE = "/home/user/skills-repos/exp_framework/scripts/lock_gate.py"
+GATE = "/home/user/tools/expf/scripts/lock_gate.py"
 PROTOCOL_VERSION = 1
 
 

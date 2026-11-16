@@ -11,7 +11,7 @@
  */
 import { execSync } from "node:child_process"
 
-const GATE = "/home/user/skills-repos/exp_framework/scripts/lock_gate.py"
+const GATE = "/home/user/tools/expf/scripts/lock_gate.py"
 
 export default {
   id: "exp-lock-gate",
