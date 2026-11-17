@@ -135,6 +135,18 @@ case "$MEMCG" in
   *) echo "unknown memcg=$MEMCG" >&2; exit 2;;
 esac
 
+# 支付宝版本必须 ≥12.12.30：10.8.6 上 push 进程每 3.7s 被拉起一次再自己退出，
+# 持续抖动整机 anon/swap（741s 内 199 次启动），把开机内存的稳态窗搅乱。
+# 版本不够直接失败，不要产出脏数据。
+aver=$(sh_ "dumpsys package com.eg.android.AlipayGphone" 2>/dev/null | tr -d '\r' | awk -F= '/versionName=/{print $2; exit}')
+if [ -z "$aver" ]; then
+  log "WARN alipay not installed, skip version check"
+else
+  echo "$aver" | awk -F. '{ if ($1+0 > 12 || ($1+0 == 12 && $2+0 > 12) || ($1+0 == 12 && $2+0 == 12 && $3+0 >= 30)) ok = 1 } END { exit (ok ? 0 : 1) }' \
+    || { echo "alipay version=$aver < 12.12.30: push 进程会持续自起自退，先升级再跑" >&2; exit 3; }
+  log "alipay version=$aver ok (>=12.12.30)"
+fi
+
 log "settle ${WAIT_S}s before sampling"
 sleep "$WAIT_S"
 log "ready; samplers may start"
