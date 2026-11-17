@@ -22,6 +22,7 @@ cp "$PKG/perfetto_round.cfg.txt" "$WORK/"
 cp "$PKG/mlat_start.sh" "$WORK/"
 cp "$PKG/pgl_start.sh" "$WORK/"
 cp "$PKG/smaps_dump.sh" "$WORK/"
+cp "$PKG/snap_scene.sh" "$WORK/"
 [ -f "$PKG/mm_probe" ] && cp "$PKG/mm_probe" "$WORK/"
 if [ -x "$SRC/mmaplock_latency" ]; then
   ln -sf "$SRC/mmaplock_latency" "$WORK/mmaplock_latency"
@@ -74,6 +75,8 @@ SMAPS2=${EXPF_BACKEND_SMAPS2:-0}
 SMAPS2_MS=5
 SMAPS2_TAIL_MS=${EXPF_BACKEND_SMAPS2_TAIL_MS:-5000,10000,15000,20000,30000}
 SMAPS2_STOP_S=${EXPF_BACKEND_SMAPS2_STOP_S:-30}
+BACKGROUND_AFTER_S=${EXPF_BACKEND_BACKGROUND_AFTER_S:-0}
+BACKGROUND_HOLD_S=${EXPF_BACKEND_BACKGROUND_HOLD_S:-20}
 SMAPS=1
 SMAPS_MS=500
 SMAPS_N=24

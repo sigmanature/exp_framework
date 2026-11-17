@@ -29,6 +29,8 @@ SMAPS2=0
 SMAPS2_MS=5
 SMAPS2_TAIL_MS=1000,3000
 SMAPS2_STOP_S=4
+BACKGROUND_AFTER_S=0
+BACKGROUND_HOLD_S=20
 EXTRA_SNAP=0
 EXTRA_SNAP_MS=5000,10000,15000,20000
 OFFBIG=1
@@ -53,6 +55,8 @@ while [ $# -gt 0 ]; do
     --smaps2_ms) SMAPS2_MS="$2"; shift 2;;
     --smaps2_tail_ms) SMAPS2_TAIL_MS="$2"; shift 2;;
     --smaps2_stop_s) SMAPS2_STOP_S="$2"; shift 2;;
+    --background_after_s) BACKGROUND_AFTER_S="$2"; shift 2;;
+    --background_hold_s) BACKGROUND_HOLD_S="$2"; shift 2;;
     --extra_snap) EXTRA_SNAP="$2"; shift 2;;
     --extra_snap_ms) EXTRA_SNAP_MS="$2"; shift 2;;
     --offbig) OFFBIG="$2"; shift 2;;
@@ -87,6 +91,7 @@ cp "$PKG/perfetto_round.cfg.txt" "$WORK/"
 cp "$PKG/mlat_start.sh" "$WORK/"
 cp "$PKG/pgl_start.sh" "$WORK/"
 cp "$PKG/smaps_dump.sh" "$WORK/"
+cp "$PKG/snap_scene.sh" "$WORK/"
 [ -f "$PKG/mm_probe" ] && cp "$PKG/mm_probe" "$WORK/"
 if [ "$SMAPS2" = "1" ]; then
   if [ ! -x "$PKG/smaps_sampler" ]; then
@@ -146,13 +151,15 @@ SMAPS2=$SMAPS2
 SMAPS2_MS=$SMAPS2_MS
 SMAPS2_TAIL_MS=$SMAPS2_TAIL_MS
 SMAPS2_STOP_S=$SMAPS2_STOP_S
+BACKGROUND_AFTER_S=$BACKGROUND_AFTER_S
+BACKGROUND_HOLD_S=$BACKGROUND_HOLD_S
 EXTRA_SNAP=$EXTRA_SNAP
 EXTRA_SNAP_MS=$EXTRA_SNAP_MS
 SKIP_PREP=1
 STATE_FILE=/tmp/opencode/expf_prepare_state_$SERIAL.env
 EOF
 
-echo "[douyin_coldstart] serial=$SERIAL group=$GROUP lock_pct=$LOCK_PCT settle=${SETTLE}s pglife=$PGLIFE smaps2=$SMAPS2"
+echo "[douyin_coldstart] serial=$SERIAL group=$GROUP lock_pct=$LOCK_PCT settle=${SETTLE}s pglife=$PGLIFE smaps2=$SMAPS2 bg_after=${BACKGROUND_AFTER_S}s bg_hold=${BACKGROUND_HOLD_S}s"
 cd "$WORK"
 bash douyin_coldstart.sh 1 2>&1 | tee "$OUT/run.log"
 rc=${PIPESTATUS[0]}

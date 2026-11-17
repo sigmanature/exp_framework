@@ -174,13 +174,17 @@ def _zram_errors(zram: Any, nodes: Sequence[Dict[str, Any]]) -> List[str]:
             not dev[4:].isdigit():
         errs.append(f"config.zram.device 必须是 zramN，得到 {dev!r}")
     try:
-        if int(str(zram.get("disksize"))) <= 0:
+        _zsize = int(str(zram.get("disksize")))
+        if _zsize < 0:
             raise ValueError
     except (TypeError, ValueError):
-        errs.append("config.zram.disksize 必须是正整数")
+        errs.append("config.zram.disksize 必须是 >= 0 的整数（0=关闭 zram/swap）")
+        _zsize = None
     alg = zram.get("comp_algorithm")
     if alg is not None and (not isinstance(alg, str) or not alg.strip()):
         errs.append("config.zram.comp_algorithm 必须是非空字符串")
+    if _zsize == 0 and (alg is not None or "multi_pages_bypass" in zram):
+        errs.append("config.zram.disksize=0 时不能再设置 comp_algorithm / multi_pages_bypass")
     if "multi_pages_bypass" in zram:
         byp = zram["multi_pages_bypass"]
         if not (isinstance(byp, bool) or

@@ -25,6 +25,11 @@ SMAPS=${SMAPS:-1}; SMAPS_MS=${SMAPS_MS:-500}; SMAPS_N=${SMAPS_N:-24}
 SMAPS2=${SMAPS2:-0}; SMAPS2_MS=${SMAPS2_MS:-5}
 SMAPS2_TAIL_MS=${SMAPS2_TAIL_MS:-1000,3000}; SMAPS2_STOP_S=${SMAPS2_STOP_S:-4}
 EXTRA_SNAP=${EXTRA_SNAP:-0}; EXTRA_SNAP_MS=${EXTRA_SNAP_MS:-5000,10000,15000,20000}; EXTRA_SNAP_PID=""
+# 后台窗：首帧锚点 + BACKGROUND_AFTER_S 按 HOME，保持 BACKGROUND_HOLD_S。
+# 0 = 不切后台（默认，保持旧行为）
+BG_AFTER_S=${BACKGROUND_AFTER_S:-0}
+BG_HOLD_S=${BACKGROUND_HOLD_S:-20}
+ANCHOR_T0=""
 PREPARE_ONLY=${PREPARE_ONLY:-0}; SKIP_PREP=${SKIP_PREP:-0}
 STATE_FILE=${STATE_FILE:-/tmp/opencode/expf_prepare_state_${SERIAL:-unknown}.env}
 MIN_ORDER=${MIN_ORDER:-2}
@@ -94,6 +99,16 @@ OUT=$ROOTDIR/results/coldstart_$(date +%Y%m%d_%H%M%S).csv
 echo "round,ts,launch_state,total_ms,wait_ms,displayed_ms" > "$OUT"
 
 log(){ echo "[coldstart $(date +%H:%M:%S)] $*" | tee -a "$ROOTDIR/logs/coldstart.log"; }
+
+# ---------- 以首帧锚点为原点的绝对偏移等待 ----------
+# 目的：前台等待/切后台/收尾都按"首帧 + N 秒"排，前面 adb 调用的耗时不累积到相位上。
+mark_anchor(){ ANCHOR_T0=$(date +%s.%N); }
+sleep_to_anchor(){
+  local off=${1:-0} d
+  if [ -z "${ANCHOR_T0:-}" ]; then sleep "$off"; return 0; fi
+  d=$(awk -v a="$ANCHOR_T0" -v o="$off" -v n="$(date +%s.%N)" 'BEGIN{d=a+o-n; if(d<0)d=0; printf "%.3f",d}')
+  sleep "$d"
+}
 
 # ---------- 轮间降温 (纯 bash): 轮询各温区, 全部降到阈值以下或超时为止 ----------
 # 温区: zone0=BIG核, zone2=中核, zone25=电池; 阈值来自 config (毫摄氏度)
@@ -435,18 +450,29 @@ snap_vmstat(){
   adbx shell "su -c 'grep -A70 \"zone   Normal\" /proc/zoneinfo'" > "$ROOTDIR/results/$1/zoneinfo_$2.txt" 2>/dev/null
   # deferred_split 队列快照（需要内核带 deferred_split_stats debugfs；没有则空文件）
   adbx shell "su -c 'cat /sys/kernel/debug/deferred_split_stats 2>/dev/null'" > "$ROOTDIR/results/$1/deferred_split_stats_$2.txt" 2>/dev/null
+  # per-app memcg（cgroup v2 memory.current + memory.stat 全文）与 swap 活动：
+  # 用来判断后台 trim 掉的是匿名页还是文件页，以及是否发生过换页（zram/swap）。
+  adbx shell "su -c 'sh /data/local/tmp/snap_scene.sh $APP_PKG'" > "$ROOTDIR/results/$1/memcg_$2.txt" 2>/dev/null
 }
 
 # ---------- 部署 perfetto 配置并后台启动 (必须在 am start 之前!) ----------
 # 原因: 冷启动窗口从 am start (甚至 zygote fork) 就开始, 若等 pid poll 找到
 # tgid 再启动, 最初 1-3s 的 mmap_lock 活动会落在 trace 覆盖之外 (实测账不平).
 start_perfetto(){
+  # duration 默认 15s；切后台时自动延长到“冷启动 + 后台窗 + 余量”，避免 trace 在后台窗中途截断
+  local dur_ms=${PERFETTO_DURATION_MS:-0}
+  if [ "$dur_ms" -le 0 ] 2>/dev/null; then
+    dur_ms=15000
+    if [ "${BG_AFTER_S:-0}" -gt 0 ] 2>/dev/null; then
+      dur_ms=$(( (BG_AFTER_S + BG_HOLD_S + 8) * 1000 ))
+    fi
+  fi
   # 1) 生成配置 (占位符替换包名) 并推到设备 traced 可读位置
-  sed "s#__APP_PKG__#$APP_PKG#g" "$ROOTDIR/perfetto_round.cfg.txt" \
+  sed -e "s#__APP_PKG__#$APP_PKG#g" -e "s#^duration_ms:.*#duration_ms: $dur_ms#" "$ROOTDIR/perfetto_round.cfg.txt" \
     | adbx shell "su -c 'cat > /data/misc/perfetto-configs/p.cfg; chmod 644 /data/misc/perfetto-configs/p.cfg'" >/dev/null 2>&1
-  # 2) 后台启动采集 (duration 15s, write_into_file)
+  # 2) 后台启动采集 (write_into_file)
   adbx shell "perfetto --txt --background -c /data/misc/perfetto-configs/p.cfg -o /data/misc/perfetto-traces/$1.pftrace" >/dev/null 2>&1
-  log "perfetto started ($1) - BEFORE am start, covers full cold start"
+  log "perfetto started ($1, duration=${dur_ms}ms) - BEFORE am start, covers full cold start"
 }
 
 # ---------- smaps 采样：am start 之前起，轮询 pid，进程出现后按间隔 dump VMA ----------
@@ -564,6 +590,10 @@ stop_pgl(){
 # ============================================================
 # 主循环
 # ============================================================
+# 场景快照脚本（memcg + swap）设备端只需部署一次
+adbx push "$ROOTDIR/snap_scene.sh" /data/local/tmp/snap_scene.sh >/dev/null 2>&1
+adbx shell "su -c 'chmod 755 /data/local/tmp/snap_scene.sh'" >/dev/null 2>&1
+
 for i in $(seq 1 "$N"); do
   RID=$(date +%Y%m%d_%H%M%S)
   log "==== round $i (rid=$RID) ===="
@@ -667,20 +697,54 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
   fi
 
   # 首帧锚点：smaps v2 会在这里 dump 完整 VMA，并按 tail-ms 自己补 +1s/+3s 锚点
+  mark_anchor
   anchor_smaps2 "$RID"
   start_extra_snap "$RID"
 
   # Displayed 时刻的系统级快照：与首帧+5s 的 after 分开，回答"匿名页是首帧时就有，还是之后长出来"
   snap_vmstat "$RID" displayed
 
+  # -- Step 10.5: 可选前台→后台窗（BACKGROUND_AFTER_S>0）
+  #    时序固定：首帧锚点 +N 秒按 HOME，保持 M 秒；切换前后各留一个系统级快照。
+  if [ "${BG_AFTER_S:-0}" -gt 0 ] 2>/dev/null; then
+    sleep_to_anchor "$BG_AFTER_S"
+    snap_vmstat "$RID" bg_pre
+    adbx shell "input keyevent KEYCODE_HOME" >/dev/null 2>&1
+    _bg_actual=$(awk -v a="$ANCHOR_T0" -v n="$(date +%s.%N)" 'BEGIN{printf "%.1f", n-a}')
+    log "background: HOME sent at first-frame +${BG_AFTER_S}s (actual +${_bg_actual}s, hold ${BG_HOLD_S}s)"
+    sleep 1
+    snap_vmstat "$RID" bg_post
+    sleep_to_anchor $((BG_AFTER_S + BG_HOLD_S))
+    snap_vmstat "$RID" bg_end
+    # 后台期被 lmkd 杀掉的证据（进程不在就是有效数据，不是失败）
+    _BG_PID=$(adbx shell "pidof $APP_PKG || true" 2>/dev/null | tr -d '\r' | awk '{print $1}')
+    if [ -z "$_BG_PID" ]; then
+      log "WARNING: $APP_PKG gone after background window (lmkd killed it)"
+    else
+      log "background: $APP_PKG still alive pid=$_BG_PID"
+    fi
+  fi
+
   # -- Step 11: 等冷启动后段 (首帧后的加载高峰也在分析窗内), 然后收尾采集
   if [ "${SMAPS2:-0}" = "1" ]; then
-    sleep "${SMAPS2_STOP_S:-4}"
+    if [ "${BG_AFTER_S:-0}" -gt 0 ] 2>/dev/null; then
+      # 采样窗必须覆盖后台窗：stop 不早于“后台结束 +2s”，也不早于 SMAPS2_STOP_S
+      _bg_end=$((BG_AFTER_S + BG_HOLD_S))
+      _stop_s=${SMAPS2_STOP_S:-4}
+      [ "$_stop_s" -lt $((_bg_end + 2)) ] && _stop_s=$((_bg_end + 2))
+      sleep_to_anchor "$_stop_s"
+    else
+      sleep "${SMAPS2_STOP_S:-4}"
+    fi
     snap_vmstat "$RID" after
     stop_smaps2 "$RID"
     stop_extra_snap
   else
-    sleep "${DSTATE_FINISH_S:-5}"
+    if [ "${BG_AFTER_S:-0}" -gt 0 ] 2>/dev/null; then
+      sleep_to_anchor $((BG_AFTER_S + BG_HOLD_S + 2))
+    else
+      sleep "${DSTATE_FINISH_S:-5}"
+    fi
     snap_vmstat "$RID" after
     stop_smaps "$RID"
   fi

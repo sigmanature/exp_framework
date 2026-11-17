@@ -25,6 +25,8 @@ class FakeZram:
 
     def __call__(self, serial, cmd, timeout_s=30, check=False, **kwargs):
         self.cmds.append(cmd)
+        if cmd.startswith("test -e /dev/block/zram0"):
+            return "yes\n"
         if cmd == "cat /proc/swaps":
             return ("Filename Type Size Used Priority\n"
                     "/dev/block/zram0 partition 8388604 0 100\n"
@@ -112,6 +114,24 @@ class ZramApplyTest(unittest.TestCase):
 
     def test_reset_never_refuses_mismatch_without_touching_zram(self):
         self.cfg["reset"] = "never"
+        with self.assertRaises(zm.ZramError):
+            zm.apply("S", self.cfg)
+        self.assertFalse(any(c.startswith("swapoff ") for c in self.fake.cmds))
+
+    def test_disksize_zero_turns_swap_off_without_swapon(self):
+        self.cfg = {"device": "zram0", "disksize": 0, "reset": "always"}
+        state = zm.apply("S", self.cfg)
+        self.assertTrue(any(c.startswith("swapoff ") for c in self.fake.cmds))
+        self.assertTrue(any(c.startswith("echo 1 > /sys/block/zram0/reset")
+                            for c in self.fake.cmds))
+        self.assertFalse(any(c.startswith("mkswap ") for c in self.fake.cmds))
+        self.assertFalse(any(c.startswith("swapon ") for c in self.fake.cmds))
+        self.assertEqual(state["disksize"], "0")
+        self.assertFalse(state["swap_active"])
+        self.assertFalse(self.fake.active)
+
+    def test_disksize_zero_rejects_compression_settings(self):
+        self.cfg["disksize"] = 0
         with self.assertRaises(zm.ZramError):
             zm.apply("S", self.cfg)
         self.assertFalse(any(c.startswith("swapoff ") for c in self.fake.cmds))

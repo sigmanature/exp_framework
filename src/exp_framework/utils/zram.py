@@ -1,7 +1,7 @@
 """zram 生命周期：swapoff -> reset -> algorithm/bypass -> disksize -> mkswap -> swapon。
 
 zram 不是普通 sysctl 节点：改 disksize/算法/bypass 前必须是空设备，swap 必须先
-关掉，设置完还要重新 mkswap/swapon。本模块是唯一所有者；配置写在 config.zram。
+关掉，设置完还要重新 mkswap/swapon。配置写在 config.zram。
 """
 from __future__ import annotations
 
@@ -56,13 +56,20 @@ def _swap_active(serial: str, devpath: str) -> bool:
     return devpath in _sh(serial, "cat /proc/swaps")
 
 
+def _dev_node(serial: str, dev: str) -> str:
+    """设备节点路径：Android 是 /dev/block/zramN，Linux 主机是 /dev/zramN。"""
+    if _sh(serial, f"test -e /dev/block/{dev} && echo yes"):
+        return f"/dev/block/{dev}"
+    return f"/dev/{dev}"
+
+
 def _as_int(value: Any, name: str) -> int:
     try:
         n = int(str(value))
     except (TypeError, ValueError):
         raise ZramError(f"{name} 必须是整数，得到 {value!r}") from None
-    if n <= 0 and name == "disksize":
-        raise ZramError(f"{name} 必须 > 0，得到 {value!r}")
+    if n < 0 and name == "disksize":
+        raise ZramError(f"{name} 必须 >= 0（0=关闭 zram/swap），得到 {value!r}")
     return n
 
 
@@ -78,7 +85,7 @@ def inspect(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
     """只读：当前 zram 状态（check/日志用）。"""
     dev = str(cfg.get("device", "zram0"))
     zpath = f"/sys/block/{dev}"
-    devpath = f"/dev/block/{dev}"
+    devpath = _dev_node(serial, dev)
     return {
         "device": dev,
         "disksize": _read_size(serial, zpath),
@@ -99,7 +106,7 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
         raise ZramError(f"config.zram 必须是对象，得到 {cfg!r}")
     dev = str(cfg.get("device", "zram0"))
     zpath = f"/sys/block/{dev}"
-    devpath = f"/dev/block/{dev}"
+    devpath = _dev_node(serial, dev)
     want_size = _as_int(cfg.get("disksize"), "disksize")
     want_alg = cfg.get("comp_algorithm")
     if want_alg is not None:
@@ -120,6 +127,42 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
     print(f"[zram] {dev} before: disksize={cur_size} alg={cur_alg!r} "
           f"bypass={cur_byp!r} swap={'yes' if active else 'no'}",
           flush=True)
+
+    # disksize=0：关闭 zram/swap（不做 mkswap/swapon，也不需要算法/bypass）
+    if want_size == 0:
+        if want_alg is not None or want_byp is not None:
+            raise ZramError(
+                "disksize=0（关闭 zram）时不能同时设置 comp_algorithm / "
+                "multi_pages_bypass")
+        if mode == "never" and (active or cur_size != "0"):
+            raise ZramError(
+                "reset=never 但 zram 仍在使用（swap="
+                f"{'yes' if active else 'no'}, disksize={cur_size}），无法关闭")
+        did_reset = False
+        if active:
+            _sh(serial, f"swapoff {devpath}", timeout_s=180)
+            if _swap_active(serial, devpath):
+                raise ZramError(f"swapoff {devpath} 后仍出现在 /proc/swaps")
+        if cur_size != "0":
+            _sh(serial, "echo 1 > " + zpath + "/reset")
+            deadline = time.monotonic() + _RESET_WAIT_S
+            while time.monotonic() < deadline:
+                if _read_size(serial, zpath) == "0":
+                    break
+                time.sleep(_POLL_S)
+            else:
+                raise ZramError(f"reset 后 {zpath}/disksize 不为 0: "
+                                f"{_read_size(serial, zpath)!r}")
+            did_reset = True
+        state = inspect(serial, cfg)
+        if state["disksize"] != "0":
+            raise ZramError(
+                f"zram 关闭后 disksize 应为 0，实际 {state['disksize']!r}")
+        if state["swap_active"]:
+            raise ZramError(f"zram 关闭后 {devpath} 仍在 /proc/swaps")
+        print(f"[zram] {dev} after: disksize=0 swap=no (off, reset={did_reset})",
+              flush=True)
+        return {"reset": did_reset, **state}
 
     # 破坏性 reset 之前先做可行性检查，避免 swapoff 之后才发现算法/节点不可用。
     if want_alg is not None:
