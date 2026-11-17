@@ -76,9 +76,22 @@ stay=$(sh_ dumpsys power 2>/dev/null | tr -d '\r' | awk -F= '/mStayOn=/{print $2
 log "preset verified: wifi_on=0 brightness_mode=0 screen_off=600000 stay_on=true mobile_data=$(sh_ settings get global mobile_data | tr -d '\r')"
 
 left=$(non_home_recents)
-[ "$left" = "0" ] \
-  || { echo "boot restored $left non-home recent task(s); measured boot not clean" >&2; exit 3; }
-log "recents after boot: home only"
+if [ "$REBOOT" = "1" ]; then
+  # 正常情况应该只剩 home（pre-boot 的 clear + am write 会持久化）。
+  # 如果 boot 后又冒出 task，多半是系统自己拉起的：记录任务名、清掉继续，
+  # 但这轮标成 recents_after_boot>0，事后可以按 WARN 行筛掉。
+  if [ "$left" != "0" ]; then
+    tasks=$(sh_ "dumpsys activity recents" | tr -d '\r' | awk '/\* Recent #[0-9]+:/ && !/type=home/ {for (i = 1; i <= NF; i++) if ($i ~ /^A=/) print substr($i, index($i, ":") + 1)}' | tr '\n' ' ')
+    log "WARN recents_after_boot=$left tasks=[$tasks]"
+    sh_ am clear-recent-apps >/dev/null 2>&1
+    sh_ am write >/dev/null 2>&1
+    left=$(non_home_recents)
+    [ "$left" = "0" ] || { echo "recents still dirty after clear: $left non-home task(s)" >&2; exit 3; }
+  fi
+  log "recents after boot: home only"
+else
+  log "reboot=0, skip recents check (left=$left)"
+fi
 
 # 组状态必须由 boot arg 决定（vendor_boot bootconfig 的 thp_anon /
 # fs_disable_large_folio）。boot 完成后再写 sysfs 只影响新分配，不会拆掉
