@@ -1,0 +1,38 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "抓取进程 native allocator（scudo）的详细统计：dumpsys meminfo --logstats <pid> 触发目标进程调用 Debug.logAllocatorStats()，把 size class / region / quarantine 明细写到 logcat 的 scudo tag，再用 logcat -T 收这段时间的行，按进程落盘。",
+  "runs_on": "device",
+  "requires_root": true,
+  "entry": "scudo_sampler.sh",
+  "params": {
+    "names": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "system_server",
+        "com.android.systemui",
+        "surfaceflinger",
+        "zygote64"
+      ],
+      "description": "进程名列表（pidof 的名字），每个进程取第一个 pid"
+    },
+    "delay_s": {
+      "type": "integer",
+      "default": 0,
+      "description": "启动后先等多少秒再抓；要落在采样窗末尾就把 hold_s 前一点的值填进来"
+    },
+    "samples": {
+      "type": "integer",
+      "default": 1,
+      "description": "抓取次数；每次每个进程一份 scudo_<name>_<n>.log"
+    },
+    "interval_s": {
+      "type": "integer",
+      "default": 0,
+      "description": "多次抓取之间的间隔秒数"
+    }
+  }
+}
