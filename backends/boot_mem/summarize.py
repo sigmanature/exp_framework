@@ -141,7 +141,7 @@ def main():
 
     lines = [f"# {os.path.basename(run_dir.rstrip('/'))}", ""]
     lines.append(f"- 轮数：{len(rounds)}")
-    lines.append(f"- 稳态窗：采样器启动后前 {WINDOW_S}s（smaps_vma 抓取在窗口之外）")
+    lines.append(f"- 稳态窗：采样器启动后前 {WINDOW_S}s（procmem 的 VMA 抓取在窗口之外）")
     out = [r for r in rounds if "outlier" not in r]
     for label, group in (("全部轮", rounds), ("剔除离群后", out)):
         if not group:
