@@ -453,6 +453,9 @@ snap_vmstat(){
   # per-app memcg（cgroup v2 memory.current + memory.stat 全文）与 swap 活动：
   # 用来判断后台 trim 掉的是匿名页还是文件页，以及是否发生过换页（zram/swap）。
   adbx shell "su -c 'sh /data/local/tmp/snap_scene.sh $APP_PKG'" > "$ROOTDIR/results/$1/memcg_$2.txt" 2>/dev/null
+  # 回收活动与压力：判断“settle 后回收是否稳定”，以及后台文件页下降里内核回收占多少
+  adbx shell "su -c 'grep -E \"^(pgscan|pgsteal|allocstall|workingset_refault|pswp|nr_free_pages|nr_file_pages)\" /proc/vmstat'" > "$ROOTDIR/results/$1/vmscan_$2.txt" 2>/dev/null
+  adbx shell "su -c 'cat /proc/pressure/memory'" > "$ROOTDIR/results/$1/psi_mem_$2.txt" 2>/dev/null
 }
 
 # ---------- 部署 perfetto 配置并后台启动 (必须在 am start 之前!) ----------
