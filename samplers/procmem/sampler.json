@@ -1,7 +1,7 @@
 {
   "$schema": "../manifest.schema.json",
   "schema": 1,
-  "description": "按进程名采样系统关键进程的 /proc/<pid>/smaps_rollup（Rss/Pss/Pss_Anon/Pss_File/SwapPss），用于开机内存与系统进程常驻分析。",
+  "description": "按进程名采样系统关键进程的 /proc/<pid>/smaps_rollup（Rss/Pss/Pss_Anon/Pss_File/Pss_Shmem/SwapPss），并可选在指定时刻各读一次 /proc/<pid>/smaps，按 VMA 名聚合（scudo/native 拆解）。",
   "runs_on": "device",
   "requires_root": true,
   "entry": "proc_mem_sampler.sh",
@@ -33,6 +33,11 @@
       "type": "integer",
       "default": 0,
       "description": "最多采样轮数；0=不限"
+    },
+    "vma_at_ms": {
+      "type": "integer",
+      "default": 0,
+      "description": "启动后第多少毫秒做一次 VMA 拆解（0=不做）；窗口末尾用就填 hold_s 前一点的毫秒数，例如 hold 130s 填 120000"
     }
   }
 }

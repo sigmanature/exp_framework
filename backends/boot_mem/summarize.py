@@ -82,8 +82,8 @@ def round_stats(rd):
             d["ds_mapped"] = int(slow[-1]["mapped"]) * 4 / 1024
             d["ds_retained"] = int(slow[-1]["retained"]) * 4 / 1024
 
-    for f in glob.glob(rd + "/smaps_vma/smaps_*.tsv"):
-        proc = os.path.basename(f)[len("smaps_"):-len(".tsv")]
+    for f in glob.glob(rd + "/procmem/vma_*.tsv"):
+        proc = os.path.basename(f)[len("vma_"):-len(".tsv")]
         for row in read_csv(f):
             name = row.get("name", "")
             if "scudo" not in name and "malloc" not in name:
