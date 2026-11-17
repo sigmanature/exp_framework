@@ -38,6 +38,11 @@
       "type": "integer",
       "default": 1000,
       "description": "触发后等多少毫秒再读 logcat，让 app 的 scudo 行落盘；想密集采样就调小（如 300）"
+    },
+    "wait_pid_s": {
+      "type": "integer",
+      "default": 0,
+      "description": "先等目标进程出现再开始采样（最多等 N 秒）；密集采样时用它避免 samples 被启动前的空转吃掉"
     }
   }
 }

@@ -17,6 +17,7 @@ DELAY_S=0
 SAMPLES=1
 INTERVAL_S=0
 FLUSH_MS=1000
+WAIT_PID_S=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --names) NAMES="$2"; shift 2;;
@@ -24,13 +25,26 @@ while [ $# -gt 0 ]; do
     --samples) SAMPLES="$2"; shift 2;;
     --interval_s) INTERVAL_S="$2"; shift 2;;
     --flush_ms) FLUSH_MS="$2"; shift 2;;
+    --wait_pid_s) WAIT_PID_S="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
 
 OUT="${EXPF_OUT:-/data/local/tmp/scudo_out}"
 mkdir -p "$OUT" || exit 1
-echo "names=$NAMES delay_s=$DELAY_S samples=$SAMPLES interval_s=$INTERVAL_S flush_ms=$FLUSH_MS" > "$OUT/meta.txt"
+echo "names=$NAMES delay_s=$DELAY_S samples=$SAMPLES interval_s=$INTERVAL_S flush_ms=$FLUSH_MS wait_pid_s=$WAIT_PID_S" > "$OUT/meta.txt"
+
+# 等目标进程出现再开始计数：否则 am start 之前的空转会把 samples 预算吃掉，
+# 密集采样就覆盖不到启动后的前几十秒。
+if [ "${WAIT_PID_S:-0}" -gt 0 ] 2>/dev/null; then
+  first=$(echo "$NAMES" | tr ',' ' ' | awk '{print $1}')
+  i=0
+  while [ "$i" -lt "$WAIT_PID_S" ]; do
+    pidof -s "$first" >/dev/null 2>&1 && break
+    sleep 1
+    i=$((i + 1))
+  done
+fi
 
 sleep "$DELAY_S"
 
