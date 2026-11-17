@@ -1,7 +1,7 @@
 {
   "$schema": "../manifest.schema.json",
   "schema": 1,
-  "description": "/proc/meminfo 周期采样（MemFree/MemAvailable/Cached/AnonPages/SwapFree 等）",
+  "description": "/proc/meminfo 周期采样：默认存整个文件的全部字段（不筛选），需要收窄时才写 keys。",
   "requires_root": false,
   "source": {
     "read": "/proc/meminfo",
@@ -18,26 +18,14 @@
       "items": {
         "type": "string"
       },
-      "default": [
-        "MemTotal",
-        "MemFree",
-        "MemAvailable",
-        "Cached",
-        "AnonPages",
-        "SwapTotal",
-        "SwapFree",
-        "Shmem",
-        "SReclaimable",
-        "SUnreclaim"
-      ],
-      "description": "meminfo 字段名（不含冒号）。写了就整表替换默认表"
+      "description": "可选：只采这些字段（整表替换）。不写 = 存 /proc/meminfo 的全部字段，这才是默认行为"
     },
     "extra_keys": {
       "type": "array",
       "items": {
         "type": "string"
       },
-      "description": "在默认 keys（或用户写的 keys）基础上追加字段，去重；只想多采一两项用它"
+      "description": "可选：在默认（全部字段）或用户写的 keys 基础上追加字段"
     }
   }
 }

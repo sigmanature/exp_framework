@@ -323,16 +323,38 @@ def stop_cycle_probes(serial: str, out_dir: Path, cycle_cfg: Dict[str, Any],
             continue
         raw_text = _adb(serial, f"cat {probe_dir(serial)}/raw/{p['name']}.log 2>/dev/null",
                         timeout_s=30)
+        # 原始样本与过滤后的样本都留档：CSV 只保留声明列，事后再想换指标/看全量
+        # 时不必重跑实验。不允许出现“只存过滤后数据”的采样源。
         if p["name"] == "vmstat":
-            # 原始 /proc/vmstat 全文（带 TS 分隔）与按声明 keys 过滤后的文本都留档：
-            # CSV 只保留声明列，事后再想换指标/看全量时不必重跑实验。
             (out_dir / "vmstat_raw.txt").write_text(raw_text, encoding="utf-8")
             (out_dir / "vmstat_filtered.txt").write_text(
                 filter_vmstat_text(raw_text, p.get("keys") or []), encoding="utf-8")
+        else:
+            keys = list(p.get("keys") or [])
+            (out_dir / f"{p['name']}_raw.txt").write_text(raw_text, encoding="utf-8")
+            (out_dir / f"{p['name']}_filtered.txt").write_text(
+                raw_text if not keys else filter_kv_text(raw_text, keys), encoding="utf-8")
         n = _parse_raw_to_csv(raw_text, p, out_dir / p["out"], warnings)
         result[p["name"]] = n
     _adb(serial, f"rm -f {_stop_file(serial)} {_pid_file(serial)}")
     return result
+
+
+def filter_kv_text(raw_text: str, keys: Sequence[str]) -> str:
+    """按 keys 过滤 kv 类原始采样文本（`Key: value` 行），保留 TS 分隔行。
+
+    keys 为空 = 未声明过滤，原样返回。
+    """
+    keep = set(keys)
+    out = []
+    for line in raw_text.splitlines():
+        if line.startswith("TS ") or not line.strip():
+            out.append(line)
+            continue
+        name = line.split(":", 1)[0].strip()
+        if name in keep:
+            out.append(line)
+    return "\n".join(out) + "\n"
 
 
 def filter_vmstat_text(raw_text: str, keys: Sequence[str]) -> str:
