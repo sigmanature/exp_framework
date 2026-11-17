@@ -236,15 +236,16 @@ class BuiltinRegistryTest(unittest.TestCase):
 
     def test_start_order_by_order_key(self):
         names = self.names()
-        head = ["tasktime", "trace", "simpleperf", "lock_stat",
+        head = ["tasktime", "trace", "simpleperf", "deferred_split", "procmem",
+                "scudo", "smaps", "zcap_capture", "lock_stat",
                 "vmstat_snapshot", "power"]
         self.assertEqual(names[:len(head)], head)
         self.assertEqual(names[-2:], ["cycle_sample", "logcat"])
         sources = set(names[len(head):-2])
         self.assertEqual(sources, {
             "buddyinfo", "counters", "cpufreq", "drop_caches", "fragmem",
-            "migref", "pagetypeinfo", "patch_hits", "patch_hits_end",
-            "thermal", "vmstat"})
+            "meminfo", "migref", "pagetypeinfo", "patch_hits", "patch_hits_end",
+            "swapin_split", "thermal", "vmstat", "zram_mp"})
 
     def test_external_tools_start_before_any_baseline_snapshot(self):
         order = self.names()
@@ -261,16 +262,17 @@ class BuiltinRegistryTest(unittest.TestCase):
                 self.assertLess(order.index(cls.name), order.index("cycle_sample"))
                 self.assertGreater(order.index(cls.name), order.index("power"))
 
-    def test_simpleperf_is_the_only_soft_start_builtin(self):
+    def test_soft_start_builtins_are_the_external_probes(self):
         soft = [c.name for c in ordered_samplers() if not c.required]
-        self.assertEqual(soft, ["simpleperf"])
+        self.assertEqual(soft, ["simpleperf", "deferred_split", "procmem",
+                                "scudo", "smaps", "zcap_capture"])
 
     def test_only_source_packages_are_periodic(self):
         periodic = {c.name for c in ordered_samplers() if c.periodic}
         self.assertEqual(periodic, {
             "buddyinfo", "counters", "cpufreq", "drop_caches", "fragmem",
-            "migref", "pagetypeinfo", "patch_hits", "patch_hits_end",
-            "thermal", "vmstat"})
+            "meminfo", "migref", "pagetypeinfo", "patch_hits", "patch_hits_end",
+            "swapin_split", "thermal", "vmstat", "zram_mp"})
 
     def test_no_package_failed_to_load(self):
         from exp_framework.experiment.samplers import packaged
