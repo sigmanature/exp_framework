@@ -21,27 +21,11 @@ sh_() { adb -s "$SERIAL" shell "$@"; }
 
 [ -n "$SERIAL" ] || { echo "EXPF_SERIAL is empty" >&2; exit 2; }
 
-# 最近任务里除 launcher home 之外还有几个 task
-non_home_recents() {
-  sh_ "dumpsys activity recents" 2>/dev/null | tr -d '\r' |
-    awk '/\* Recent #[0-9]+:/ { n++; if ($0 !~ /type=home/) bad++ } END { print bad + 0 }'
-}
-
 boot_ok() {
   [ "$(sh_ getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]
 }
 
 if [ "$REBOOT" = "1" ]; then
-  if boot_ok; then
-    sh_ am clear-recent-apps >/dev/null 2>&1
-    w=$(sh_ am write 2>/dev/null | tr -d '\r')
-    left=$(non_home_recents)
-    [ "$left" = "0" ] || { echo "pre-boot recents still has $left non-home task(s)" >&2; exit 3; }
-    log "pre-boot recents cleared ($w)"
-  else
-    log "device not booted yet, skip pre-boot recents clear"
-  fi
-
   log "reboot $SERIAL"
   adb -s "$SERIAL" reboot >/dev/null 2>&1 || { echo "adb reboot failed" >&2; exit 2; }
   adb -s "$SERIAL" wait-for-device >/dev/null 2>&1 || { echo "wait-for-device failed" >&2; exit 2; }
@@ -75,23 +59,19 @@ stay=$(sh_ dumpsys power 2>/dev/null | tr -d '\r' | awk -F= '/mStayOn=/{print $2
 # 文档的开机内存前置也只要求关 WiFi。
 log "preset verified: wifi_on=0 brightness_mode=0 screen_off=600000 stay_on=true mobile_data=$(sh_ settings get global mobile_data | tr -d '\r')"
 
-left=$(non_home_recents)
-if [ "$REBOOT" = "1" ]; then
-  # 正常情况应该只剩 home（pre-boot 的 clear + am write 会持久化）。
-  # 如果 boot 后又冒出 task，多半是系统自己拉起的：记录任务名、清掉继续，
-  # 但这轮标成 recents_after_boot>0，事后可以按 WARN 行筛掉。
-  if [ "$left" != "0" ]; then
-    tasks=$(sh_ "dumpsys activity recents" | tr -d '\r' | awk '/\* Recent #[0-9]+:/ && !/type=home/ {for (i = 1; i <= NF; i++) if ($i ~ /^A=/) print substr($i, index($i, ":") + 1)}' | tr '\n' ' ')
-    log "WARN recents_after_boot=$left tasks=[$tasks]"
-    sh_ am clear-recent-apps >/dev/null 2>&1
-    sh_ am write >/dev/null 2>&1
-    left=$(non_home_recents)
-    [ "$left" = "0" ] || { echo "recents still dirty after clear: $left non-home task(s)" >&2; exit 3; }
-  fi
-  log "recents after boot: home only"
-else
-  log "reboot=0, skip recents check (left=$left)"
-fi
+# 不清最近任务：am clear-recent-apps 本身会引入波动（领导意见），
+# 这里只记录 boot 之后的 recents（总数 / 非 home 数 / 包名），事后按轮核对。
+recents=$(sh_ "dumpsys activity recents" 2>/dev/null | tr -d '\r' | awk '
+  /\* Recent #[0-9]+:/ {
+    n++
+    if ($0 ~ /type=home/) next
+    bad++
+    for (i = 1; i <= NF; i++) if ($i ~ /^A=/) {
+      s = $i; sub(/^A=[0-9]+:/, "", s); sub(/}$/, "", s); names = names s " "
+    }
+  }
+  END { printf "total=%d non_home=%d names=[%s]", n + 0, bad + 0, names }')
+log "recents after boot: $recents"
 
 # 组状态必须由 boot arg 决定（vendor_boot bootconfig 的 thp_anon /
 # fs_disable_large_folio）。boot 完成后再写 sysfs 只影响新分配，不会拆掉
