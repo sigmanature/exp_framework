@@ -33,6 +33,11 @@
       "type": "integer",
       "default": 0,
       "description": "多次抓取之间的间隔秒数"
+    },
+    "flush_ms": {
+      "type": "integer",
+      "default": 1000,
+      "description": "触发后等多少毫秒再读 logcat，让 app 的 scudo 行落盘；想密集采样就调小（如 300）"
     }
   }
 }

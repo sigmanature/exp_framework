@@ -16,19 +16,21 @@ NAMES="system_server,com.android.systemui"
 DELAY_S=0
 SAMPLES=1
 INTERVAL_S=0
+FLUSH_MS=1000
 while [ $# -gt 0 ]; do
   case "$1" in
     --names) NAMES="$2"; shift 2;;
     --delay_s) DELAY_S="$2"; shift 2;;
     --samples) SAMPLES="$2"; shift 2;;
     --interval_s) INTERVAL_S="$2"; shift 2;;
+    --flush_ms) FLUSH_MS="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
 
 OUT="${EXPF_OUT:-/data/local/tmp/scudo_out}"
 mkdir -p "$OUT" || exit 1
-echo "names=$NAMES delay_s=$DELAY_S samples=$SAMPLES interval_s=$INTERVAL_S" > "$OUT/meta.txt"
+echo "names=$NAMES delay_s=$DELAY_S samples=$SAMPLES interval_s=$INTERVAL_S flush_ms=$FLUSH_MS" > "$OUT/meta.txt"
 
 sleep "$DELAY_S"
 
@@ -43,7 +45,9 @@ while [ "$n" -lt "$SAMPLES" ]; do
     fi
     t0=$(date '+%m-%d %H:%M:%S.000')
     timeout 10 dumpsys meminfo --logstats "$pid" >/dev/null 2>&1
-    sleep 1
+    if [ "${FLUSH_MS:-1000}" -gt 0 ] 2>/dev/null; then
+      usleep $((FLUSH_MS * 1000)) 2>/dev/null || sleep 1
+    fi
     log=$(logcat -d -s scudo -T "$t0" 2>/dev/null)
     if [ -z "$log" ]; then
       echo "# no scudo lines: pid=$pid name=$name (native process, or logAllocatorStats unavailable)" \
