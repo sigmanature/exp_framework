@@ -1,0 +1,20 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "zram0 的 /sys/block/zram0/mm_stat 周期采样：压缩前后大小、zsmalloc 物理页、同页/大页计数。字段顺序按本内核 mm_stat_show 的实际顺序（mem_used_total 在 mem_limit 之前），不是 mainline 文档的顺序。",
+  "runs_on": "device",
+  "requires_root": true,
+  "entry": "zram_mm_sampler.sh",
+  "params": {
+    "interval_ms": {
+      "type": "integer",
+      "default": 1000,
+      "description": "采样间隔（毫秒）"
+    },
+    "max_samples": {
+      "type": "integer",
+      "default": 0,
+      "description": "最多采样轮数；0=一直采到被停止"
+    }
+  }
+}
