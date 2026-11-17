@@ -1,0 +1,26 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "在指定时刻对若干进程各读一次 /proc/<pid>/smaps，按 VMA 名聚合 Size/Rss/Pss（[anon:scudo:primary] / [anon:scudo:secondary] / [anon:scudo:primary_reserve] / [anon:libc_malloc] 等）。不调用 dumpsys、不触发目标进程的任何代码，代价只有一次内核页表遍历。",
+  "runs_on": "device",
+  "requires_root": true,
+  "entry": "smaps_vma_sampler.sh",
+  "params": {
+    "names": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "system_server",
+        "com.android.systemui"
+      ],
+      "description": "进程名列表（pidof 的名字），每个进程取第一个 pid；不存在的进程记进 missing.txt"
+    },
+    "delay_s": {
+      "type": "integer",
+      "default": 0,
+      "description": "启动后等多少秒再读；要落在采样窗之外就把 hold_s 留出余量（例如 hold_s=130、delay_s=120）"
+    }
+  }
+}
