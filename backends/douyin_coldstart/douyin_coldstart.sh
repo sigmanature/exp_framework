@@ -19,11 +19,6 @@ set -u
 
 ROOTDIR=$(cd "$(dirname "$0")" && pwd)
 source "$ROOTDIR/config.env"
-GROUP=${GROUP:-}       # 16k | 4k | 空=不动
-STRIP_DR=${STRIP_DR:-}; STRIP_KSWAPD=${STRIP_KSWAPD:-}; EEXIST_SKIP=${EEXIST_SKIP:-}; RETRY_MIN=${RETRY_MIN:-}; FADVISE_ORDER2=${FADVISE_ORDER2:-1}
-SMAPS=${SMAPS:-1}; SMAPS_MS=${SMAPS_MS:-500}; SMAPS_N=${SMAPS_N:-24}
-SMAPS2=${SMAPS2:-0}; SMAPS2_MS=${SMAPS2_MS:-5}
-SMAPS2_TAIL_MS=${SMAPS2_TAIL_MS:-1000,3000}; SMAPS2_STOP_S=${SMAPS2_STOP_S:-4}
 EXTRA_SNAP=${EXTRA_SNAP:-0}; EXTRA_SNAP_MS=${EXTRA_SNAP_MS:-5000,10000,15000,20000}; EXTRA_SNAP_PID=""
 # 后台窗：首帧锚点 + BACKGROUND_AFTER_S 按 HOME，保持 BACKGROUND_HOLD_S。
 # 0 = 不切后台（默认，保持旧行为）
@@ -32,7 +27,6 @@ BG_HOLD_S=${BACKGROUND_HOLD_S:-20}
 ANCHOR_T0=""
 PREPARE_ONLY=${PREPARE_ONLY:-0}; SKIP_PREP=${SKIP_PREP:-0}
 STATE_FILE=${STATE_FILE:-/tmp/opencode/expf_prepare_state_${SERIAL:-unknown}.env}
-MIN_ORDER=${MIN_ORDER:-2}
 LOCK_PCT=${LOCK_PCT:-0}  # 0=脚本默认(cpuinfo_max)，50/75/100=global_freq_lock
 QUALITY_CHECK=${QUALITY_CHECK:-1}  # 0=跳过页面冷检查（system app 的 odex 可能被 system_server 长期映射）
 SERIAL=${SERIAL:-}
@@ -164,44 +158,6 @@ lock_cpufreq(){
     local cur=$(adbx shell "su -c 'cat $base/scaling_cur_freq'" 2>/dev/null | tr -d '\r')
     log "cpu$c locked: cur=$cur kHz"
   done
-}
-
-# ---------- 应用 4K/16K 组设置（重启后、settle 前） ----------
-apply_group(){
-  [ -z "${GROUP:-}" ] && return 0
-  case "$GROUP" in
-    16k) FS=0; MTHP=always;;
-    4k)  FS=1; MTHP=never;;
-    *) log "ERROR: unknown GROUP=$GROUP"; return 1;;
-  esac
-  adbx shell "su -c 'echo $FS > /sys/module/kernel/parameters/fs_disable_large_folio'" >/dev/null 2>&1
-  # readahead min_order（sysfs，重启恢复默认，每轮重写）
-  if [ -n "${MIN_ORDER:-}" ]; then
-    adbx shell "su -c 'echo $MIN_ORDER > /sys/kernel/mm/readahead/min_order'" >/dev/null 2>&1
-  fi
-  if [ -n "${FADVISE_ORDER2:-}" ]; then
-    adbx shell "su -c 'echo $FADVISE_ORDER2 > /sys/module/kernel/parameters/readahead_fadvise_order2'" >/dev/null 2>&1
-  fi
-  # readahead 优化（模块参数，重启会丢，所以每轮在这里重写）
-  for kv in strip_dr:${STRIP_DR:-} strip_kswapd:${STRIP_KSWAPD:-} eexist_skip:${EEXIST_SKIP:-} retry_min:${RETRY_MIN:-}; do
-    node=${kv%%:*}; val=${kv#*:}
-    [ -z "$val" ] && continue
-    adbx shell "su -c 'echo $val > /sys/module/kernel/parameters/readahead_$node'" >/dev/null 2>&1
-  done
-  adbx shell "su -c 'echo $MTHP > /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'" >/dev/null 2>&1
-  local got_fs got_mthp
-  got_fs=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/fs_disable_large_folio'" 2>/dev/null | tr -d '\r')
-  got_mthp=$(adbx shell "su -c 'cat /sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled'" 2>/dev/null | tr -d '\r')
-  local got_dr got_ee got_rm
-  got_dr=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/readahead_strip_dr'" 2>/dev/null | tr -d '\r')
-  got_ks=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/readahead_strip_kswapd'" 2>/dev/null | tr -d '\r')
-  got_ee=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/readahead_eexist_skip'" 2>/dev/null | tr -d '\r')
-  got_rm=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/readahead_retry_min'" 2>/dev/null | tr -d '\r')
-  local got_mo
-  got_mo=$(adbx shell "su -c 'cat /sys/kernel/mm/readahead/min_order 2>/dev/null'" 2>/dev/null | tr -d '\r')
-  local got_fa
-  got_fa=$(adbx shell "su -c 'cat /sys/module/kernel/parameters/readahead_fadvise_order2 2>/dev/null'" 2>/dev/null | tr -d '\r')
-  log "GROUP=$GROUP fs_disable_large_folio=$got_fs mthp16k=$got_mthp min_order=$got_mo strip_dr=$got_dr strip_kswapd=$got_ks eexist_skip=$got_ee retry_min=$got_rm fadvise_order2=$got_fa"
 }
 
 # ---------- 可选：用 global_freq_lock 按百分比锁频 ----------
@@ -361,7 +317,6 @@ reboot_and_prep(){
     fi
     log "resolved APP_ENTRY=$APP_ENTRY"
   fi
-  apply_group || exit 1
   # ---- 解析代码路径（质量门禁用 vmtouch；必须在 drop 之前，避免 pm path 自己回填 cache） ----
   if [ -z "$APP_CODE" ]; then
     APP_CODE=$(adbx shell "pm path $APP_PKG" 2>/dev/null | tr -d '\r' \
@@ -479,53 +434,6 @@ start_perfetto(){
   # 2) 后台启动采集 (write_into_file)
   adbx shell "perfetto --txt --background -c /data/misc/perfetto-configs/p.cfg -o /data/misc/perfetto-traces/$1.pftrace" >/dev/null 2>&1
   log "perfetto started ($1, duration=${dur_ms}ms) - BEFORE am start, covers full cold start"
-}
-
-# ---------- smaps 采样：am start 之前起，轮询 pid，进程出现后按间隔 dump VMA ----------
-start_smaps(){
-  [ "${SMAPS:-0}" = "1" ] || return 0
-  adbx push "$ROOTDIR/smaps_dump.sh" /data/local/tmp/smaps_dump.sh >/dev/null 2>&1
-  adbx shell "su -c 'chmod 755 /data/local/tmp/smaps_dump.sh'" >/dev/null 2>&1
-  adbx shell "su -c 'rm -rf /data/local/tmp/smaps_$1'" >/dev/null 2>&1
-  adbx shell "su -c 'EXPF_OUT=/data/local/tmp/smaps_$1 setsid sh /data/local/tmp/smaps_dump.sh --pkg $APP_PKG --interval_ms ${SMAPS_MS:-500} --max_files ${SMAPS_N:-24} >/data/local/tmp/smaps_$1.log 2>&1 &'" >/dev/null 2>&1
-  log "smaps started ($1, interval=${SMAPS_MS:-500}ms, max=${SMAPS_N:-24})"
-}
-
-stop_smaps(){
-  [ "${SMAPS:-0}" = "1" ] || return 0
-  adbx shell "su -c 'pkill -INT -f smaps_dump.sh'" >/dev/null 2>&1
-  sleep 1
-  mkdir -p "$ROOTDIR/results/$1/smaps"
-  adbx pull "/data/local/tmp/smaps_$1" "$ROOTDIR/results/$1/smaps" >/dev/null 2>&1 \
-    && log "smaps pulled ($1)" || log "smaps pull FAILED"
-  adbx shell "su -c 'rm -rf /data/local/tmp/smaps_$1'" >/dev/null 2>&1
-}
-
-# ---------- smaps v2：5ms status 时间线 + 锚点 full smaps ----------
-start_smaps2(){
-  [ "${SMAPS2:-0}" = "1" ] || return 0
-  adbx push "$ROOTDIR/smaps_sampler" /data/local/tmp/smaps_sampler >/dev/null 2>&1
-  adbx shell "su -c 'chmod 755 /data/local/tmp/smaps_sampler'" >/dev/null 2>&1
-  adbx shell "su -c 'rm -rf /data/local/tmp/smaps2_$1 /data/local/tmp/smaps2_$1.anchor /data/local/tmp/smaps2_$1.stop'" >/dev/null 2>&1
-  adbx shell "su -c 'setsid /data/local/tmp/smaps_sampler --pkg $APP_PKG --out /data/local/tmp/smaps2_$1 --anchor /data/local/tmp/smaps2_$1.anchor --stop /data/local/tmp/smaps2_$1.stop --interval-ms ${SMAPS2_MS:-5} --duration-s 90 --tail-ms ${SMAPS2_TAIL_MS:-1000,3000} > /data/local/tmp/smaps2_$1.log 2>&1 &'" >/dev/null 2>&1
-  for k in $(seq 1 100); do adbx shell "su -c 'test -f /data/local/tmp/smaps2_$1/started'" >/dev/null 2>&1 && break; sleep 0.1; done
-  log "smaps2 started ($1, interval=${SMAPS2_MS:-5}ms, tail=${SMAPS2_TAIL_MS:-1000,3000})"
-}
-
-anchor_smaps2(){
-  [ "${SMAPS2:-0}" = "1" ] || return 0
-  adbx shell "su -c 'touch /data/local/tmp/smaps2_$1.anchor'" >/dev/null 2>&1
-  log "smaps2 first-frame anchor ($1)"
-}
-
-stop_smaps2(){
-  [ "${SMAPS2:-0}" = "1" ] || return 0
-  adbx shell "su -c 'touch /data/local/tmp/smaps2_$1.stop'" >/dev/null 2>&1
-  for k in $(seq 1 400); do adbx shell "su -c 'test -f /data/local/tmp/smaps2_$1/done'" >/dev/null 2>&1 && break; sleep 0.05; done
-  mkdir -p "$ROOTDIR/results/$1/smaps2"
-  adbx pull "/data/local/tmp/smaps2_$1" "$ROOTDIR/results/$1/smaps2" >/dev/null 2>&1 \
-    && log "smaps2 pulled ($1)" || log "smaps2 pull FAILED"
-  adbx shell "su -c 'rm -rf /data/local/tmp/smaps2_$1 /data/local/tmp/smaps2_$1.anchor /data/local/tmp/smaps2_$1.stop'" >/dev/null 2>&1
 }
 
 # ---------- 调试用：首帧后抓 mm_probe 快照（app present PTE vs 文件 page cache） ----------
@@ -658,7 +566,6 @@ for i in $(seq 1 "$N"); do
   #    mlat:     BPF 抓主线程 mmap_lock 获取窗口, 8s, 设备端落盘
   snap_vmstat "$RID" before
   start_perfetto "$RID"
-  if [ "${SMAPS2:-0}" = "1" ]; then start_smaps2 "$RID"; else start_smaps "$RID"; fi
   start_mlat "$RID"
   start_pgl "$RID"
 
@@ -705,9 +612,8 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
     log "WARNING: no Displayed line for $APP_PKG within ${DISP_WAIT_S:-60}s"
   fi
 
-  # 首帧锚点：smaps v2 会在这里 dump 完整 VMA，并按 tail-ms 自己补 +1s/+3s 锚点
+  # 首帧锚点：后续所有相位按“首帧 + N 秒”排；VMA dump 由框架 smaps 采样器负责
   mark_anchor
-  anchor_smaps2 "$RID"
   start_extra_snap "$RID"
 
   # Displayed 时刻的系统级快照：与首帧+5s 的 after 分开，回答"匿名页是首帧时就有，还是之后长出来"
@@ -734,29 +640,15 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
     fi
   fi
 
-  # -- Step 11: 等冷启动后段 (首帧后的加载高峰也在分析窗内), 然后收尾采集
-  if [ "${SMAPS2:-0}" = "1" ]; then
-    if [ "${BG_AFTER_S:-0}" -gt 0 ] 2>/dev/null; then
-      # 采样窗必须覆盖后台窗：stop 不早于“后台结束 +2s”，也不早于 SMAPS2_STOP_S
-      _bg_end=$((BG_AFTER_S + BG_HOLD_S))
-      _stop_s=${SMAPS2_STOP_S:-4}
-      [ "$_stop_s" -lt $((_bg_end + 2)) ] && _stop_s=$((_bg_end + 2))
-      sleep_to_anchor "$_stop_s"
-    else
-      sleep "${SMAPS2_STOP_S:-4}"
-    fi
-    snap_vmstat "$RID" after
-    stop_smaps2 "$RID"
-    stop_extra_snap
+  # -- Step 11: 等场景结束（后台窗或固定收尾），然后收尾采集
+  #    VMA 级 smaps 交给框架的 smaps 采样器，这里不再自己 dump。
+  if [ "${BG_AFTER_S:-0}" -gt 0 ] 2>/dev/null; then
+    sleep_to_anchor $((BG_AFTER_S + BG_HOLD_S + 2))
   else
-    if [ "${BG_AFTER_S:-0}" -gt 0 ] 2>/dev/null; then
-      sleep_to_anchor $((BG_AFTER_S + BG_HOLD_S + 2))
-    else
-      sleep "${DSTATE_FINISH_S:-5}"
-    fi
-    snap_vmstat "$RID" after
-    stop_smaps "$RID"
+    sleep "${DSTATE_FINISH_S:-5}"
   fi
+  snap_vmstat "$RID" after
+  stop_extra_snap
   stop_pgl "$RID"
 
   # -- Step 12: 停 perfetto (先 flush 再杀, 保数据完整), 拉 trace

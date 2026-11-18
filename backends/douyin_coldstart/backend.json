@@ -5,15 +5,6 @@
   "runs_on": "host",
   "entry": "run.sh",
   "params": {
-    "group": {
-      "type": "string",
-      "enum": [
-        "16k",
-        "4k"
-      ],
-      "default": "16k",
-      "description": "16k=fs_disable_large_folio0+mthp always；4k=fs_disable_large_folio1+mthp never"
-    },
     "app_pkg": {
       "type": "string",
       "default": "com.ss.android.ugc.aweme.lite",
@@ -39,36 +30,6 @@
       "default": "0,1,2,3,4,5,6",
       "description": "脚本 governor 锁频的核列表"
     },
-    "strip_dr": {
-      "type": "integer",
-      "default": 1,
-      "description": "readahead_strip_dr（1=开）"
-    },
-    "eexist_skip": {
-      "type": "integer",
-      "default": 1,
-      "description": "readahead_eexist_skip（1=开）"
-    },
-    "retry_min": {
-      "type": "integer",
-      "default": 1,
-      "description": "readahead_retry_min（1=开）"
-    },
-    "min_order": {
-      "type": "integer",
-      "default": 2,
-      "description": "readahead min_order（/sys/kernel/mm/readahead/min_order；16K 需要 2）"
-    },
-    "strip_kswapd": {
-      "type": "integer",
-      "default": 1,
-      "description": "readahead_strip_kswapd（高阶文件 folio 不唤醒 kswapd）"
-    },
-    "fadvise_order2": {
-      "type": "integer",
-      "default": 1,
-      "description": "readahead_fadvise_order2：1=fadvise/read 走 page_cache_ra_order（可出高阶 folio），0=原 unbounded 路径"
-    },
     "pglife": {
       "type": "integer",
       "default": 1,
@@ -83,30 +44,6 @@
       "type": "integer",
       "default": 1,
       "description": "1=锁频（governor=performance 且 max/min=cpuinfo_max）；0=完全不锁频，用系统默认调频（观察自然波动时用）"
-    },
-    "smaps2": {
-      "type": "integer",
-      "enum": [
-        0,
-        1
-      ],
-      "default": 0,
-      "description": "1=用 smaps_sampler（5ms status 时间线 + 锚点 full smaps：spawn/首帧/+1s/+3s）；0=旧 smaps_dump.sh"
-    },
-    "smaps2_ms": {
-      "type": "integer",
-      "default": 5,
-      "description": "smaps2 的 status 采样周期（毫秒）"
-    },
-    "smaps2_tail_ms": {
-      "type": "string",
-      "default": "1000,3000",
-      "description": "首帧锚点之后追加 full smaps 的偏移（毫秒，逗号分隔）"
-    },
-    "smaps2_stop_s": {
-      "type": "integer",
-      "default": 4,
-      "description": "首帧之后等待多少秒再停止 smaps2（必须覆盖 tail-ms 的最大值）"
     },
     "extra_snap": {
       "type": "integer",

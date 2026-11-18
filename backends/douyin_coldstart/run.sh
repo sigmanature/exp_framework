@@ -11,24 +11,13 @@ SRC=/mnt/hdd/douyin-mmap-coldstart/scripts
 OUT="${EXPF_OUT:-/tmp/douyin_backend_out}"
 SERIAL="${EXPF_SERIAL:-}"
 
-GROUP=16k
 APP_PKG=com.ss.android.ugc.aweme.lite
 SETTLE=45
 LOCK_PCT=75
 LOCK_CPU=1
-STRIP_DR=1
-STRIP_KSWAPD=1
-EEXIST_SKIP=1
-RETRY_MIN=1
-MIN_ORDER=2
-FADVISE_ORDER2=1
 PGLIFE=1
 PGL_DUR=60
 PGL_READY_POLLS=200
-SMAPS2=0
-SMAPS2_MS=5
-SMAPS2_TAIL_MS=1000,3000
-SMAPS2_STOP_S=4
 QUALITY_CHECK=1
 BACKGROUND_AFTER_S=0
 BACKGROUND_HOLD_S=20
@@ -39,23 +28,12 @@ CPU_LIST=0,1,2,3,4,5,6
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --group) GROUP="$2"; shift 2;;
     --app_pkg) APP_PKG="$2"; shift 2;;
     --settle_s) SETTLE="$2"; shift 2;;
     --lock_pct) LOCK_PCT="$2"; shift 2;;
     --lock_cpu) LOCK_CPU="$2"; shift 2;;
-    --strip_dr) STRIP_DR="$2"; shift 2;;
-    --strip_kswapd) STRIP_KSWAPD="$2"; shift 2;;
-    --eexist_skip) EEXIST_SKIP="$2"; shift 2;;
-    --retry_min) RETRY_MIN="$2"; shift 2;;
-    --min_order) MIN_ORDER="$2"; shift 2;;
-    --fadvise_order2) FADVISE_ORDER2="$2"; shift 2;;
     --pglife) PGLIFE="$2"; shift 2;;
     --pgl_dur) PGL_DUR="$2"; shift 2;;
-    --smaps2) SMAPS2="$2"; shift 2;;
-    --smaps2_ms) SMAPS2_MS="$2"; shift 2;;
-    --smaps2_tail_ms) SMAPS2_TAIL_MS="$2"; shift 2;;
-    --smaps2_stop_s) SMAPS2_STOP_S="$2"; shift 2;;
     --quality_check) QUALITY_CHECK="$2"; shift 2;;
     --background_after_s) BACKGROUND_AFTER_S="$2"; shift 2;;
     --background_hold_s) BACKGROUND_HOLD_S="$2"; shift 2;;
@@ -92,16 +70,8 @@ cp "$PKG/douyin_coldstart.sh" "$WORK/"
 cp "$PKG/perfetto_round.cfg.txt" "$WORK/"
 cp "$PKG/mlat_start.sh" "$WORK/"
 cp "$PKG/pgl_start.sh" "$WORK/"
-cp "$PKG/smaps_dump.sh" "$WORK/"
 cp "$PKG/snap_scene.sh" "$WORK/"
 [ -f "$PKG/mm_probe" ] && cp "$PKG/mm_probe" "$WORK/"
-if [ "$SMAPS2" = "1" ]; then
-  if [ ! -x "$PKG/smaps_sampler" ]; then
-    echo "[douyin_coldstart] building smaps_sampler ..."
-    bash "$PKG/build_smaps_sampler.sh" || { echo "build smaps_sampler failed" >&2; exit 2; }
-  fi
-  cp "$PKG/smaps_sampler" "$WORK/"
-fi
 if [ -x "$SRC/mmaplock_latency" ]; then
   ln -sf "$SRC/mmaplock_latency" "$WORK/mmaplock_latency"
 else
@@ -137,22 +107,11 @@ COOLDOWN_MAX_S=300
 COOL_BIG_C=50
 COOL_MID_C=55
 DELETE_ACCOUNT=0
-GROUP=$GROUP
 LOCK_PCT=$LOCK_PCT
 LOCK_CPU=$LOCK_CPU
-STRIP_DR=$STRIP_DR
-STRIP_KSWAPD=$STRIP_KSWAPD
-EEXIST_SKIP=$EEXIST_SKIP
-RETRY_MIN=$RETRY_MIN
-MIN_ORDER=$MIN_ORDER
-FADVISE_ORDER2=$FADVISE_ORDER2
 PGLIFE=$PGLIFE
 PGL_DUR=$PGL_DUR
 PGL_READY_POLLS=$PGL_READY_POLLS
-SMAPS2=$SMAPS2
-SMAPS2_MS=$SMAPS2_MS
-SMAPS2_TAIL_MS=$SMAPS2_TAIL_MS
-SMAPS2_STOP_S=$SMAPS2_STOP_S
 QUALITY_CHECK=$QUALITY_CHECK
 BACKGROUND_AFTER_S=$BACKGROUND_AFTER_S
 BACKGROUND_HOLD_S=$BACKGROUND_HOLD_S
@@ -162,7 +121,7 @@ SKIP_PREP=1
 STATE_FILE=/tmp/opencode/expf_prepare_state_$SERIAL.env
 EOF
 
-echo "[douyin_coldstart] serial=$SERIAL group=$GROUP lock_pct=$LOCK_PCT settle=${SETTLE}s pglife=$PGLIFE smaps2=$SMAPS2 bg_after=${BACKGROUND_AFTER_S}s bg_hold=${BACKGROUND_HOLD_S}s"
+echo "[douyin_coldstart] serial=$SERIAL lock_pct=$LOCK_PCT settle=${SETTLE}s pglife=$PGLIFE bg_after=${BACKGROUND_AFTER_S}s bg_hold=${BACKGROUND_HOLD_S}s"
 cd "$WORK"
 bash douyin_coldstart.sh 1 2>&1 | tee "$OUT/run.log"
 rc=${PIPESTATUS[0]}
