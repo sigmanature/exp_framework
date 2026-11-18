@@ -34,6 +34,7 @@ PREPARE_ONLY=${PREPARE_ONLY:-0}; SKIP_PREP=${SKIP_PREP:-0}
 STATE_FILE=${STATE_FILE:-/tmp/opencode/expf_prepare_state_${SERIAL:-unknown}.env}
 MIN_ORDER=${MIN_ORDER:-2}
 LOCK_PCT=${LOCK_PCT:-0}  # 0=脚本默认(cpuinfo_max)，50/75/100=global_freq_lock
+QUALITY_CHECK=${QUALITY_CHECK:-1}  # 0=跳过页面冷检查（system app 的 odex 可能被 system_server 长期映射）
 SERIAL=${SERIAL:-}
 [ -n "$SERIAL" ] && A=" -s $SERIAL" || A=""
 
@@ -264,7 +265,9 @@ check_launch_quality(){
     _vmyes=$(adbx shell "su -c 'test -x $VMTOUCH && echo yes || echo no'" 2>/dev/null | tr -d '\r')
     [ "$_vmyes" = "yes" ] && HAVE_VMTOUCH=1
   fi
-  if [ "$HAVE_VMTOUCH" = "1" ] && [ -n "$APP_DIR" ]; then
+  if [ "${QUALITY_CHECK:-1}" != "1" ]; then
+    mode="skipped"
+  elif [ "$HAVE_VMTOUCH" = "1" ] && [ -n "$APP_DIR" ]; then
     mode="vmtouch"
     r_od=$(vm_resident_pages "$APP_DIR/oat/arm64/base.odex")
     r_vd=$(vm_resident_pages "$APP_DIR/oat/arm64/base.vdex")
@@ -599,6 +602,7 @@ adbx shell "su -c 'chmod 755 /data/local/tmp/snap_scene.sh'" >/dev/null 2>&1
 
 for i in $(seq 1 "$N"); do
   RID=$(date +%Y%m%d_%H%M%S)
+  adbx shell "su -c 'rm -f /data/local/tmp/expf_app.pid'" >/dev/null 2>&1
   log "==== round $i (rid=$RID) ===="
 
   # -- Step 1: reboot + 环境准备。prepare.sh 已做过时用 SKIP_PREP 跳过 --
@@ -674,6 +678,8 @@ for i in $(seq 1 "$N"); do
     echo "$i,$(date +%s),pidna,," >> "$OUT"; continue
   fi
   log "$APP_PKG pid=$DYPID"
+  # 给设备端采样器（scudo）一个确定的主进程 pid，避免它们自己按名字等/猜
+  adbx shell "su -c 'echo $DYPID > /data/local/tmp/expf_app.pid'" >/dev/null 2>&1
 
   # -- Step 9: 等 am start -W 返回, 解析 LaunchState/TotalTime/WaitTime
   wait "$SEQ_PID" 2>/dev/null

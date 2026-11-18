@@ -127,6 +127,11 @@
       "type": "integer",
       "default": 20,
       "description": "按 HOME 之后保持后台的秒数；只在 background_after_s>0 时生效"
+    },
+    "quality_check": {
+      "type": "integer",
+      "default": 1,
+      "description": "1=启动前做页面冷检查（odex/vdex 常驻<=64页）；0=跳过该检查，只保留“启动前无残留进程”。system app 的 odex 可能被 system_server 长期映射，无法做到冷页，此时用它并记录为 warm start"
     }
   },
   "prepare": "prepare.sh"

@@ -43,6 +43,16 @@
       "type": "integer",
       "default": 0,
       "description": "先等目标进程出现再开始采样（最多等 N 秒）；密集采样时用它避免 samples 被启动前的空转吃掉"
+    },
+    "poll_ms": {
+      "type": "integer",
+      "default": 50,
+      "description": "wait_pid 的轮询粒度（毫秒）；默认 50，和框架 device_targets 的 POLL_S 一致"
+    },
+    "pidfile": {
+      "type": "string",
+      "default": "",
+      "description": "可选：backend 写好的目标 pid 文件（如 /data/local/tmp/expf_app.pid）；有则优先用它，避免同名进程歧义"
     }
   }
 }
