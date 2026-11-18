@@ -60,7 +60,8 @@ def make_exec_sampler(m: mf.Manifest) -> Type[Sampler]:
             argv = self.argv()
             print(f"[{serial}] {m.name}: 启动 {m.runs_on}:{m.entry.name} {' '.join(argv)}",
                   file=sys.stderr)
-            self.handle = exec_proc.start(m.runs_on, serial, m.name, m.entry, argv)
+            self.handle = exec_proc.start(m.runs_on, serial, m.name, m.entry, argv,
+                                       assets=m.assets)
             time.sleep(STARTUP_CHECK_S)
             if not exec_proc.is_alive(self.handle):
                 code = exec_proc.read_exit_code(self.handle)

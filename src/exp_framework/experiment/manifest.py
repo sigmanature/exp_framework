@@ -36,7 +36,7 @@ STAGES = ("start", "stop")
 _COMMON_KEYS = ("$schema", "schema", "description", "runs_on", "requires_root",
                 "requires_os", "params", "entry")
 _TOP_KEYS = {
-    "sampler": _COMMON_KEYS + ("source",),
+    "sampler": _COMMON_KEYS + ("source", "assets"),
     "backend": _COMMON_KEYS + ("prepare", "cleanup"),
 }
 _PARAM_KEYS = ("type", "default", "enum", "description", "items", "flag", "required")
@@ -65,6 +65,7 @@ class Manifest:
     params: Optional[Dict[str, Dict[str, Any]]]   # None = 未声明（透传）
     prepare: Optional[Path] = None
     cleanup: Optional[Path] = None
+    assets: List[Path] = field(default_factory=list)
     raw: Dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -350,6 +351,16 @@ def load_manifest(pkg_dir: Path, kind: str) -> Manifest:
     else:
         entry = _infer_entry(pkg, where)
 
+    assets: List[Path] = []
+    if "assets" in raw:
+        if kind != "sampler":
+            raise ManifestError(f"{where}: assets 只用于采样器")
+        val = raw["assets"]
+        if not (isinstance(val, list) and val
+                and all(isinstance(x, str) and x for x in val)):
+            raise ManifestError(f"{where}: assets 必须是非空字符串数组")
+        assets = [_resolve_in_dir(pkg, x, f"{where}: assets") for x in val]
+
     prepare = cleanup = None
     for key in ("prepare", "cleanup"):
         if kind == "backend" and key in raw:
@@ -361,7 +372,7 @@ def load_manifest(pkg_dir: Path, kind: str) -> Manifest:
     return Manifest(kind=kind, name=pkg.name, dir=pkg.resolve(),
                     description=description, runs_on=runs_on, entry=entry,
                     sources=sources, params=params, prepare=prepare,
-                    cleanup=cleanup, raw=raw)
+                    cleanup=cleanup, assets=assets, raw=raw)
 
 
 # ------------------------------------------------------------------ 发现

@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "description": "Perfetto trace（sched + atrace 全量）：起 perfetto 后台采集，停止时 flush 并把 trace 收进运行目录。时长/包名/缓冲大小可配。",
+  "runs_on": "device",
+  "requires_root": true,
+  "requires_os": ["android"],
+  "entry": "perfetto_sampler.sh",
+  "assets": ["perfetto_round.cfg.txt"],
+  "params": {
+    "app_pkg": {"type": "string", "default": "com.ss.android.ugc.aweme.lite",
+                "description": "atrace_apps 过滤的包名（冷启动观测的 app）"},
+    "duration_ms": {"type": "integer", "default": 60000,
+                    "description": "trace 时长（毫秒）；要覆盖整个场景窗，建议 >= 前台+后台+余量"},
+    "buffer_kb": {"type": "integer", "default": 65536,
+                  "description": "主 buffer 大小（KB）"}
+  }
+}

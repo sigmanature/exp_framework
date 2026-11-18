@@ -30,16 +30,6 @@
       "default": "0,1,2,3,4,5,6",
       "description": "脚本 governor 锁频的核列表"
     },
-    "pglife": {
-      "type": "integer",
-      "default": 1,
-      "description": "1=每轮启动 pg_lifecycle 采集 alloc/free 与 madvise DONTNEED 归因（产物在 results/<RID>/pg_lifecycle/）；0=关闭"
-    },
-    "pgl_dur": {
-      "type": "integer",
-      "default": 60,
-      "description": "pg_lifecycle 最大运行秒数（正常由 stop 文件提前结束；这是兜底上限）"
-    },
     "lock_cpu": {
       "type": "integer",
       "default": 1,

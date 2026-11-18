@@ -142,7 +142,8 @@ def device_wrapper(pidfile: str, logfile: str, exitfile: str, entry_name: str,
 
 
 def start(runs_on: str, serial: str, name: str, entry: Path,
-          argv: Sequence[str], env: Optional[Mapping[str, str]] = None) -> ProcHandle:
+          argv: Sequence[str], env: Optional[Mapping[str, str]] = None,
+          assets: Sequence[Path] = ()) -> ProcHandle:
     """后台启动 entry：host 起本地子进程，device 推送后经 adb 用 setsid 拉起。
 
     host 另起 daemon 线程，等进程退出后把退出码写入 exit_code 文件。
@@ -202,6 +203,15 @@ def start(runs_on: str, serial: str, name: str, entry: Path,
     transport.shell_root(
         serial, f"chmod 755 {q(workdir + '/' + entry.name)}",
         timeout_s=30, check=False)
+    for asset in assets:
+        asset = Path(asset)
+        pushed = transport.push(serial, asset, f"{workdir}/{asset.name}",
+                                timeout_s=180)
+        if pushed.returncode != 0:
+            raise RuntimeError(f"push asset 失败 {asset.name}: {pushed.stderr.strip()}")
+        transport.shell_root(
+            serial, f"chmod 755 {q(workdir + '/' + asset.name)}",
+            timeout_s=30, check=False)
     pidfile = f"{workdir}/pid"
     logfile = f"{workdir}/stdout.log"
     exitfile = f"{workdir}/exit_code"

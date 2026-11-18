@@ -6,10 +6,9 @@
 #   reboot(含 A/B 镜像交错 fastboot flash) → boot 等待 → 关大核(可选)
 #   → governor=performance + 锁频到 max (标准内核接口, 无模块依赖)
 #   → 解锁 → killall → drop cache
-#   → perfetto 启动 (am start 之前, 覆盖完整冷启动窗)
-#   → mmaplock_latency 启动 (setsid 设备端落盘, 与 perfetto 同窗)
+#   → 采样器（perfetto/mlat/pgl 等）由框架在 prepare 之后启动
 #   → am start 冷启动目标应用
-#   → 等 Displayed 首帧 → 收尾 (pull trace/mlat) → CSV 记录
+#   → 等 Displayed 首帧 → 场景时序 → CSV 记录
 #   → 轮间降温 (纯 bash 温度轮询, 无外部依赖) → 删应用账号(防自启) → 下一轮
 #
 # 用法: SERIAL=xxx bash douyin_coldstart.sh [轮数]
@@ -338,17 +337,6 @@ reboot_and_prep(){
     log "LOCK_CPU=0: skip lock_cpufreq (natural frequency scaling)"
   fi
   lock_freq_pct || exit 1
-  # ---- push 本轮要用的工具 (mlat BPF 采集器 + 设备端 wrapper) ----
-  adbx push "$ROOTDIR/mmaplock_latency" /data/local/tmp/mmaplock_latency >/dev/null 2>&1
-  adbx shell "su -c 'chmod 755 /data/local/tmp/mmaplock_latency'"
-  adbx push "$ROOTDIR/mlat_start.sh" /data/local/tmp/mlat_start.sh >/dev/null 2>&1
-  adbx shell "su -c 'chmod 755 /data/local/tmp/mlat_start.sh'"
-  # ---- pg_lifecycle: 分配/释放 + madvise DONTNEED 归因采集器 ----
-  if [ "${PGLIFE:-0}" = "1" ]; then
-    adbx push "$ROOTDIR/pg_lifecycle" /data/local/tmp/pg_lifecycle >/dev/null 2>&1
-    adbx push "$ROOTDIR/pgl_start.sh" /data/local/tmp/pgl_start.sh >/dev/null 2>&1
-    adbx shell "su -c 'chmod 755 /data/local/tmp/pg_lifecycle /data/local/tmp/pgl_start.sh'" >/dev/null 2>&1
-  fi
   # ---- gate 自启检查（硬门禁）: 先 force-stop，避免自启动进程把 odex/vdex 留在 cache ----
   # 不用 am kill-all + pkill: 它们不设置 stopped 标志，应用会在 drop_caches 期间重启，
   # 把刚 drop 掉的页重新读回来，使本轮变成半温启动（eexist 高、inserted 低）。
@@ -416,26 +404,6 @@ snap_vmstat(){
   adbx shell "su -c 'cat /proc/pressure/memory'" > "$ROOTDIR/results/$1/psi_mem_$2.txt" 2>/dev/null
 }
 
-# ---------- 部署 perfetto 配置并后台启动 (必须在 am start 之前!) ----------
-# 原因: 冷启动窗口从 am start (甚至 zygote fork) 就开始, 若等 pid poll 找到
-# tgid 再启动, 最初 1-3s 的 mmap_lock 活动会落在 trace 覆盖之外 (实测账不平).
-start_perfetto(){
-  # duration 默认 15s；切后台时自动延长到“冷启动 + 后台窗 + 余量”，避免 trace 在后台窗中途截断
-  local dur_ms=${PERFETTO_DURATION_MS:-0}
-  if [ "$dur_ms" -le 0 ] 2>/dev/null; then
-    dur_ms=15000
-    if [ "${BG_AFTER_S:-0}" -gt 0 ] 2>/dev/null; then
-      dur_ms=$(( (BG_AFTER_S + BG_HOLD_S + 8) * 1000 ))
-    fi
-  fi
-  # 1) 生成配置 (占位符替换包名) 并推到设备 traced 可读位置
-  sed -e "s#__APP_PKG__#$APP_PKG#g" -e "s#^duration_ms:.*#duration_ms: $dur_ms#" "$ROOTDIR/perfetto_round.cfg.txt" \
-    | adbx shell "su -c 'cat > /data/misc/perfetto-configs/p.cfg; chmod 644 /data/misc/perfetto-configs/p.cfg'" >/dev/null 2>&1
-  # 2) 后台启动采集 (write_into_file)
-  adbx shell "perfetto --txt --background -c /data/misc/perfetto-configs/p.cfg -o /data/misc/perfetto-traces/$1.pftrace" >/dev/null 2>&1
-  log "perfetto started ($1, duration=${dur_ms}ms) - BEFORE am start, covers full cold start"
-}
-
 # ---------- 调试用：首帧后抓 mm_probe 快照（app present PTE vs 文件 page cache） ----------
 start_extra_snap(){
   [ "${EXTRA_SNAP:-0}" = "1" ] || return 0
@@ -463,42 +431,6 @@ stop_extra_snap(){
   wait "$EXTRA_SNAP_PID" 2>/dev/null
   EXTRA_SNAP_PID=""
   log "extra snap done"
-}
-
-# ---------- 启动 mlat (设备端 setsid 脱离会话, -o 落盘设备文件) ----------
-# 必须设备端 setsid: adb-stdout 重定向和 su+nohup& 在 perfetto 高负载下都不可靠
-start_mlat(){
-  adbx shell "rm -f /data/local/tmp/mlat_$1.txt" >/dev/null 2>&1
-  adbx shell "su -c '/data/local/tmp/mlat_start.sh $1 ${MLAT_S:-8} ${MLAT_T_US:-100}'" >/dev/null 2>&1
-  log "mmaplock_latency started ($1, ${MLAT_S:-8}s, >=${MLAT_T_US:-100}us)"
-}
-
-# ---------- pg_lifecycle：分配/free + madvise DONTNEED 归因 ----------
-# 必须在 am start 之前起，并且等 ready 文件出现（attach 完成后才会有），
-# 否则冷启动最早的分配会漏掉。停止用 stop 文件，避免固定 -d 的竞态。
-start_pgl(){
-  [ "${PGLIFE:-0}" = "1" ] || return 0
-  adbx shell "su -c 'rm -rf /data/local/tmp/pgl_$1 /data/local/tmp/pgl_$1.ready /data/local/tmp/pgl_$1.stop'" >/dev/null 2>&1
-  adbx shell "su -c '/data/local/tmp/pgl_start.sh $1 ${PGL_DUR:-60}'" >/dev/null 2>&1
-  if adbx shell "su -c 'i=0; while [ \$i -lt ${PGL_READY_POLLS:-200} ]; do [ -f /data/local/tmp/pgl_$1.ready ] && exit 0; sleep 0.1; i=\$((i+1)); done; exit 1'" >/dev/null 2>&1; then
-    log "pg_lifecycle ready ($1) - before am start"
-  else
-    log "WARNING: pg_lifecycle ready file not seen within ${PGL_READY_POLLS:-200} polls; continuing"
-  fi
-}
-
-stop_pgl(){
-  [ "${PGLIFE:-0}" = "1" ] || return 0
-  adbx shell "su -c 'touch /data/local/tmp/pgl_$1.stop'" >/dev/null 2>&1
-  adbx shell "su -c 'i=0; while [ \$i -lt 200 ]; do [ -f /data/local/tmp/pgl_$1/madvise_dontneed.csv ] && exit 0; sleep 0.1; i=\$((i+1)); done; exit 1'" >/dev/null 2>&1
-  adbx pull "/data/local/tmp/pgl_$1" "$ROOTDIR/results/$1/" >/dev/null 2>&1
-  if [ -d "$ROOTDIR/results/$1/pgl_$1" ]; then
-    mv "$ROOTDIR/results/$1/pgl_$1" "$ROOTDIR/results/$1/pg_lifecycle"
-    log "pg_lifecycle pulled ($1)"
-  else
-    log "pg_lifecycle pull FAILED ($1)"
-  fi
-  adbx shell "su -c 'rm -rf /data/local/tmp/pgl_$1 /data/local/tmp/pgl_$1.ready /data/local/tmp/pgl_$1.stop'" >/dev/null 2>&1
 }
 
 # ============================================================
@@ -562,12 +494,8 @@ for i in $(seq 1 "$N"); do
   log "round $i temps: BIG=$((TBIG / 1000))C"
 
   # -- Step 6: 启动双源采集 (都必须在 am start 之前!)
-  #    perfetto: sched 全事件+atrace, 15s 覆盖完整冷启动窗
-  #    mlat:     BPF 抓主线程 mmap_lock 获取窗口, 8s, 设备端落盘
+  #    trace/perfetto/mlat/pgl 等由框架采样器负责，后端只做场景编排
   snap_vmstat "$RID" before
-  start_perfetto "$RID"
-  start_mlat "$RID"
-  start_pgl "$RID"
 
   # -- Step 7: 冷启动目标应用 (am start -W 等到返回, 含 LaunchState/TotalTime)
   adbx shell "am start -W -n $APP_ENTRY" > "$ROOTDIR/logs/coldstart_$i.txt" 2>&1 &
@@ -649,24 +577,6 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
   fi
   snap_vmstat "$RID" after
   stop_extra_snap
-  stop_pgl "$RID"
-
-  # -- Step 12: 停 perfetto (先 flush 再杀, 保数据完整), 拉 trace
-  adbx shell "perfetto --flush -c /data/misc/perfetto-configs/p.cfg" >/dev/null 2>&1 || true
-  sleep 2
-  adbx shell "su -c 'pkill -f perfetto'" >/dev/null 2>&1
-  sleep 2
-  mkdir -p "$ROOTDIR/results/$RID"
-  adbx pull "/data/misc/perfetto-traces/$RID.pftrace" "$ROOTDIR/results/$RID/trace.pftrace" >/dev/null 2>&1 \
-    && log "perfetto trace pulled ($RID)" || log "perfetto pull FAILED"
-
-  # -- Step 13: mlat 已自动退出 (-d8s), 拉槽位文件 + 摘要
-  sleep 2
-  adbx pull "/data/local/tmp/mlat_$RID.txt" "$ROOTDIR/results/$RID/mmaplock_latency.txt" >/dev/null 2>&1 \
-    && log "mmaplock_latency pulled ($RID)" || log "mlat pull FAILED"
-  adbx shell "rm -f /data/local/tmp/mlat_$RID.txt" >/dev/null 2>&1
-  grep -E "READ|WRITE|slots dumped" "$ROOTDIR/results/$RID/mmaplock_latency.txt" 2>/dev/null \
-    | while IFS= read -r ln; do log "  mlat: $ln"; done
 
   # -- Step 14: 存本轮 Displayed 行 (排查哪个 app 拉起过)
   adbx logcat -d -v time 2>/dev/null | grep "Displayed" | tail -30 > "$ROOTDIR/results/$RID/logcat_displayed.txt" || true

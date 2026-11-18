@@ -1,13 +1,12 @@
 #!/bin/bash
 # douyin_coldstart 后端入口（host 侧）：把 douyin_coldstart.sh 包装成 expf 后端。
 # 约定：
-#   - 脚本自己负责 reboot / 锁频 / drop_caches / perfetto / mmaplock_latency
+#   - 脚本自己负责 reboot / 锁频 / drop_caches / 场景时序
 #   - expf 只给 serial、轮次和参数；precondition.restart 必须为 false
 # 参数由 expf 按 --key value 传入；输出写到 $EXPF_OUT。
 set -u
 
 PKG="$(cd "$(dirname "$0")" && pwd)"
-SRC=/mnt/hdd/douyin-mmap-coldstart/scripts
 OUT="${EXPF_OUT:-/tmp/douyin_backend_out}"
 SERIAL="${EXPF_SERIAL:-}"
 
@@ -15,9 +14,6 @@ APP_PKG=com.ss.android.ugc.aweme.lite
 SETTLE=45
 LOCK_PCT=75
 LOCK_CPU=1
-PGLIFE=1
-PGL_DUR=60
-PGL_READY_POLLS=200
 QUALITY_CHECK=1
 BACKGROUND_AFTER_S=0
 BACKGROUND_HOLD_S=20
@@ -32,8 +28,6 @@ while [ $# -gt 0 ]; do
     --settle_s) SETTLE="$2"; shift 2;;
     --lock_pct) LOCK_PCT="$2"; shift 2;;
     --lock_cpu) LOCK_CPU="$2"; shift 2;;
-    --pglife) PGLIFE="$2"; shift 2;;
-    --pgl_dur) PGL_DUR="$2"; shift 2;;
     --quality_check) QUALITY_CHECK="$2"; shift 2;;
     --background_after_s) BACKGROUND_AFTER_S="$2"; shift 2;;
     --background_hold_s) BACKGROUND_HOLD_S="$2"; shift 2;;
@@ -67,26 +61,8 @@ rm -rf "$WORK"
 mkdir -p "$WORK/results" "$WORK/logs"
 
 cp "$PKG/douyin_coldstart.sh" "$WORK/"
-cp "$PKG/perfetto_round.cfg.txt" "$WORK/"
-cp "$PKG/mlat_start.sh" "$WORK/"
-cp "$PKG/pgl_start.sh" "$WORK/"
 cp "$PKG/snap_scene.sh" "$WORK/"
 [ -f "$PKG/mm_probe" ] && cp "$PKG/mm_probe" "$WORK/"
-if [ -x "$SRC/mmaplock_latency" ]; then
-  ln -sf "$SRC/mmaplock_latency" "$WORK/mmaplock_latency"
-else
-  echo "missing $SRC/mmaplock_latency" >&2
-  exit 2
-fi
-if [ "$PGLIFE" = "1" ]; then
-  if [ -x "$SRC/pg_lifecycle" ]; then
-    ln -sf "$SRC/pg_lifecycle" "$WORK/pg_lifecycle"
-  else
-    echo "missing $SRC/pg_lifecycle (or set --pglife 0)" >&2
-    exit 2
-  fi
-fi
-
 cat > "$WORK/config.env" <<EOF
 SERIAL=$SERIAL
 APP_PKG=$APP_PKG
@@ -100,8 +76,6 @@ OFFBIG_CPUS=7
 UNLOCK_SETTLE_S=$SETTLE
 DISP_WAIT_S=60
 DSTATE_FINISH_S=5
-MLAT_S=8
-MLAT_T_US=100
 ROUND_GAP_COOLDOWN=0
 COOLDOWN_MAX_S=300
 COOL_BIG_C=50
@@ -109,9 +83,6 @@ COOL_MID_C=55
 DELETE_ACCOUNT=0
 LOCK_PCT=$LOCK_PCT
 LOCK_CPU=$LOCK_CPU
-PGLIFE=$PGLIFE
-PGL_DUR=$PGL_DUR
-PGL_READY_POLLS=$PGL_READY_POLLS
 QUALITY_CHECK=$QUALITY_CHECK
 BACKGROUND_AFTER_S=$BACKGROUND_AFTER_S
 BACKGROUND_HOLD_S=$BACKGROUND_HOLD_S
@@ -121,7 +92,7 @@ SKIP_PREP=1
 STATE_FILE=/tmp/opencode/expf_prepare_state_$SERIAL.env
 EOF
 
-echo "[douyin_coldstart] serial=$SERIAL lock_pct=$LOCK_PCT settle=${SETTLE}s pglife=$PGLIFE bg_after=${BACKGROUND_AFTER_S}s bg_hold=${BACKGROUND_HOLD_S}s"
+echo "[douyin_coldstart] serial=$SERIAL lock_pct=$LOCK_PCT settle=${SETTLE}s bg_after=${BACKGROUND_AFTER_S}s bg_hold=${BACKGROUND_HOLD_S}s"
 cd "$WORK"
 bash douyin_coldstart.sh 1 2>&1 | tee "$OUT/run.log"
 rc=${PIPESTATUS[0]}

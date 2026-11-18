@@ -9,7 +9,6 @@ OUT="${EXPF_OUT:-/tmp/opencode/douyin_prepare}"
 WORK="$OUT/work"
 SERIAL="${EXPF_SERIAL:-}"
 STATE_FILE="/tmp/opencode/expf_prepare_state_${SERIAL}.env"
-SRC=/mnt/hdd/douyin-mmap-coldstart/scripts
 
 log() { echo "[douyin_coldstart.prepare $(date +%H:%M:%S)] $*"; }
 
@@ -18,26 +17,8 @@ log() { echo "[douyin_coldstart.prepare $(date +%H:%M:%S)] $*"; }
 rm -rf "$WORK"
 mkdir -p "$WORK"
 cp "$PKG/douyin_coldstart.sh" "$WORK/"
-cp "$PKG/perfetto_round.cfg.txt" "$WORK/"
-cp "$PKG/mlat_start.sh" "$WORK/"
-cp "$PKG/pgl_start.sh" "$WORK/"
 cp "$PKG/snap_scene.sh" "$WORK/"
 [ -f "$PKG/mm_probe" ] && cp "$PKG/mm_probe" "$WORK/"
-if [ -x "$SRC/mmaplock_latency" ]; then
-  ln -sf "$SRC/mmaplock_latency" "$WORK/mmaplock_latency"
-else
-  echo "missing $SRC/mmaplock_latency" >&2
-  exit 2
-fi
-if [ "${EXPF_BACKEND_PGLIFE:-1}" = "1" ]; then
-  if [ -x "$SRC/pg_lifecycle" ]; then
-    ln -sf "$SRC/pg_lifecycle" "$WORK/pg_lifecycle"
-  else
-    echo "missing $SRC/pg_lifecycle" >&2
-    exit 2
-  fi
-fi
-
 cat > "$WORK/config.env" <<EOF
 SERIAL=$SERIAL
 APP_PKG=${EXPF_BACKEND_APP_PKG:-com.eg.android.AlipayGphone}
@@ -51,8 +32,6 @@ OFFBIG_CPUS=7
 UNLOCK_SETTLE_S=${EXPF_BACKEND_SETTLE_S:-45}
 DISP_WAIT_S=60
 DSTATE_FINISH_S=5
-MLAT_S=8
-MLAT_T_US=100
 ROUND_GAP_COOLDOWN=0
 COOLDOWN_MAX_S=300
 COOL_BIG_C=50
@@ -60,9 +39,6 @@ COOL_MID_C=55
 DELETE_ACCOUNT=0
 LOCK_PCT=${EXPF_BACKEND_LOCK_PCT:-75}
 LOCK_CPU=${EXPF_BACKEND_LOCK_CPU:-1}
-PGLIFE=${EXPF_BACKEND_PGLIFE:-1}
-PGL_DUR=${EXPF_BACKEND_PGL_DUR:-60}
-PGL_READY_POLLS=200
 BACKGROUND_AFTER_S=${EXPF_BACKEND_BACKGROUND_AFTER_S:-0}
 BACKGROUND_HOLD_S=${EXPF_BACKEND_BACKGROUND_HOLD_S:-20}
 STATE_FILE=$STATE_FILE
