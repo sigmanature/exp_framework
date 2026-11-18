@@ -452,6 +452,10 @@ for i in $(seq 1 "$N"); do
     force_stop_all_thirds
     log "all-stop buffer ${ALL_STOP_BUFFER_S}s before launch"
     sleep "$ALL_STOP_BUFFER_S"
+    # 不重启模式下必须在启动前显式丢页缓存，否则只有进程是冷的、APK 页仍是热的。
+    # sync 先把脏页写回，echo 3 才会真正丢掉 clean pagecache。
+    adbx shell "su -c 'sync; echo 3 > /proc/sys/vm/drop_caches'" >/dev/null 2>&1
+    log "no-reboot: drop_caches done after all-stop buffer"
   fi
   # -- Step 4: 兜底杀目标应用 (确保本轮是冷进程启动)
   adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
