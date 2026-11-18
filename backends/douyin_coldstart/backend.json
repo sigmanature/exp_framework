@@ -49,6 +49,20 @@
       "type": "integer",
       "default": 1,
       "description": "1=启动前做页面冷检查（odex/vdex 常驻<=64页）；0=跳过该检查，只保留“启动前无残留进程”。system app 的 odex 可能被 system_server 长期映射，无法做到冷页，此时用它并记录为 warm start"
+    },
+    "prepare_mode": {
+      "type": "string",
+      "enum": [
+        "reboot",
+        "none"
+      ],
+      "default": "reboot",
+      "description": "reboot=prepare 阶段重启并 settle；none=不重启，只解析 APP_ENTRY/APP_DIR，设备状态由 run 阶段的全量 force-stop 控制"
+    },
+    "all_stop_buffer_s": {
+      "type": "integer",
+      "default": 0,
+      "description": "run 阶段 am start 之前 force-stop 全部三方后等待的秒数（0=不做）。用于不重启模式下压掉全量 force-stop 的瞬时尖峰"
     }
   },
   "prepare": "prepare.sh"

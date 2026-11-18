@@ -27,6 +27,7 @@ PREPARE_ONLY=${PREPARE_ONLY:-0}; SKIP_PREP=${SKIP_PREP:-0}
 STATE_FILE=${STATE_FILE:-/tmp/opencode/expf_prepare_state_${SERIAL:-unknown}.env}
 LOCK_PCT=${LOCK_PCT:-0}  # 0=脚本默认(cpuinfo_max)，50/75/100=global_freq_lock
 QUALITY_CHECK=${QUALITY_CHECK:-1}  # 0=跳过页面冷检查（system app 的 odex 可能被 system_server 长期映射）
+ALL_STOP_BUFFER_S=${ALL_STOP_BUFFER_S:-0}  # run 前 force-stop 全部三方后的缓冲秒数
 SERIAL=${SERIAL:-}
 [ -n "$SERIAL" ] && A=" -s $SERIAL" || A=""
 
@@ -446,6 +447,12 @@ for i in $(seq 1 "$N"); do
 
   # -- Step 3: 清 logcat 缓冲 (本轮 Displayed 行从干净缓冲里读)
   adbx logcat -c >/dev/null 2>&1
+  # -- Step 3.5: 全量 force-stop + 缓冲（不重启模式用它压掉瞬时尖峰）
+  if [ "${ALL_STOP_BUFFER_S:-0}" -gt 0 ] 2>/dev/null; then
+    force_stop_all_thirds
+    log "all-stop buffer ${ALL_STOP_BUFFER_S}s before launch"
+    sleep "$ALL_STOP_BUFFER_S"
+  fi
   # -- Step 4: 兜底杀目标应用 (确保本轮是冷进程启动)
   adbx shell "am force-stop $APP_PKG" >/dev/null 2>&1
   # -- Step 4.1: 采集启动前最后确认一次（防止 Step1 之后系统又把它拉起来）

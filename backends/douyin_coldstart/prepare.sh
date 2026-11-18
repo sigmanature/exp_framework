@@ -43,6 +43,22 @@ BACKGROUND_HOLD_S=${EXPF_BACKEND_BACKGROUND_HOLD_S:-20}
 STATE_FILE=$STATE_FILE
 EOF
 
+# prepare_mode=none：不重启，只解析目标 entry/dir 写状态，供 run 阶段使用
+if [ "${EXPF_BACKEND_PREPARE_MODE:-reboot}" = "none" ]; then
+  APKG=${EXPF_BACKEND_APP_PKG:-com.eg.android.AlipayGphone}
+  ENTRY=$(timeout 30 adb -s "$SERIAL" shell "cmd package resolve-activity --brief $APKG" 2>/dev/null | tail -1 | tr -d '\r')
+  APATH=$(timeout 30 adb -s "$SERIAL" shell "pm path $APKG" 2>/dev/null | tr -d '\r' | sed -n 's/^package://p' | grep 'base\.apk$' | head -1)
+  ADIR=${APATH%/base.apk}
+  mkdir -p "$(dirname "$STATE_FILE")"
+  {
+    echo "APP_ENTRY=$ENTRY"
+    echo "APP_CODE=$APATH"
+    echo "APP_DIR=$ADIR"
+  } > "$STATE_FILE"
+  log "prepare_mode=none: no reboot; entry=$ENTRY dir=$ADIR state=$STATE_FILE"
+  exit 0
+fi
+
 mkdir -p "$(dirname "$STATE_FILE")"
 cd "$WORK" || exit 2
 PREPARE_ONLY=1 STATE_FILE="$STATE_FILE" ROUNDS=1 bash ./douyin_coldstart.sh
