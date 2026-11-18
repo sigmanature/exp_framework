@@ -1,4 +1,4 @@
-"""通用 Android 设备动作（与具体机型无关）：zram、重启等上线、开机后清理、解锁保持亮屏。
+"""通用 Android 设备动作（与具体机型无关）：重启等上线、开机后清理、解锁保持亮屏。
 
 机型专有的冷却/锁频/热区在 platform/pixel/prep.py，不在这里。
 """
@@ -12,73 +12,6 @@ from typing import Optional, Tuple
 
 from exp_framework import transport
 from exp_framework.utils.signal_utils import sleep_interruptible
-
-
-def ensure_zram(serial: str) -> None:
-    """确保 zram swap 启用（框架级通用逻辑，sysctl_nodes 含 zram 节点时调用）。
-
-    重启后 swap off 会导致 MADV_PAGEOUT/swap 相关实验无空间、orig_delta=0；
-    disksize 由 sysctl_nodes 的 zram_disksize 节点设置（verify），本函数只做
-    检查 + mkswap + swapon。
-    """
-    swaps = transport.shell_root(
-        serial, "grep zram0 /proc/swaps", timeout_s=15, check=False)
-    disksize = transport.shell_root(
-        serial, "cat /sys/block/zram0/disksize", timeout_s=15, check=False).strip()
-    print(f"[ensure_zram] before: disksize={disksize} "
-          f"swapon={'yes' if 'zram0' in swaps else 'no'}", flush=True)
-    if "zram0" in swaps:
-        return
-    for c in ("mkswap /dev/block/zram0",
-              "swapon -p 100 /dev/block/zram0"):
-        transport.shell_root(serial, c, timeout_s=30, check=False)
-    got = transport.shell_root(
-        serial, "grep zram0 /proc/swaps", timeout_s=15, check=False)
-    disksize = transport.shell_root(
-        serial, "cat /sys/block/zram0/disksize", timeout_s=15, check=False).strip()
-    print(f"[ensure_zram] after: disksize={disksize} "
-          f"swapon={'yes' if 'zram0' in got else 'no'}", flush=True)
-    if "zram0" not in got:
-        raise RuntimeError("zram swap 启用失败")
-
-
-def ensure_zram_for_nodes(serial: str, nodes) -> None:
-    """安卓平台的 `after_nodes_applied`：sysctl_nodes 含 zram 节点时确保 zram swap 启用。"""
-    if any("zram" in n.get("path", "") for n in nodes or []):
-        ensure_zram(serial)
-
-
-def prepare_zram_nodes(serial: str, nodes) -> None:
-    """安卓平台的 `before_nodes_applied`：让 zram disksize 变得可写。
-
-    Android 开机时可能已经用较小的 disksize 建好 zram0 swap；这时通用
-    流程直接写 disksize 会 EBUSY。若目标值与现状不同且 swap 已启用，
-    先 swapoff + reset，把写入留给后续通用 sysctl 阶段（再由
-    ensure_zram 重新 mkswap/swapon）。
-    """
-    want = None
-    for n in nodes or []:
-        if n.get("path") == "/sys/block/zram0/disksize":
-            want = str(n.get("expected", "")).strip()
-            break
-    if not want:
-        return
-    cur = transport.shell_root(
-        serial, "cat /sys/block/zram0/disksize", timeout_s=15, check=False).strip()
-    if cur == want:
-        return
-    swaps = transport.shell_root(
-        serial, "grep zram0 /proc/swaps", timeout_s=15, check=False)
-    print(f"[prepare_zram] before: disksize={cur} "
-          f"swapon={'yes' if 'zram0' in swaps else 'no'} want={want}", flush=True)
-    if "zram0" in swaps:
-        transport.shell_root(serial, "swapoff /dev/block/zram0",
-                             timeout_s=180, check=False)
-    transport.shell_root(serial, "echo 1 > /sys/block/zram0/reset",
-                         timeout_s=30, check=False)
-    got = transport.shell_root(
-        serial, "cat /sys/block/zram0/disksize", timeout_s=15, check=False).strip()
-    print(f"[prepare_zram] after reset: disksize={got}", flush=True)
 
 
 def cleanup_after_boot(serial: str, wait_after_boot_s: int = 45,
@@ -268,6 +201,21 @@ _UNLOCK_CMDS = [
     "settings put global stay_on_while_plugged_in 3 || true",
     "settings put system screen_off_timeout 1800000 || true",
 ]
+
+
+def keep_screen_on(serial: str) -> None:
+    """保持亮屏（写 Settings，重启后仍生效）+ 立即生效。
+
+    - global stay_on_while_plugged_in = 7（AC/USB/无线充电时保持唤醒）
+    - system screen_off_timeout = 2147483647
+    - svc power stayon true（本次运行立即生效）
+    """
+    transport.shell_root(
+        serial,
+        "settings put global stay_on_while_plugged_in 7; "
+        "settings put system screen_off_timeout 2147483647; "
+        "svc power stayon true",
+        timeout_s=30, check=False)
 
 
 def unlock_and_stay_awake(

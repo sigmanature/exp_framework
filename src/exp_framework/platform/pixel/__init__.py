@@ -57,6 +57,8 @@ class Pixel(Platform):
         return bool(self.cfg.get("cooldown") or self.cfg.get("lock_freq"))
 
     def prepare_device(self) -> dict:
+        from exp_framework.utils import android_device
+        android_device.keep_screen_on(self.serial)
         if self._needs_device_prep():
             prep.prepare_cooldown_and_lock(
                 self.serial, out_dir=self.out_dir, retries=3,
