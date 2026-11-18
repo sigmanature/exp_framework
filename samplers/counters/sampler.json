@@ -1,12 +1,18 @@
 {
   "$schema": "../manifest.schema.json",
   "schema": 1,
-  "description": "mTHP 16kB 计数器（transparent_hugepage/hugepages-16kB/stats/*）周期采样",
+  "description": "mTHP 计数器周期采样（transparent_hugepage/hugepages-<size>/stats/*），size 默认 16kB",
+  "requires_root": false,
   "source": {
-    "read": "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/stats/{key}",
+    "read": "/sys/kernel/mm/transparent_hugepage/hugepages-{size}/stats/{key}",
     "output": "raw_samples.csv"
   },
   "params": {
+    "size": {
+      "type": "string",
+      "default": "16kB",
+      "description": "mTHP size 目录名：8kB/16kB/32kB/64kB/128kB/256kB/512kB/1024kB/2048kB"
+    },
     "interval_s": {
       "type": "integer",
       "description": "采样间隔（秒）；不写则继承 sample_config.cycle_sample.interval_s"
@@ -16,7 +22,14 @@
       "items": {
         "type": "string"
       },
-      "description": "统计项文件名"
+      "description": "统计项文件名。写了就**整表替换**默认表；只想多采几项请用 extra_keys"
+    },
+    "extra_keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "在默认 keys（或你写的 keys）基础上**追加**的统计项文件名，去重；想多采一两项用它，不必把默认表抄一遍"
     }
   }
 }
