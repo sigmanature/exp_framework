@@ -5,12 +5,10 @@ set -u
 
 APP_PKG=com.ss.android.ugc.aweme.lite
 DURATION_MS=60000
-BUFFER_KB=65536
 while [ $# -gt 0 ]; do
   case "$1" in
     --app_pkg) APP_PKG="$2"; shift 2;;
     --duration_ms) DURATION_MS="$2"; shift 2;;
-    --buffer_kb) BUFFER_KB="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
@@ -25,7 +23,6 @@ TRACE="/data/misc/perfetto-traces/$NAME.pftrace"
 mkdir -p /data/misc/perfetto-configs
 sed -e "s#__APP_PKG__#$APP_PKG#g" \
     -e "s#^duration_ms:.*#duration_ms: $DURATION_MS#" \
-    -e "s#^  size_kb:.*#  size_kb: $BUFFER_KB#" \
     "$OUT/perfetto_round.cfg.txt" > "$CFG" || exit 1
 chmod 644 "$CFG"
 
