@@ -35,16 +35,6 @@
       "default": 1,
       "description": "1=锁频（governor=performance 且 max/min=cpuinfo_max）；0=完全不锁频，用系统默认调频（观察自然波动时用）"
     },
-    "extra_snap": {
-      "type": "integer",
-      "default": 0,
-      "description": "1=首帧后按 extra_snap_ms 抓 mm_probe 快照（pagemap/mincore 映射 vs page cache），调试用"
-    },
-    "extra_snap_ms": {
-      "type": "string",
-      "default": "5000,10000,15000,20000",
-      "description": "extra_snap=1 时的快照时刻（毫秒，相对首帧）"
-    },
     "background_after_s": {
       "type": "integer",
       "default": 0,

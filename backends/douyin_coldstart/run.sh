@@ -17,8 +17,6 @@ LOCK_CPU=1
 QUALITY_CHECK=1
 BACKGROUND_AFTER_S=0
 BACKGROUND_HOLD_S=20
-EXTRA_SNAP=0
-EXTRA_SNAP_MS=5000,10000,15000,20000
 OFFBIG=1
 CPU_LIST=0,1,2,3,4,5,6
 
@@ -31,8 +29,6 @@ while [ $# -gt 0 ]; do
     --quality_check) QUALITY_CHECK="$2"; shift 2;;
     --background_after_s) BACKGROUND_AFTER_S="$2"; shift 2;;
     --background_hold_s) BACKGROUND_HOLD_S="$2"; shift 2;;
-    --extra_snap) EXTRA_SNAP="$2"; shift 2;;
-    --extra_snap_ms) EXTRA_SNAP_MS="$2"; shift 2;;
     --offbig) OFFBIG="$2"; shift 2;;
     --cpu_list) CPU_LIST="$2"; shift 2;;
     *) echo "unknown arg: $1" >&2; exit 2;;
@@ -62,7 +58,6 @@ mkdir -p "$WORK/results" "$WORK/logs"
 
 cp "$PKG/douyin_coldstart.sh" "$WORK/"
 cp "$PKG/snap_scene.sh" "$WORK/"
-[ -f "$PKG/mm_probe" ] && cp "$PKG/mm_probe" "$WORK/"
 cat > "$WORK/config.env" <<EOF
 SERIAL=$SERIAL
 APP_PKG=$APP_PKG
@@ -86,8 +81,6 @@ LOCK_CPU=$LOCK_CPU
 QUALITY_CHECK=$QUALITY_CHECK
 BACKGROUND_AFTER_S=$BACKGROUND_AFTER_S
 BACKGROUND_HOLD_S=$BACKGROUND_HOLD_S
-EXTRA_SNAP=$EXTRA_SNAP
-EXTRA_SNAP_MS=$EXTRA_SNAP_MS
 SKIP_PREP=1
 STATE_FILE=/tmp/opencode/expf_prepare_state_$SERIAL.env
 EOF

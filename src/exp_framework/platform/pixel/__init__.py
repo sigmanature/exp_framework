@@ -48,6 +48,10 @@ class Pixel(Platform):
     }
     outputs = {"device_prepare_log.txt": "log"}
 
+    @classmethod
+    def sample_only_settings(cls):
+        return {"cooldown": False, "lock_freq": False}        # 只采样：不冷却、不锁频（显式写，不依赖默认值将来不变）
+
     def _needs_device_prep(self) -> bool:
         """是否执行冷却/锁频（老 memstress 行为 = cooldown & lock_freq）。"""
         return bool(self.cfg.get("cooldown") or self.cfg.get("lock_freq"))
@@ -60,14 +64,6 @@ class Pixel(Platform):
                 lock_freq_percent=int(self.cfg.get("lock_freq_percent", 75)),
                 cool=bool(self.cfg.get("cooldown", False)))
         return {}
-
-    def before_nodes_applied(self, nodes) -> None:
-        from exp_framework.utils.android_device import prepare_zram_nodes
-        prepare_zram_nodes(self.serial, nodes)
-
-    def after_nodes_applied(self, nodes) -> None:
-        from exp_framework.utils.android_device import ensure_zram_for_nodes
-        ensure_zram_for_nodes(self.serial, nodes)
 
     def teardown(self) -> None:
         if not self._needs_device_prep():

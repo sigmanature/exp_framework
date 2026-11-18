@@ -18,7 +18,6 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 cp "$PKG/douyin_coldstart.sh" "$WORK/"
 cp "$PKG/snap_scene.sh" "$WORK/"
-[ -f "$PKG/mm_probe" ] && cp "$PKG/mm_probe" "$WORK/"
 cat > "$WORK/config.env" <<EOF
 SERIAL=$SERIAL
 APP_PKG=${EXPF_BACKEND_APP_PKG:-com.eg.android.AlipayGphone}

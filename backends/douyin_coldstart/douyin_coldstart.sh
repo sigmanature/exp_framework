@@ -18,7 +18,6 @@ set -u
 
 ROOTDIR=$(cd "$(dirname "$0")" && pwd)
 source "$ROOTDIR/config.env"
-EXTRA_SNAP=${EXTRA_SNAP:-0}; EXTRA_SNAP_MS=${EXTRA_SNAP_MS:-5000,10000,15000,20000}; EXTRA_SNAP_PID=""
 # 后台窗：首帧锚点 + BACKGROUND_AFTER_S 按 HOME，保持 BACKGROUND_HOLD_S。
 # 0 = 不切后台（默认，保持旧行为）
 BG_AFTER_S=${BACKGROUND_AFTER_S:-0}
@@ -404,35 +403,6 @@ snap_vmstat(){
   adbx shell "su -c 'cat /proc/pressure/memory'" > "$ROOTDIR/results/$1/psi_mem_$2.txt" 2>/dev/null
 }
 
-# ---------- 调试用：首帧后抓 mm_probe 快照（app present PTE vs 文件 page cache） ----------
-start_extra_snap(){
-  [ "${EXTRA_SNAP:-0}" = "1" ] || return 0
-  local rid=$1
-  mkdir -p "$ROOTDIR/results/$rid/probe"
-  adbx push "$ROOTDIR/mm_probe" /data/local/tmp/mm_probe >/dev/null 2>&1
-  adbx shell "su -c 'chmod 755 /data/local/tmp/mm_probe; rm -rf /data/local/tmp/probe_$rid; mkdir -p /data/local/tmp/probe_$rid'" >/dev/null 2>&1
-  (
-    T0=$(date +%s.%N)
-    for ms in ${EXTRA_SNAP_MS//,/ }; do
-      st=$(awk -v a="$T0" -v b="$ms" -v n="$(date +%s.%N)" 'BEGIN{d=a+b/1000-n; if(d<0)d=0; printf "%.3f",d}')
-      sleep "$st"
-      pid=$(adbx shell "pidof $APP_PKG" 2>/dev/null | tr -d '\r' | awk '{print $1}')
-      [ -z "$pid" ] && continue
-      adbx shell "su -c '/data/local/tmp/mm_probe snapshot $pid /data/local/tmp/probe_$rid/$ms'" >/dev/null 2>&1
-      adbx pull "/data/local/tmp/probe_$rid/$ms" "$ROOTDIR/results/$rid/probe/$ms" >/dev/null 2>&1
-    done
-    adbx shell "su -c 'rm -rf /data/local/tmp/probe_$rid'" >/dev/null 2>&1
-  ) &
-  EXTRA_SNAP_PID=$!
-  log "extra snap started ($rid, ms=$EXTRA_SNAP_MS)"
-}
-stop_extra_snap(){
-  [ -n "${EXTRA_SNAP_PID:-}" ] || return 0
-  wait "$EXTRA_SNAP_PID" 2>/dev/null
-  EXTRA_SNAP_PID=""
-  log "extra snap done"
-}
-
 # ============================================================
 # 主循环
 # ============================================================
@@ -542,7 +512,6 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
 
   # 首帧锚点：后续所有相位按“首帧 + N 秒”排；VMA dump 由框架 smaps 采样器负责
   mark_anchor
-  start_extra_snap "$RID"
 
   # Displayed 时刻的系统级快照：与首帧+5s 的 after 分开，回答"匿名页是首帧时就有，还是之后长出来"
   snap_vmstat "$RID" displayed
@@ -576,7 +545,6 @@ print(int(m.group(1))*1000 + int(m.group(2)) if m and m.group(2) else (int(m.gro
     sleep "${DSTATE_FINISH_S:-5}"
   fi
   snap_vmstat "$RID" after
-  stop_extra_snap
 
   # -- Step 14: 存本轮 Displayed 行 (排查哪个 app 拉起过)
   adbx logcat -d -v time 2>/dev/null | grep "Displayed" | tail -30 > "$ROOTDIR/results/$RID/logcat_displayed.txt" || true

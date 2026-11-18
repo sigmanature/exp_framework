@@ -7,10 +7,11 @@ import 本包即触发各 platform 模块的 @register_platform 副作用，将 
 from . import pixel       # noqa: F401  (register side effect)
 from . import cvd  # noqa: F401  (register side effect)
 from . import private_device    # noqa: F401  (register side effect)
+from . import private_device      # noqa: F401  (register side effect)
 from . import linux       # noqa: F401  (register side effect)
 
 from exp_framework.experiment import pyplugins  # noqa: E402  (单文件 Python 插件)
 
 pyplugins.load("platform")
 
-__all__ = ["pixel", "cvd", "private_device", "linux"]
+__all__ = ["pixel", "cvd", "private_device", "private_device", "linux"]
