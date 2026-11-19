@@ -113,7 +113,7 @@ def build_bootconfig_text(params: Sequence[Dict[str, str]],
     out.extend(f"{k}={v}" for k, v in left.items())
     text = "\n".join(out) + "\n"
     if params:
-        body = "\n".join(f"{p['param']} = {p['expected']}" for p in params)
+        body = "\n".join(f"{p['param']} = {p.get('value', p['expected'])}" for p in params)
         text += f"kernel {{\n{body}\n}}\n"
     return text
 
