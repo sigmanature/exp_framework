@@ -164,6 +164,19 @@ rounds / precondition、`vendor_hooks`（每个模块的目标状态与参数个
 - 不给 `--duration` 就一直采到 **Ctrl-C**；Ctrl-C 等价于 `expf cancel`，随后等采样器停止并落盘；再按一次 Ctrl-C 放弃等待（退出码 130）。
 - 前台转播 runner 日志；结束打印终态、产物目录与文件、产物索引（`artifacts.json`，见 [spec/artifacts.md](spec/artifacts.md)）、manifest 摘要。
 
+### `expf sampling <config> [full|light|off|on] [--dry-run]`
+
+查看 / 切换一份配置的**采样模式**。只改配置文件，不连设备、不入队。
+
+- 不给模式：打印当前模式，以及这份配置实际会启动哪些采样器。
+- `light`：只保留声明 `light: true` 的采样器，并固定保留 `vmstat`；`off`：整轮不采样；
+  `on`（= `full`）：按配置启用列出的全部采样器。
+- 只改 `sample_config.mode` 一个键；采样器的键和参数原样保留，切回 `full` 即恢复。
+  老配置的 `sample_config.enabled: false` 会被换成 `mode`（两者同时存在时 `enabled` 优先，会盖住 `mode`）。
+- 校验不通过不写文件。`--dry-run` 只预览。
+- 已入队 / 正在跑的实验读的是入队时的配置快照，不受影响；下一次 `enqueue` 才用新值。
+- 三档语义与“谁算轻采样”见 [spec/sampling.md](spec/sampling.md)。
+
 ### `expf config list|get|set|unset|test-open`
 
 共享偏好（`~/.config/expf/preferences.json`，expf CLI 与 UI 共用）。分层：默认 < 用户文件 < 环境变量 < 命令行 `expf -c KEY=VALUE`；

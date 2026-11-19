@@ -105,7 +105,8 @@ class ValidateModeTest(Base):
 
     def test_master_switch_off_is_stated(self):
         _, out, _ = self.run_mode(modes.run_validate, self.write(_cfg(sample_config={"enabled": False})))
-        self.assertIn("总开关关闭", out)
+        self.assertIn("采样模式: off", out)
+        self.assertIn("不采样", out)
 
     def test_invalid_returns_2_with_reason_and_does_not_touch_the_queue(self):
         rc, _, err = self.run_mode(modes.run_validate, self.write(_cfg(sample_config={"nope": {}})))

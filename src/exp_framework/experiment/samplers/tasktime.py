@@ -167,6 +167,7 @@ class TasktimeSampler(Sampler):
                    "（tasktime 二进制只采样，Python 解析）")
     name = config_key = "tasktime"
     requires_os = ("android",)
+    light = True                   # 轻采样保留：一次进程 CPU 时间分桶，成本低且是调度侧基线
     outputs = {
         "tasktime_report.txt": "result",
         "tasktime/*": "sample",

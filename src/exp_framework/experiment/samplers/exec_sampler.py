@@ -37,6 +37,7 @@ def make_exec_sampler(m: mf.Manifest) -> Type[Sampler]:
         manifest = m
         requires_root = m.requires_root
         requires_os = m.requires_os
+        light = m.light
         outputs = {f"{m.name}/*": "sample"}                     # exec_proc.collect 把产物收进 <运行目录>/<包名>/
 
         def __init__(self, sess):

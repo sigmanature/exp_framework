@@ -1009,6 +1009,15 @@ def build_parser() -> argparse.ArgumentParser:
     sm.set_defaults(func=lambda a: __import__("exp_framework.modes", fromlist=["x"]).run_sample(
         a.config, a.serial, a.duration))
 
+    smp = sub.add_parser("sampling", help="查看 / 切换配置的采样模式：full（全部）/ light（轻量：vmstat + 声明 light 的采样器）/ "
+                                          "off（不采样）；on = full。离线改配置，不连设备、不入队")
+    smp.add_argument("config")
+    smp.add_argument("mode", nargs="?", default=None, choices=("full", "light", "off", "on"),
+                     help="不给则只显示当前模式；给了就原地改写 sample_config.mode（校验通过才写出）")
+    smp.add_argument("--dry-run", action="store_true", help="只显示会改什么，不写文件")
+    smp.set_defaults(func=lambda a: __import__("exp_framework.modes", fromlist=["x"]).run_sampling(
+        a.config, a.mode, a.dry_run))
+
     mc = sub.add_parser("manifest", help="插件检查：采样器/后端清单型包 + 平台/后端/采样器的 Python 插件文件")
     msub = mc.add_subparsers(dest="mcmd", required=True)
     mcc = msub.add_parser("check", help="校验插件；路径可以是包目录、含包的目录、或 .py 文件；不给路径则检查全部标准目录")

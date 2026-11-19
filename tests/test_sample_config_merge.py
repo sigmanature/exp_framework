@@ -21,10 +21,7 @@ from exp_framework.experiment.config import (load_default_sample_config,  # noqa
 from exp_framework.experiment.sampler import (SAMPLER_REGISTRY, Sampler,  # noqa: E402
                                               register_sampler)
 
-SAMPLER_KEYS = ["tasktime", "trace", "simpleperf", "lock_stat", "vmstat",
-                "power", "buddyinfo", "counters", "cpufreq", "drop_caches",
-                "fragmem", "migref", "pagetypeinfo", "patch_hits",
-                "patch_hits_end", "thermal"]
+SAMPLER_KEYS = sorted(sampler_config_keys())
 
 
 def _has_key(obj, key) -> bool:
@@ -76,7 +73,7 @@ class DefaultLayerTest(unittest.TestCase):
 class SelectionTest(unittest.TestCase):
     def test_empty_config_enables_nothing(self):
         m = resolve_sample_config({})
-        self.assertEqual(sorted(k for k in m if k not in ("enabled", "cycle_sample")),
+        self.assertEqual(sorted(k for k in m if k not in ("enabled", "mode", "cycle_sample")),
                          sorted(SAMPLER_KEYS))
         for k in SAMPLER_KEYS:
             self.assertIs(m[k]["enabled"], False, k)

@@ -17,7 +17,7 @@ import difflib
 from typing import Any, Dict, List, Optional, Sequence
 
 from exp_framework.experiment import pyplugins
-from exp_framework.experiment.config import (backend_from_config,
+from exp_framework.experiment.config import (SAMPLE_MODES, backend_from_config,
                                              resolve_precondition_mode,
                                              resolve_rounds,
                                              sampler_config_keys)
@@ -398,7 +398,7 @@ def _os_requirement_errors(pname: str, backend_name: str, sample_cfg: Any, preco
 
 
 def sample_config_errors(sample_cfg: Any) -> List[str]:
-    """校验 sample_config：只允许 enabled / cycle_sample / 已注册采样器的键；
+    """校验 sample_config：只允许 enabled / mode / cycle_sample / 已注册采样器的键；
     采样器参数按其清单声明严格校验；用到加载失败的包时报出原因（不静默）。"""
     if sample_cfg is None:
         return []
@@ -409,13 +409,18 @@ def sample_config_errors(sample_cfg: Any) -> List[str]:
 
     errs: List[str] = []
     keys = sampler_config_keys()
-    known = sorted(set(keys) | {"enabled", "cycle_sample"})
+    known = sorted(set(keys) | {"enabled", "mode", "cycle_sample"})
     broken = {_pkg_name(path): msg for path, msg in packaged.DISCOVERY_ERRORS.items()}
 
     for key, val in sample_cfg.items():
         if key == "enabled":
             if not isinstance(val, bool):
                 errs.append(f"sample_config.enabled 应为 boolean，得到 {val!r}")
+            continue
+        if key == "mode":
+            if val not in SAMPLE_MODES:
+                errs.append(f"sample_config.mode 应为 {' / '.join(SAMPLE_MODES)}，得到 {val!r}"
+                            f"（用 `expf sampling <配置> full|light|off` 切换）")
             continue
         if key == "cycle_sample":
             errs.extend(_cycle_sample_errors(val))

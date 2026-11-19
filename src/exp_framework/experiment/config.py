@@ -27,11 +27,16 @@ config 顶层结构：
 
 采样器 = 具名单元（内置 Python 类或 samplers/<名>/sampler.json 包），键存在即启用。
 周期采样源由 cycle_sample 引擎统一采样，见 utils/cycle_sample.py。
+
+采样模式（sample_config.mode，expf sampling 命令切换）：
+  full   按配置启用列出的全部采样器（缺省，老配置行为不变）
+  light  只保留声明 light=True 的采样器，并固定保留 vmstat
+  off    整轮不采样（等价于旧的 sample_config.enabled=false）
 """
 import json
 import re
 from pathlib import Path
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 
 from exp_framework.utils.config_utils import deep_merge
 
@@ -56,6 +61,24 @@ def sampler_config_keys() -> Dict[str, list]:
     return out
 
 
+SAMPLE_MODES = ("full", "light", "off")
+# 轻采样固定保留的采样器（配置没列出也补上；显式 enabled:false 时尊重用户）
+LIGHT_FORCED_KEYS = ("vmstat",)
+
+
+def sample_mode_of(sample_cfg: Optional[Dict[str, Any]]) -> str:
+    """有效采样模式：sample_config.mode，缺省 full。
+
+    `enabled: false` 是更早的总开关，优先级最高（等价于 off），老配置行为不变。
+    非法 mode 不在这里报错（sample_config_errors 负责），按 full 处理。
+    """
+    cfg = sample_cfg or {}
+    if cfg.get("enabled") is False:
+        return "off"
+    mode = cfg.get("mode") or "full"
+    return mode if mode in SAMPLE_MODES else "full"
+
+
 def resolve_sample_config(sample_cfg: Dict[str, Any]) -> Dict[str, Any]:
     """合并实验的 sample_config，得到"有效采样配置"。
 
@@ -63,17 +86,24 @@ def resolve_sample_config(sample_cfg: Dict[str, Any]) -> Dict[str, Any]:
     `enabled: false` 关闭，不写就是关闭。默认层从不决定开关，只提供参数默认值。
     合并结果对每个采样器都显式写出 enabled，进 run_manifest.json，事后可审计。
 
+    采样模式叠加在"键存在即启用"之上：
+      full   不变（老配置的缺省值）
+      light  关闭所有没声明 light 的采样器；vmstat 即使没列出也补上
+             （配置里显式写 vmstat.enabled=false 时尊重用户）
+      off    等价于 enabled:false，由 runner 整轮跳过采样
+
     参数三层（后者覆盖前者）：采样器自己声明的默认值 < default_sample_config.json
     < 实验 config。周期源的采样间隔沿用旧语义：用户显式写的 > 用户设的
     cycle_sample.interval_s > 默认层 > 引擎默认。
     """
     user = dict(sample_cfg or {})
+    mode = sample_mode_of(user)
     tpl = {k: v for k, v in load_default_sample_config().items()
            if not str(k).startswith("_")}
     cyc_user = user.get("cycle_sample") or {}
     user_global = int(cyc_user.get("interval_s", 0) or 0) or None
 
-    merged: Dict[str, Any] = {"enabled": bool(user.get("enabled", True)),
+    merged: Dict[str, Any] = {"enabled": mode != "off", "mode": mode,
                               "cycle_sample": deep_merge(tpl.get("cycle_sample", {}),
                                                          cyc_user)}
     keys = sampler_config_keys()
@@ -89,11 +119,28 @@ def resolve_sample_config(sample_cfg: Dict[str, Any]) -> Dict[str, Any]:
         u = user.get(key) if isinstance(user.get(key), dict) else {}
         section = deep_merge(section, u)
         section["enabled"] = bool(listed and u.get("enabled", True))
+        # 轻采样：没声明 light 的采样器本轮关闭（定义与参数都保留，切回 full 即恢复）
+        if mode == "light" and not any(getattr(c, "light", False) for c in classes):
+            section["enabled"] = False
         if (listed and user_global and "interval_s" not in u
                 and any(c.periodic and "interval_s" in c.param_names()
                         for c in classes)):
             section["interval_s"] = user_global
         merged[key] = section
+    # 轻采样固定保留 vmstat：配置没列也补上；显式 enabled:false 时尊重用户选择。
+    added: List[str] = []
+    if mode == "light":
+        for key in LIGHT_FORCED_KEYS:
+            if not merged.get(key):
+                continue
+            raw = user.get(key)
+            if isinstance(raw, dict) and raw.get("enabled") is False:
+                continue
+            if not merged[key].get("enabled"):
+                merged[key]["enabled"] = True
+                added.append(key)
+    if added:
+        merged["light_added"] = added
     # 未识别的键原样保留（validate_config 负责报错，这里不静默丢弃）
     for key, val in user.items():
         if key not in merged:

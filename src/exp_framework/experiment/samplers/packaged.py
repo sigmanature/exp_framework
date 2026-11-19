@@ -16,8 +16,8 @@ from exp_framework.experiment import manifest as mf
 from exp_framework.experiment.sampler import (SAMPLER_REGISTRY, Sampler,
                                               register_sampler)
 
-# sample_config 里有特殊含义的键，不能当包名（enabled = 总开关）
-RESERVED_NAMES = frozenset({"enabled"})
+# sample_config 里有特殊含义的键，不能当包名（enabled = 总开关，mode = 采样模式）
+RESERVED_NAMES = frozenset({"enabled", "mode"})
 
 # 包路径 -> 加载失败原因（discover 的结果，import 时填充）
 DISCOVERY_ERRORS: Dict[str, str] = {}
@@ -35,6 +35,7 @@ def make_source_sampler(m: mf.Manifest) -> Type[Sampler]:
         manifest = m
         requires_root = m.requires_root
         requires_os = m.requires_os
+        light = m.light
         outputs = {s["output"]: "sample" for s in m.sources}      # 每个 source 的 output 文件
 
         @classmethod

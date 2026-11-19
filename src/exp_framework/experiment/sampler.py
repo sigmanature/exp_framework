@@ -20,6 +20,9 @@ cycle_sample / logcat）是一个自包含的 Sampler：自己拥有配置读取
 
 作者不需要写任何防御性 try/except：契约就是"你可以直接抛，框架负责隔离"。
 停止顺序 = 启动顺序的逆序（后启动的先停）。
+
+`light = True` 声明"轻采样模式也保留我"：配置写 `sample_config.mode = "light"` 时，
+只有这些采样器（外加固定保留的 vmstat）会启动，其余照常定义但本轮关闭。
 """
 from __future__ import annotations
 
@@ -105,6 +108,7 @@ class Sampler(Declared, ABC):
     required: bool = True                # False: 启动失败只记录、不中止实验
     order: int = 50                      # 启动顺序键（小的先启动，停止时反过来）；同值按注册先后
     periodic: bool = False               # True: 本采样器提供周期采样源，由 cycle_sample 引擎统一启停
+    light: bool = False                  # True: 轻采样模式（sample_config.mode=light）下保留
 
     def __init__(self, sess: SampleSession):
         self.sess = sess

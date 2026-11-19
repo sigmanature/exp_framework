@@ -36,7 +36,7 @@ STAGES = ("start", "stop")
 _COMMON_KEYS = ("$schema", "schema", "description", "runs_on", "requires_root",
                 "requires_os", "params", "entry")
 _TOP_KEYS = {
-    "sampler": _COMMON_KEYS + ("source", "assets"),
+    "sampler": _COMMON_KEYS + ("source", "assets", "light"),
     "backend": _COMMON_KEYS + ("prepare", "cleanup"),
 }
 _PARAM_KEYS = ("type", "default", "enum", "description", "items", "flag", "required")
@@ -72,6 +72,11 @@ class Manifest:
     def requires_root(self) -> bool:
         """这个包在设备 / 主机上运行时是否需要 root。没写 = 需要（保守默认）。"""
         return bool(self.raw.get("requires_root", True))
+
+    @property
+    def light(self) -> bool:
+        """采样器是否属于轻采样（sample_config.mode=light 时保留）。没写 = 不是。"""
+        return bool(self.raw.get("light", False))
 
     @property
     def requires_os(self) -> Optional[tuple]:
@@ -318,6 +323,8 @@ def load_manifest(pkg_dir: Path, kind: str) -> Manifest:
         raise ManifestError(f"{where}: description 必须是字符串")
     if "requires_root" in raw and not isinstance(raw["requires_root"], bool):
         raise ManifestError(f"{where}: requires_root 必须是布尔（true / false），得到 {raw['requires_root']!r}")
+    if "light" in raw and not isinstance(raw["light"], bool):
+        raise ManifestError(f"{where}: light 必须是布尔（true / false），得到 {raw['light']!r}")
     if "requires_os" in raw:
         need = raw["requires_os"]
         if not (isinstance(need, list) and need
@@ -589,6 +596,8 @@ def json_schema(kind: str) -> Dict[str, Any]:
             ]},
         },
     }
+    if kind == "sampler":          # 轻采样声明只对采样器有意义
+        props["light"] = {"type": "boolean"}
     defs: Dict[str, Any] = {"param": param}
     root: Dict[str, Any] = {
         "$schema": "http://json-schema.org/draft-07/schema#",

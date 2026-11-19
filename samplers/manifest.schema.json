@@ -60,6 +60,9 @@
         ]
       }
     },
+    "light": {
+      "type": "boolean"
+    },
     "source": {
       "oneOf": [
         {

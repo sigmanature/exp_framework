@@ -31,6 +31,7 @@ expf wait <exp_id>... --poll-s 60; echo "WAIT_RC=$?"
 
 ```bash
 expf explain                      # 有哪些配置键、采样器、后端，每项一句话
+expf sampling cfg.json light      # 切采样模式：light（轻量）/ off / on（全量）
 expf validate examples/01_hello_local/hello.json   # 不接设备、不用 root，先看一份配置会做什么
 expf run      examples/01_hello_local/hello.json   # 跑一次完整的只读采样
 ```

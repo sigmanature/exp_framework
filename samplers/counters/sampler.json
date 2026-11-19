@@ -3,6 +3,7 @@
   "schema": 1,
   "description": "mTHP 计数器周期采样（transparent_hugepage/hugepages-<size>/stats/*），size 默认 16kB",
   "requires_root": false,
+  "light": true,
   "source": {
     "read": "/sys/kernel/mm/transparent_hugepage/hugepages-{size}/stats/{key}",
     "output": "raw_samples.csv"

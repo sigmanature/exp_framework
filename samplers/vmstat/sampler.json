@@ -2,6 +2,7 @@
   "$schema": "../manifest.schema.json",
   "schema": 1,
   "description": "/proc/vmstat 周期采样（起止快照与指标推导由内置 vmstat_snapshot 采样器负责，共用本键）",
+  "light": true,
   "source": {
     "read": "/proc/vmstat",
     "output": "vmstat_samples.csv"

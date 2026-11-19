@@ -11,6 +11,7 @@
             重打包/刷机/重启，cvd 只读 cmdline）。顺序：先 boot_params 后节点。
   sample    只启动采样器：走队列（占用设备要互斥）+ idle 后端，前台跟随日志，
             Ctrl-C = cancel，等采样器停止并落盘后打印产物目录。
+  sampling  查看 / 切换配置的采样模式（full / light / off），只改配置文件，不连设备、不入队。
   run       入队并前台跟随一个**完整实验**：设备忙就排在后面（打印前面还有几个），日志实时转到前台，
             同时一直保存在 run_dir/runner.log（前台只是 tail，关掉终端不影响实验）。
             Ctrl-C 阶梯：第 1 次只提示 / 第 2 次取消本实验 / 第 3 次清空**本设备**全部实验
@@ -111,8 +112,7 @@ def describe(cfg: Dict[str, Any]) -> List[str]:
     from exp_framework.experiment.config import (backend_from_config,
                                                  platform_from_config,
                                                  resolve_precondition_mode,
-                                                 resolve_rounds,
-                                                 resolve_sample_config)
+                                                 resolve_rounds)
     name, bcfg, glob = backend_from_config(cfg)
     pname, pcfg = platform_from_config(cfg)
     lines = [f"后端: {name}  参数: {{{', '.join(f'{k}={_brief(v)}' for k, v in bcfg.items())}}}",
@@ -130,18 +130,30 @@ def describe(cfg: Dict[str, Any]) -> List[str]:
     if glob.get("zram"):
         lines.append("zram: {" + ", ".join(
             f"{k}={_brief(v)}" for k, v in glob["zram"].items()) + "}")
+    lines += sampling_lines(cfg)
+    return lines
+
+
+def sampling_lines(cfg: Dict[str, Any]) -> List[str]:
+    """采样部分逐行描述（validate / expf sampling 共用，保证两处说法一致）。"""
+    from exp_framework.experiment.config import resolve_sample_config
     merged = resolve_sample_config(cfg.get("sample_config"))
-    if not merged["enabled"]:
-        lines.append("采样: 总开关关闭（sample_config.enabled=false），整轮不采样")
-        return lines
+    mode = merged.get("mode", "full")
+    if mode == "off":
+        return ["采样模式: off（不采样；工作负载照跑）"]
+    head = ("采样模式: light（只保留轻量采样器；vmstat 固定保留）" if mode == "light"
+            else "采样模式: full（按配置启用列出的全部采样器）")
     on = [(k, v) for k, v in merged.items()
           if isinstance(v, dict) and k != "cycle_sample" and v.get("enabled")]
     off = [k for k, v in merged.items()
            if isinstance(v, dict) and k != "cycle_sample" and not v.get("enabled")]
-    lines.append(f"采样器 启用 {len(on)}（周期引擎默认间隔 {merged['cycle_sample'].get('interval_s')}s）:")
+    lines = [head,
+             f"采样器 启用 {len(on)}（周期引擎默认间隔 {merged['cycle_sample'].get('interval_s')}s）:"]
     for k, v in on:
         params = ", ".join(f"{pk}={_brief(pv)}" for pk, pv in v.items() if pk != "enabled")
         lines.append(f"  + {k}" + (f"  {params}" if params else ""))
+    if merged.get("light_added"):
+        lines.append(f"  （light 模式自动加入: {', '.join(merged['light_added'])}）")
     lines.append(f"采样器 未启用 {len(off)}: {', '.join(off) or '无'}")
     return lines
 
@@ -153,6 +165,109 @@ def run_validate(path: str) -> int:
     print(f"OK  {path}（config_version {cfg['config_version']}，形状校验通过；未连设备、未入队）")
     for line in describe(cfg):
         print("  " + line)
+    return 0
+
+
+# ============================================================ sampling（离线切模式）
+
+SAMPLE_MODE_ALIASES = {"on": "full", "full": "full", "light": "light", "off": "off"}
+
+
+def _sampling_block(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    sc = cfg.get("sample_config")
+    return sc if isinstance(sc, dict) else {}
+
+
+def _write_config_atomic(path: Path, cfg: Dict[str, Any]) -> None:
+    """按仓库模板格式原子写出配置（2 空格缩进、中文不转义、结尾换行）。"""
+    import os
+    import tempfile
+    text = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def run_sampling(path: str, mode: Optional[str] = None, dry_run: bool = False) -> int:
+    """查看 / 切换配置的采样模式（离线改配置，不连设备、不入队）。
+
+    mode=None 时只打印当前模式和它会采什么；否则把 sample_config.mode 写成
+    full / light / off（on = full），校验通过后原地原子写出。只动 mode 一个键，
+    采样器的键与参数全部保留——切回 full 即可恢复，不会丢配置。
+    """
+    from exp_framework.experiment.config import sample_mode_of
+    from exp_framework.experiment.validation import ConfigError, validate_config
+    src = Path(path)
+    try:
+        raw = json.loads(src.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        _err(f"读取配置失败 {path}: {exc}")
+        return 2
+    if not isinstance(raw, dict):
+        _err(f"{path}: 顶层必须是 JSON 对象")
+        return 2
+    # 命令只改采样；但配置本身坏了就没有可靠基线，先修好再切。
+    try:
+        validate_config(raw)
+    except ConfigError as exc:
+        _err(f"当前配置不合法，先修好再切采样模式:\n{exc}")
+        return 2
+
+    effective = sample_mode_of(raw.get("sample_config"))
+    if mode is None:
+        sc = _sampling_block(raw)
+        source = ("来自 sample_config.enabled=false" if sc.get("enabled") is False
+                  else "未写 mode，缺省 full" if "mode" not in sc else f"mode={sc['mode']}")
+        print(f"{path}: 采样模式 {effective}（{source}）")
+        for ln in sampling_lines(raw):
+            print("  " + ln)
+        return 0
+
+    target = SAMPLE_MODE_ALIASES.get(mode)
+    if target is None:
+        _err(f"未知采样模式 {mode!r}；可选 full / light / off（on = full）")
+        return 2
+
+    new = copy.deepcopy(raw)
+    sc = _sampling_block(new)
+    changed: List[str] = []
+    # 没写 mode 且没有老开关时，缺省就是 full——不必为了 "on" 多写一个键。
+    mode_already = (sc.get("mode") == target
+                    or ("mode" not in sc and target == "full" and sc.get("enabled") is not False))
+    if not mode_already:
+        sc["mode"] = target
+        changed.append(f"采样模式: {effective} -> {target}")
+    if "enabled" in sc:
+        # 老的 hard switch 与 mode 同时存在时 enabled:false 会盖住 mode，切换时必须清掉。
+        sc.pop("enabled")
+        changed.append("删除 sample_config.enabled（更早的总开关，会和 mode 打架；值已由 mode 表达）")
+    new["sample_config"] = sc
+    try:
+        validate_config(new)
+    except ConfigError as exc:
+        _err(f"切到 {target} 之后的配置不合法，未写出:\n{exc}")
+        return 2
+
+    if not changed:
+        print(f"已经是 {target}，没有改动。")
+        for ln in sampling_lines(new):
+            print("  " + ln)
+        return 0
+    if not dry_run:
+        _write_config_atomic(src, new)
+    print(("预览（未写出）: " if dry_run else f"已写入 {src}: ") + "; ".join(changed))
+    for ln in sampling_lines(new):
+        print("  " + ln)
+    if not dry_run:
+        print("提示: 已在运行 / 已入队的实验使用入队时的配置快照，不受这次改动影响；下一次 enqueue 才用新值。")
     return 0
 
 

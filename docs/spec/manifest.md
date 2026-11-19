@@ -50,6 +50,7 @@ samplers/mytrace/sampler.json     ← 0 字节、空白、或 {} 都行
 | `requires_os` | 两者 | 不限 | 这个包只对哪些目标系统有意义，如 `["android"]`。不在其中时 `expf validate` 在**校验阶段**就拒绝，不会跑到一半才发现没有 adb / 对应节点。与 Python 插件的 `requires_os` 同义；内置的 android 专用后端（如 `madvise_pagout`）都声明了 |
 | `entry` | 两者 | 推断 | 要运行的程序（相对包目录）。与 `source` 互斥 |
 | `source` | 仅采样器 | — | 声明式数据源，见 §4。与 `entry` 互斥 |
+| `light` | 仅采样器 | `false` | 声明这个采样器属于轻采样：`sample_config.mode = "light"` 时保留。见 [sampling.md](sampling.md) |
 | `params` | 两者 | 未声明 | 参数声明，见 §3 |
 | `prepare` / `cleanup` | 仅后端 | — | 钩子脚本（相对包目录），见 §6 |
 
@@ -171,6 +172,8 @@ samplers/mytrace/sampler.json     ← 0 字节、空白、或 {} 都行
 
 - **键存在才启用**：config 的 `sample_config` 里写了包名（哪怕 `{}`）就启用；不写就关闭。
   没有 `enabled: true`。`enabled: false` 可以显式关掉一个已列出的采样器。
+- **轻采样**：清单里写 `"light": true` 的采样器，在 `sample_config.mode = "light"` 时仍然启动；
+  没声明的本轮关闭（参数保留）。语义见 [sampling.md](sampling.md)。
 - 采样器的参数默认值来自 `params.default`。
 - `entry` 型采样器收到 `SIGINT` 应当**把缓冲落盘并正常退出**——这是“停止”的约定。
 - 停止信号发给**整个进程组**，所以脚本派生的子孙进程也会收到。注意 shell 差异：POSIX 规定非交互 shell 里

@@ -10,7 +10,7 @@
   - 对账测试（每个键、每个子字段都必须有 description）。
 
 结构：每个条目是一个 dict，字段含义：
-  where        "file"（配置文件顶层）或 "config"（config 对象里）
+  where        "file"（配置文件顶层）、"config"（config 对象里）或 "sample"（sample_config 里的引擎级键）
   kind         scalar | object | map | list | container
                  scalar    单个值（rounds）
                  object    固定字段的对象（exp_ctx、zram、precondition、backend、transport）
@@ -57,7 +57,8 @@ _SPECS: Dict[str, Dict[str, Any]] = {
     "sample_config": {
         "where": "file", "kind": "container",
         "description": "采样配置。键是采样器名，**键存在即启用**（写 `{}` 就用默认参数），`enabled: false` 显式关闭；"
-                       "`enabled: false` 写在 sample_config 顶层则整轮不采样。参数由各采样器自己声明，见 `expf explain <采样器名>`。",
+                       "`mode` 是采样模式（full/light/off，用 `expf sampling` 切换）；`enabled: false` 写在 sample_config 顶层则整轮不采样。"
+                       "参数由各采样器自己声明，见 `expf explain <采样器名>`。",
         "note": "数组类参数（如 vmstat 的 keys）写了就是整表替换默认值，不是追加。",
         "example": {"cycle_sample": {"interval_s": 5}, "vmstat": {}},
     },
@@ -67,6 +68,14 @@ _SPECS: Dict[str, Dict[str, Any]] = {
         "note": "典型用法：内核还在编译时先把新配置排进去。",
     },
     # ------------------------------------------------------------ sample_config 里的引擎级键
+    "mode": {
+        "where": "sample", "kind": "scalar", "type": "string",
+        "enum": ["full", "light", "off"], "default": "full",
+        "description": "采样模式。full=按配置启用列出的全部采样器；light=只保留声明为轻量的采样器，并固定保留 vmstat；"
+                       "off=整轮不采样。用 `expf sampling <配置> full|light|off` 切换。",
+        "note": "老的 sample_config.enabled=false 等价于 off，且优先级更高；expf sampling 会把旧的 enabled 换成 mode。",
+        "example": "light",
+    },
     "cycle_sample": {
         "where": "sample", "kind": "object", "check": "custom",
         "description": "周期采样引擎的参数段（引擎级，不是可选采样器）：所有周期源（vmstat、buddyinfo、counters …）共用一个设备端采样进程。",
