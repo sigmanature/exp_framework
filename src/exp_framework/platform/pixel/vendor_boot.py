@@ -93,6 +93,23 @@ def _read_table(path: Path) -> str:
     return "\n".join(lines)
 
 
+def _injected_value(p: Dict[str, str]) -> str:
+    """这一项写进 bootconfig kernel{} 的值。
+
+    1) 旧条目显式写了 value → 用它（deprecated，只为兼容既有配置）；
+    2) expected 形如 "<param>=<v>" → 写成 "<param> = <v>"，取 '=' 后面那段
+       （注入值和参数名不同的情况，如 cgroup_disable=memory）；
+    3) 其余 → expected 本身就是值（expected="16K:never" → thp_anon = 16K:never）。
+    """
+    if p.get("value") is not None:
+        return str(p["value"])
+    expected = str(p["expected"]).strip()
+    prefix = f"{p['param']}="
+    if expected.startswith(prefix) and len(expected) > len(prefix):
+        return expected[len(prefix):]
+    return expected
+
+
 def build_bootconfig_text(params: Sequence[Dict[str, str]],
                          overrides: Optional[Dict[str, str]] = None) -> str:
     """官方 bootconfig 键 + kernel{param=value...}。
@@ -100,6 +117,8 @@ def build_bootconfig_text(params: Sequence[Dict[str, str]],
     overrides：直接改官方表里的键（同键覆盖，不在表里的追加）。用于
     androidboot.* 这类必须唯一、不能靠 kernel{} 追加的键——两处同时出现时
     init 取哪个值没有保证。
+
+    注入值见 _injected_value；absent 的项不注入（它要求的是这个参数不存在）。
     """
     lines = _read_table(official_table("bootconfig.txt")).splitlines()
     left = dict(overrides or {})
@@ -112,9 +131,9 @@ def build_bootconfig_text(params: Sequence[Dict[str, str]],
             out.append(ln)
     out.extend(f"{k}={v}" for k, v in left.items())
     text = "\n".join(out) + "\n"
-    if params:
-        body = "\n".join(f"{p['param']} = {p.get('value', p['expected'])}"
-                         for p in params if not p.get("absent"))
+    body = "\n".join(f"{p['param']} = {_injected_value(p)}"
+                     for p in params if not p.get("absent"))
+    if body:
         text += f"kernel {{\n{body}\n}}\n"
     return text
 

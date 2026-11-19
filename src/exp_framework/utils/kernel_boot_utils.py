@@ -8,40 +8,78 @@ experiment/platform.Platform 的两个方法：
     vendor_boot → fastboot 刷入 → 重启 → 回读"（那条链在 platform/pixel/boot.py）；
     cvd 只读 /proc/cmdline
 
-本模块只放跨平台通用的读回/比较。config["boot_params"] 每项 = {param, path(回读节点),
-expected, contains(可选, 子串匹配)}；每项返回 {param, expected, actual, ok} 并当场打印。
+本模块只放跨平台通用的读回/比较。config["boot_params"] 每项 = {param, expected}，另有三个
+可选字段：path（回读节点）、contains（旧写法：子串匹配）、absent（要求不存在，结果取反）。
+每项返回 {param, expected, actual, ok} 并当场打印。
+
+省略 path 的项读 /proc/cmdline，按 token **精确**匹配：expected 自带 '=' 时它本身就是一个
+token（cgroup_disable=memory），否则 token = "<param>=<expected>"（thp_anon=16K:never）。
+不做子串匹配——expected="memory" 不会被 cmdline 里的 cgroup.memory=nokmem 命中。
+显式写了 path 的老条目行为不变（严格相等，或 contains=true 时子串）。
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from exp_framework import transport
 from exp_framework.utils import device_nodes
 
+DEFAULT_PATH = "/proc/cmdline"
+
+
+def cmdline_token(p: Dict[str, Any]) -> str:
+    """这一项要求的完整 cmdline token。
+
+    expected 自带 '=' → 它本身就是 token（注入值和参数名不同，如 cgroup_disable=memory）；
+    否则 token = "<param>=<expected>"（如 thp_anon=16K:never）。
+    """
+    expected = str(p["expected"]).strip()
+    return expected if "=" in expected else f"{p['param']}={expected}"
+
 
 def _match_param(actual: str, p: Dict[str, Any]) -> bool:
-    """boot 参数校验：默认严格相等；contains=True 时做子串匹配
-    （用于 /proc/cmdline 这类整行内容，例如 thp_anon=16K:always）。"""
+    """boot 参数校验：旧写法严格相等（contains=true 做子串）；新写法按 cmdline token 精确匹配。
+
+    absent=true 时把结果取反——要求这个参数**不存在**（例如 memcg 开要求 cmdline 里
+    没有 cgroup_disable=memory）。
+    """
     if p.get("contains"):
         hit = str(p["expected"]) in actual
-    else:
+    elif p.get("path"):
         hit = actual == str(p["expected"]).strip()
+    else:
+        hit = cmdline_token(p) in actual.split()
     return (not hit) if p.get("absent") else hit
 
 
 def _line(p: Dict[str, Any], actual: str, ok: bool) -> None:
-    print(f"  {p['param']:<28s} = {actual!r:<38s} "
-          f"[{'OK' if ok else 'MISMATCH(期望=' + str(p['expected']) + ')'}]",
-          flush=True)
+    if ok:
+        verdict = "OK"
+    elif p.get("absent"):
+        verdict = f"MISMATCH(要求不存在 {p['param']})"
+    else:
+        verdict = f"MISMATCH(期望={p['expected']})"
+    print(f"  {p['param']:<28s} = {actual!r:<38s} [{verdict}]", flush=True)
 
 
 def read_params(serial: str, params: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """只读：回读每项节点并比较（逐项打印，全部打印，不静默）。"""
+    """只读：回读每项并比较（逐项打印，全部打印，不静默）。
+
+    省略 path 的项都读 /proc/cmdline：一次调用里只 cat 一次，多个参数共用。
+    """
     results: List[Dict[str, Any]] = []
+    cmdline: Optional[str] = None
     for p in params:
-        actual = device_nodes.read_node(serial, p["path"])
+        path = p.get("path")
+        if path:
+            actual = device_nodes.read_node(serial, path)
+        else:
+            if cmdline is None:
+                cmdline = device_nodes.read_node(serial, DEFAULT_PATH)
+            actual = cmdline
         ok = _match_param(actual, p)
-        _line(p, actual, ok)
+        # 新写法只关心那一个 token：命中就打印 token，不命中才打印整行（看设备上到底是什么）。
+        _line(p, actual if (path or not ok) else cmdline_token(p), ok)
         results.append({"param": p["param"], "expected": p["expected"],
                         "actual": actual, "ok": ok})
     return results
