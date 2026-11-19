@@ -146,6 +146,7 @@ _SPECS: Dict[str, Dict[str, Any]] = {
             "expected": {"type": "string", "required": True, "description": "期望值（读回匹配用）。"},
             "value": {"type": "string", "description": "写进 bootconfig 的值；不写时用 expected。用于“注入值”和“读回匹配串”不同的参数，例如 cgroup_disable：value=memory、expected=cgroup_disable=memory、contains=true。"},
             "contains": {"type": "boolean", "description": "为 true 时按子串匹配（适合 /proc/cmdline 这种整行内容）；默认严格相等。"},
+            "absent": {"type": "boolean", "description": "为 true 时要求“不存在”：匹配结果取反，且重打包时不会把这个 param 写进 bootconfig。用于要求 cmdline 里必须没有某个参数（例如 cgroup_disable=memory 表示 memcg 关，要求它不存在即 memcg 开）。"},
             "description": {"type": "string", "description": _DESC_DESC},
             "patch": {"type": "string", "description": _PATCH_DESC},
         },

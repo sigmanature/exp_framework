@@ -23,8 +23,10 @@ def _match_param(actual: str, p: Dict[str, Any]) -> bool:
     """boot 参数校验：默认严格相等；contains=True 时做子串匹配
     （用于 /proc/cmdline 这类整行内容，例如 thp_anon=16K:always）。"""
     if p.get("contains"):
-        return str(p["expected"]) in actual
-    return actual == str(p["expected"]).strip()
+        hit = str(p["expected"]) in actual
+    else:
+        hit = actual == str(p["expected"]).strip()
+    return (not hit) if p.get("absent") else hit
 
 
 def _line(p: Dict[str, Any], actual: str, ok: bool) -> None:

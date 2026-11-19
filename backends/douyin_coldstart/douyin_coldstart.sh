@@ -444,6 +444,9 @@ for i in $(seq 1 "$N"); do
   # -- Step 2: 保持亮屏 (稳定的显示信号, 避免 suspend 噪声)
   adbx shell "input keyevent 224" >/dev/null 2>&1
   adbx shell "su -c 'svc power stayon true'" >/dev/null 2>&1
+  # boot_params 触发的刷机/重启会回到锁屏；这里每轮先尝试清 keyguard
+  adbx shell "cmd window dismiss-keyguard" >/dev/null 2>&1
+  adbx shell "wm dismiss-keyguard" >/dev/null 2>&1
 
   # -- Step 3: 清 logcat 缓冲 (本轮 Displayed 行从干净缓冲里读)
   adbx logcat -c >/dev/null 2>&1
