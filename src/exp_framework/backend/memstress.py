@@ -94,6 +94,89 @@ def resolve_activity(serial: str, pkg: str) -> Optional[str]:
     return None
 
 
+def _launch_type_stats(path: Path) -> Dict[str, Any]:
+    """按“每个应用的第一次启动”和“后续启动”聚合，并给出保活率。
+
+    列：cycle, pos, comp, ltype, ts_start, elapsed_s[, am_total_ms]。
+    第 7 列是 am start -W 的 TotalTime（首帧口径）；旧产物没有该列，
+    此时只统计 elapsed。
+
+    cold 时延集合：每个应用第一次启动、且当时 ltype=cold。
+    hot 时延集合 ：第一次启动之后、当时 ltype=hot 的启动。
+    第一次之后又被判定为 cold 的启动（中途被杀）只进保活率分母，
+    不进 cold 时延集合，避免同一应用被算两次冷启动。
+    keep_alive = 后续启动中 hot 的次数 / 后续启动总次数。
+    """
+    if not path.exists():
+        return {}
+    rows: List[tuple] = []
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        fields = line.split("\t")
+        if len(fields) < 6:
+            continue
+        try:
+            ts = float(fields[4])
+            elapsed = float(fields[5])
+        except ValueError:
+            continue
+        tt_ms: Optional[int] = None
+        if len(fields) >= 7 and fields[6].strip():
+            try:
+                parsed = int(fields[6])
+            except ValueError:
+                parsed = 0
+            if parsed > 0:
+                tt_ms = parsed
+        rows.append((fields[2], fields[3], ts, elapsed, tt_ms))
+    if not rows:
+        return {}
+
+    def pct(values: List[float], q: float) -> float:
+        return round(values[min(len(values) - 1, int(len(values) * q))], 3)
+
+    def stats(group: List[tuple]) -> Dict[str, Any]:
+        elapsed = sorted(r[3] for r in group)
+        out: Dict[str, Any] = {
+            "count": len(group),
+            "elapsed_p50_s": pct(elapsed, 0.50),
+            "elapsed_p90_s": pct(elapsed, 0.90),
+            "elapsed_max_s": round(elapsed[-1], 3),
+        }
+        tt = sorted(r[4] for r in group if r[4] is not None)
+        if tt:
+            out.update({
+                "first_frame_p50_ms": pct(tt, 0.50),
+                "first_frame_p90_ms": pct(tt, 0.90),
+                "first_frame_max_ms": round(tt[-1], 3),
+            })
+        return out
+
+    by_comp: Dict[str, List[tuple]] = {}
+    for r in sorted(rows, key=lambda x: x[2]):
+        by_comp.setdefault(r[0], []).append(r)
+
+    cold_rows: List[tuple] = []
+    hot_rows: List[tuple] = []
+    retention_total = retention_hot = 0
+    for group in by_comp.values():
+        if group[0][1] == "cold":
+            cold_rows.append(group[0])
+        for r in group[1:]:
+            retention_total += 1
+            if r[1] == "hot":
+                retention_hot += 1
+                hot_rows.append(r)
+
+    out: Dict[str, Any] = {}
+    if cold_rows:
+        out["cold"] = stats(cold_rows)
+    if hot_rows:
+        out["hot"] = stats(hot_rows)
+    if retention_total:
+        out["keep_alive"] = round(retention_hot / retention_total, 3)
+    return out
+
+
 # ---------------- 设备端 cycle runner 脚本生成 ----------------
 
 def _generate_device_cycle_script(
@@ -310,10 +393,11 @@ for cycle in $(seq 1 $MAX_CYCLES); do
     fi
     ts_end=$(awk '{{print $1}}' /proc/uptime)
     elapsed=$(awk -v a="$ts_start" -v b="$ts_end" 'BEGIN {{printf "%.2f", b - a}}')
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$comp" "$_ltype" "$ts_start" "$elapsed" >> "$LTYPES"
     # am start -W 自报的 TotalTime（ms），和上面的 uptime elapsed 分开累计
     _tt=$(printf '%s\n' "$output" | awk -F: '/TotalTime/ {{gsub(/[^0-9]/,"",$2); print $2; exit}}')
     [ -z "$_tt" ] && _tt=0
+    # 第 7 列 = am TotalTime（ms，AMS 首帧口径）；旧产物只有前 6 列。
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$comp" "$_ltype" "$ts_start" "$elapsed" "$_tt" >> "$LTYPES"
     SUM_UP=$(awk -v a="$SUM_UP" -v b="$elapsed" 'BEGIN {{printf "%.2f", a + b}}')
     SUM_TT=$(awk -v a="$SUM_TT" -v b="$_tt" 'BEGIN {{printf "%.0f", a + b}}')
     [ "$_tt" -gt 0 ] && SUM_TT_N=$((SUM_TT_N + 1))
@@ -979,6 +1063,11 @@ rm -f "$PID"
                 launch_failures.append(done_text)
 
         timing: Dict[str, Any] = {}
+        # 冷/热分开的启动统计（elapsed=uptime 墙钟；first_frame=am TotalTime）。
+        # 旧产物的 launch_types.tsv 只有 6 列，first_frame 字段会自动缺省。
+        lt_stats = _launch_type_stats(self.work_dir / "launch_types.tsv")
+        if lt_stats:
+            timing["launch_by_type"] = lt_stats
         if len(cycle_start_ts) >= 2:
             deltas = [cycle_start_ts[i + 1] - cycle_start_ts[i]
                       for i in range(len(cycle_start_ts) - 1)]
@@ -1002,7 +1091,7 @@ rm -f "$PID"
                     "launch_p90_s": round(launch[int(len(launch) * 0.90)], 3),
                     "launch_max_s": round(launch[-1], 3),
                 }
-            timing = {
+            timing.update({
                 "total_cycles": num_cycles,
                 "total_elapsed_s": round(total_s, 3),
                 "total_elapsed_ms": round(total_s * 1000, 1),
@@ -1017,7 +1106,7 @@ rm -f "$PID"
                 "p95_cycle_s": round(deltas_sorted[int(n * 0.95)], 3),
                 "deltas_s": [round(x, 3) for x in deltas],
                 "unit": "seconds",
-            }
+            })
             timing.update(launch_stats)
             (self.work_dir / "cycle_timing.json").write_text(
                 json.dumps(timing, ensure_ascii=False, indent=2) + "\n",
