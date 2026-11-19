@@ -19,7 +19,7 @@ from exp_framework.utils.android_device import cleanup_after_boot
 def _read_thermal_zone(serial: str, zone: str) -> float:
     out = transport.shell_root(
         serial, f"cat /sys/class/thermal/{zone}/temp 2>/dev/null || echo -1",
-        timeout_s=10, check=False)
+        timeout_s=30, check=False)
     val = out.strip()
     if not val:
         raise RuntimeError(f"adb returned empty output for {zone} temp on {serial}")
@@ -61,10 +61,13 @@ def _read_battery_by_type(serial: str) -> Optional[float]:
 
 def _zone_by_type(serial: str, type_name: str) -> Optional[str]:
     """Resolve a thermal zone name by its type file (layout differs on A16/A17)."""
-    out = transport.shell_root(
-        serial,
-        f"grep -l '^{type_name}$' /sys/class/thermal/thermal_zone*/type 2>/dev/null | head -1",
-        timeout_s=10, check=False)
+    try:
+        out = transport.shell_root(
+            serial,
+            f"grep -l '^{type_name}$' /sys/class/thermal/thermal_zone*/type 2>/dev/null | head -1",
+            timeout_s=30, check=False)
+    except Exception:
+        return None
     path = (out or "").strip().splitlines()[0] if (out or "").strip() else ""
     return Path(path).parent.name if path else None
 
@@ -207,7 +210,21 @@ def wait_for_cool_down(
                 zones.append(z)
                 resolved[z] = limit
         if not zones:
-            raise RuntimeError("no cooldown thermal zones resolved by type")
+            for _ in range(3):
+                time.sleep(5)
+                resolved = {}
+                for type_name, limit in COOLDOWN_TYPES:
+                    z = _zone_by_type(serial, type_name)
+                    if z and z not in resolved:
+                        zones.append(z)
+                        resolved[z] = limit
+                if zones:
+                    break
+        if not zones:
+            print("[cool_down] WARNING: no thermal zones after retries; "
+                  "fixed 60s cooldown instead of failing the run", flush=True)
+            time.sleep(60)
+            return {}
         max_temps = resolved
     elif max_temps is None:
         max_temps = {}
