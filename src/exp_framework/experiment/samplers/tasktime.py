@@ -63,8 +63,13 @@ def resolve_tasktime_targets(serial: str, proc_names: Sequence[str],
 
 def _start_tasktime(serial: str, pids: str, interval_s: int = 2,
                     hist: bool = True, binary: Optional[str] = None):
-    """拉起 tasktime，返回 exec_proc 句柄（测试可替换）。"""
-    argv = ["-p", pids]
+    """拉起 tasktime，返回 exec_proc 句柄（测试可替换）。
+
+    pids 为空表示不传 -p：tasktime 进入 all-tgid 模式（需要新版二进制）。
+    """
+    argv: List[str] = []
+    if pids:
+        argv += ["-p", pids]
     if hist:
         argv.append("-H")
     argv.append(str(max(1, int(interval_s))))
@@ -201,6 +206,11 @@ class TasktimeSampler(Sampler):
             "default": True,
             "description": "目标解析失败时中止（false = 跳过并继续）",
         },
+        "all_tgids": {
+            "type": "boolean",
+            "default": False,
+            "description": "不传 -p，记录所有 tgid 的 direct reclaim 分布（需要支持 all-tgid 的新版 tasktime）",
+        },
     }
 
     def __init__(self, sess):
@@ -221,7 +231,7 @@ class TasktimeSampler(Sampler):
     def applies(self) -> bool:
         if not self.selected():
             return False
-        if not self._procs():
+        if not self._procs() and not bool(self.cfg.get("all_tgids", False)):
             print(f"[{self.sess.serial}] tasktime: 已启用但 procs 为空，没有采样目标，跳过",
                   file=sys.stderr)
             return False
@@ -229,22 +239,29 @@ class TasktimeSampler(Sampler):
 
     def start(self) -> None:
         serial = self.sess.serial
-        targets = resolve_tasktime_targets(
-            serial, self._procs(), strict=bool(self.cfg.get("strict", True)))
-        print(f"[{serial}] tasktime targets: "
-              + ", ".join(f"{t.name}={t.pid}" for t in targets),
-              file=sys.stderr)
-        self.targets = targets
+        all_tgids = bool(self.cfg.get("all_tgids", False))
+        if all_tgids:
+            self.targets = []
+            present = []
+            print(f"[{serial}] tasktime: all-tgid direct reclaim histogram mode "
+                  f"(no -p)", file=sys.stderr)
+        else:
+            targets = resolve_tasktime_targets(
+                serial, self._procs(), strict=bool(self.cfg.get("strict", True)))
+            print(f"[{serial}] tasktime targets: "
+                  + ", ".join(f"{t.name}={t.pid}" for t in targets),
+                  file=sys.stderr)
+            self.targets = targets
 
-        present = [t for t in targets if t.pid is not None]
-        absent = [t.name for t in targets if t.pid is None]
-        if absent:
-            print(f"[{serial}] tasktime: absent (skipped): {', '.join(absent)}",
-                  file=sys.stderr)
-        if not present:
-            print(f"[{serial}] tasktime: no traceable targets, sampler disabled",
-                  file=sys.stderr)
-            return
+            present = [t for t in targets if t.pid is not None]
+            absent = [t.name for t in targets if t.pid is None]
+            if absent:
+                print(f"[{serial}] tasktime: absent (skipped): {', '.join(absent)}",
+                      file=sys.stderr)
+            if not present:
+                print(f"[{serial}] tasktime: no traceable targets, sampler disabled",
+                      file=sys.stderr)
+                return
 
         pids = ",".join(str(t.pid) for t in present)
         self.handle = _start_tasktime(
@@ -262,9 +279,13 @@ class TasktimeSampler(Sampler):
                     f"tasktime 启动后立即退出 (exit_code={code})，"
                     f"日志已收回 {self.sess.out_dir / _DEV_NAME}"
                     f"（{', '.join(log) or '空'}）")
-        print(f"[{serial}] tasktime started: "
-              f"{', '.join(f'{t.name}({t.pid})' for t in present)}",
-              file=sys.stderr)
+        if all_tgids:
+            print(f"[{serial}] tasktime started: all-tgid DR histogram",
+                  file=sys.stderr)
+        else:
+            print(f"[{serial}] tasktime started: "
+                  f"{', '.join(f'{t.name}({t.pid})' for t in present)}",
+                  file=sys.stderr)
 
     def stop(self) -> None:
         """只停进程 + 收原始输出；解析放到 finalize。"""
