@@ -63,6 +63,16 @@
       "type": "integer",
       "default": 0,
       "description": "run 阶段 am start 之前 force-stop 全部三方后等待的秒数（0=不做）。用于不重启模式下压掉全量 force-stop 的瞬时尖峰"
+    },
+    "onboarding": {
+      "type": "boolean",
+      "default": false,
+      "description": "测量前先跑一次首启隐私/权限弹窗预处理（调用 onboarding_script）；只在 prepare_mode=none 生效"
+    },
+    "onboarding_script": {
+      "type": "string",
+      "default": "",
+      "description": "onboarding 包装脚本路径（onboard.sh），参数为 <serial> <package>"
     }
   },
   "prepare": "prepare.sh"

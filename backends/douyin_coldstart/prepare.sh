@@ -56,6 +56,18 @@ if [ "${EXPF_BACKEND_PREPARE_MODE:-reboot}" = "none" ]; then
     echo "APP_DIR=$ADIR"
   } > "$STATE_FILE"
   log "prepare_mode=none: no reboot; entry=$ENTRY dir=$ADIR state=$STATE_FILE"
+  # 首启隐私/权限弹窗预处理：测量前跑一次，run 阶段会 force-stop 目标再正式启动
+  ONBOARDING=${EXPF_BACKEND_ONBOARDING:-0}
+  ONBOARDING_SCRIPT=${EXPF_BACKEND_ONBOARDING_SCRIPT:-}
+  if [ "$ONBOARDING" = "1" ]; then
+    if [ -n "$ONBOARDING_SCRIPT" ] && [ -f "$ONBOARDING_SCRIPT" ]; then
+      log "onboarding: $ONBOARDING_SCRIPT serial=$SERIAL pkg=$APKG"
+      bash "$ONBOARDING_SCRIPT" "$SERIAL" "$APKG" || log "WARNING: onboarding failed rc=$?"
+      log "onboarding done"
+    else
+      log "WARNING: onboarding=1 but script missing: '${ONBOARDING_SCRIPT}'"
+    fi
+  fi
   exit 0
 fi
 
