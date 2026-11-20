@@ -67,7 +67,15 @@ expf sampling ~/runs/cfg.json --dry-run    # 只预览，不写文件
 `light` / `off` 只是把对应采样器的 `enabled` 置为 `false`，键和参数原样保留在合并结果里。
 切回 `full` 不需要重新补配置，`run_manifest.json` 里也能看到“这轮为什么没采”。
 
-## 5. 和 logcat / 崩溃检测的关系
+## 5. UI
+
+`expf ui` 的配置页顶部有“采样模式”下拉（`full` / `light` / `off`），语义与命令完全相同：
+
+- 只写 `sample_config.mode` 一个键，采样器的勾选与参数不动；
+- 配置里写的是旧的 `sample_config.enabled: false` 时，下拉显示 `off`；切到 `light` / `full` 会把 `enabled` 同步为 `true`；
+- 采样总开关取消勾选 = 不采样；重新勾选会恢复之前的模式，**不会**把你单独取消勾选的采样器重新打开。
+
+## 6. 和 logcat / 崩溃检测的关系
 
 `logcat` 不是 `sample_config` 里的可选采样器：后端解析出目标包就启动，用于崩溃检测。
 
