@@ -306,7 +306,7 @@ class TasktimeSampler(Sampler):
 
     def finalize(self) -> None:
         """所有采样器停完后解析，不拉长采集窗口。"""
-        if not self.targets:
+        if not self.targets and not bool(self.cfg.get("all_tgids", False)):
             return
         report = _finish_tasktime(self._raw_text, self.targets)
         if not report:
