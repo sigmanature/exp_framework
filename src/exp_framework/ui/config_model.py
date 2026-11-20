@@ -53,6 +53,10 @@ _SECTION_CHILD_KEYS = {"backend", "platform", "exp_ctx", "precondition",
 # ---- 采样主开关路径：取消勾选 = 输出 {"enabled": false}（框架级关断）----
 MASTER_GATE_PATH = "sample_config"
 
+# ---- 采样模式：sample_config.mode = full / light / off（与 expf sampling 命令同一语义）----
+SAMPLE_MODE_PATH = "sample_config.mode"
+SAMPLE_MODES = ("full", "light", "off")
+
 # ---- 工具栏联动字段：path -> 说明 ----
 SYNC_PATHS = {
     "config.exp_ctx.platform": "实验平台/队列域（工具栏管理）",
@@ -131,14 +135,25 @@ def package_param_specs() -> Dict[str, Dict[str, Dict[str, Any]]]:
     return out
 
 
+def _sampling_mode_spec() -> Dict[str, Any]:
+    """采样模式字段的规格（枚举与说明都来自核心声明，UI 不另写一份）。"""
+    from exp_framework.experiment import schema
+    s = schema.spec("mode") or {}
+    return {"type": "string", "enum": list(s.get("enum") or SAMPLE_MODES),
+            "description": s.get("description", "")}
+
+
 def param_spec_for_path(path: str, specs: Dict[str, Dict[str, Dict[str, Any]]],
                         backend_name: str = "", platform_name: str = "") -> Optional[Dict[str, Any]]:
     """配置树路径 → 该节点对应的包参数规格（数组元素 `[i]` → 数组 items 的规格，含 enum）。
 
+    sample_config.mode                      → 采样模式的固定枚举（full/light/off）
     sample_config.<采样器>.<参数>[.[i]]       → sampler:<采样器> 的 params
     config.backend.config.<参数>[.[i]]        → backend:<backend_name> 的 params
     config.platform.<参数>[.[i]]              → platform:<platform_name> 的 params
     后端名/平台名不在路径里（在 config.backend.name / config.exp_ctx.platform），所以由调用方传入。"""
+    if path == SAMPLE_MODE_PATH:
+        return _sampling_mode_spec()
     segs = path.split(".")
     elem = bool(segs) and segs[-1].startswith("[") and segs[-1].endswith("]")
     if elem:
@@ -225,6 +240,7 @@ class ConfigTreeModel(QAbstractItemModel):
         self._root = Node("\0root", None, "dict", None)
         self._edits: Dict[str, Any] = {}
         self._name: str = ""  # name：独立大标题，不建树节点
+        self._last_mode: str = "full"  # 主开关 关→开 时恢复到的模式
         self._gray = QBrush(QColor(120, 120, 120))
         self._blue = QBrush(QColor(40, 90, 160))
 
@@ -248,6 +264,7 @@ class ConfigTreeModel(QAbstractItemModel):
         self._mark_sync(self._root, "")
         self._mark_gated(self._root, "")
         self._mark_params()
+        self._last_mode = self.sampling_mode()
         self._edits = {}
         self.endResetModel()
 
@@ -303,6 +320,7 @@ class ConfigTreeModel(QAbstractItemModel):
         （_prune 对未勾节点的默认行为），不需要也不应该往里注入 enabled:false
         （校验器会拒绝 cycle_sample.enabled 之类的注入）。模板里用户自己写的
         `enabled` 布尔只是普通字段，可编辑。
+        `mode`（full/light/off）是采样模式，由配置面板顶部的下拉统一管理。
         """
         for c in node.children:
             path = f"{prefix}.{c.key}" if prefix else c.key
@@ -312,6 +330,111 @@ class ConfigTreeModel(QAbstractItemModel):
                 for x in c.children:
                     if x.key == "enabled" and x.ntype == "bool":
                         x.sync = "enabled（随容器勾选联动，勿手改）"
+                    elif x.key == "mode":
+                        x.sync = "采样模式（用配置面板顶部的下拉切换）"
+                c.checked = (Qt.Unchecked if self._mode_of_section(c) == "off"
+                             else Qt.Checked)
+
+    def _sample_config_node(self) -> Optional[Node]:
+        sc = self.find_path("sample_config")
+        return sc if sc is not None and sc.ntype == "dict" else None
+
+    @staticmethod
+    def _child(node: Node, key: str) -> Optional[Node]:
+        return next((c for c in node.children if c.key == key), None)
+
+    def _mode_of_section(self, sc: Node) -> str:
+        """一个 sample_config 段的有效模式：主开关关 > enabled=false > mode > full。"""
+        if sc.gated and sc.checked == Qt.Unchecked:
+            return "off"
+        en = self._child(sc, "enabled")
+        if en is not None and en.ntype == "bool" and en.value is False:
+            return "off"
+        md = self._child(sc, "mode")
+        mode = str(md.value or "") if md is not None else "full"
+        return mode if mode in SAMPLE_MODES else "full"
+
+    def sampling_mode(self) -> str:
+        """当前有效采样模式；语义与框架 resolve_sample_config 一致。"""
+        sc = self._sample_config_node()
+        return "full" if sc is None else self._mode_of_section(sc)
+
+    def set_sampling_mode(self, mode: str) -> bool:
+        """切换采样模式：只动 sample_config.mode（必要时新建），并同步老 enabled。
+
+        full=全采、light=只采声明轻量的采样器、off=不采样。配置里没列任何
+        采样器时也允许切换；切到 light/off 会建出 sample_config.mode，切回
+        full 时若本来没有 mode 就不再写多余的键。
+        """
+        if mode not in SAMPLE_MODES:
+            return False
+        sc = self._sample_config_node()
+        if sc is None:
+            if self.find_path("sample_config") is not None:
+                return False          # 不是对象：不猜，交校验器报错
+            sc = self._insert_dict_child(self._root, "sample_config", {})
+        # 空 section 在 load 时不会被 _mark_gated 标到；一旦用模式开关动它，
+        # 就按 gated 语义导出（off 时保留 {"enabled": false, "mode": "off"}）。
+        sc.gated = True
+        if mode != "off":
+            self._last_mode = mode
+        self._apply_sampling_mode(
+            sc, mode,
+            create_mode=(mode != "full" or self._child(sc, "mode") is not None))
+        self.edited.emit()
+        return True
+
+    def _apply_sampling_mode(self, sc: Node, mode: str, *,
+                             create_mode: bool) -> None:
+        md = self._child(sc, "mode")
+        if md is None and create_mode:
+            md = self._insert_dict_child(sc, "mode", mode)
+            md.spec = _sampling_mode_spec()
+        if md is not None:
+            md.sync = "采样模式（用配置面板顶部的下拉切换）"
+            if md.checked != Qt.Checked:
+                md.checked = Qt.Checked
+                self._emit_node(md)
+            if md.value != mode:
+                md.value = mode
+                self._emit_node(md)
+        en = self._child(sc, "enabled")
+        if en is not None and en.ntype == "bool":
+            want = mode != "off"
+            if en.value != want:
+                en.value = want
+                self._emit_node(en)
+        want_check = Qt.Checked if mode != "off" else Qt.Unchecked
+        if sc.checked != want_check:
+            sc.checked = want_check
+            self._emit_node(sc)
+        self._emit_ancestors(sc)
+
+    def _insert_dict_child(self, parent: Node, key: str, value: Any) -> Node:
+        """运行时给对象加一个子键（只用于采样模式这种 UI 级开关）。"""
+        row = len(parent.children)
+        self.beginInsertRows(self._container_idx(parent), row, row)
+        child = build_node(key, value, parent)
+        child.row = row
+        child.checked = (Qt.Unchecked if parent.checked == Qt.Unchecked
+                         else Qt.Checked)
+        parent.children.append(child)
+        self.endInsertRows()
+        self._rederive_up(parent)
+        return child
+
+    def _set_gated_check(self, sc: Node, state: Qt.CheckState) -> None:
+        """主开关：只切自己，不把子项全部打开/关闭（否则重新打开会悄悄全采）。"""
+        if state == Qt.Unchecked:
+            cur = self._mode_of_section(sc)
+            if cur != "off":
+                self._last_mode = cur
+            self._apply_sampling_mode(sc, "off", create_mode=False)
+        else:
+            mode = self._last_mode if self._last_mode in SAMPLE_MODES else "full"
+            self._apply_sampling_mode(sc, "full" if mode == "off" else mode,
+                                      create_mode=False)
+        self.edited.emit()
 
     def _gated_enabled_value(self, node: Node) -> Any:
         """gated 容器输出用 enabled 值：未勾=必 false；勾了=用模板/联动值。"""
@@ -510,7 +633,14 @@ class ConfigTreeModel(QAbstractItemModel):
     # ---------------- 勾选传播 ----------------
 
     def set_checked(self, node: Node, state: Qt.CheckState) -> None:
-        """勾选/取消：向下传播到全部后代，向上重算三态；按受影响范围发信号。"""
+        """勾选/取消：向下传播到全部后代，向上重算三态；按受影响范围发信号。
+
+        采样总开关（gated）例外：只切自己，不传播到采样器子树——否则
+        “关掉再打开”会把用户单独取消勾选的采样器悄悄全部打开。
+        """
+        if node.gated:
+            self._set_gated_check(node, state)
+            return
         self._set_subtree(node, state)
         p = node.parent
         while p is not None and p is not self._root:
@@ -606,10 +736,12 @@ class ConfigTreeModel(QAbstractItemModel):
     def _prune(self, node: Node) -> Any:
         if node.gated:
             # 开关型容器：永不因自身未勾而剔除（深合并回落默认=违背关断意图）。
-            # 未勾 = 框架级关断，只留 {"enabled": false} 骨架，不下钻子树；
+            # 未勾 = 框架级关断，只留 {"enabled": false} 骨架（有 mode 时一并写 off）；
             # 勾选 = enabled 用模板/联动值，子项按各自勾选输出。
             d: Dict[str, Any] = {"enabled": self._gated_enabled_value(node)}
             if node.checked == Qt.Unchecked:
+                if self._child(node, "mode") is not None:
+                    d["mode"] = "off"
                 return d
             for c in node.children:
                 if c.key == "enabled" and c.ntype == "bool":

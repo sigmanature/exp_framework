@@ -170,6 +170,89 @@ class UiExportTest(unittest.TestCase):
         self.assertFalse(hasattr(cm, "NAME_KEYS") or hasattr(cm, "RUNTIME_TOP_KEYS"),
                          "旧键兼容常量应已删除")
 
+    # ---------------- 采样模式（full / light / off）----------------
+
+    def test_sampling_mode_roundtrip(self):
+        m = self.load(ROOT / "config" / "default_memstress_manifest.json")
+        self.assertEqual(m.sampling_mode(), "full")
+        self.assertTrue(m.set_sampling_mode("light"))
+        sc = _export(m)["sample_config"]
+        self.assertEqual(sc["mode"], "light")
+        validate_config(_export(m))
+        self.assertTrue(m.set_sampling_mode("off"))
+        sc = _export(m)["sample_config"]
+        self.assertIs(sc["enabled"], False)
+        self.assertEqual(sc["mode"], "off")
+        validate_config(_export(m))
+        self.assertTrue(m.set_sampling_mode("full"))
+        self.assertEqual(_export(m)["sample_config"]["mode"], "full")
+        validate_config(_export(m))
+
+    def test_master_switch_keeps_individual_sampler_checks(self):
+        m = self.load(ROOT / "config" / "default_memstress_manifest.json")
+        sc = m.find_path("sample_config")
+        victims = [c for c in sc.children
+                   if c.children and c.key not in ("enabled", "cycle_sample")]
+        self.assertTrue(victims)
+        v = victims[0]
+        m.set_checked(v, Qt.Unchecked)
+        self.assertNotIn(v.key, _export(m)["sample_config"])
+        m.set_checked(sc, Qt.Unchecked)
+        m.set_checked(sc, Qt.Checked)
+        self.assertNotIn(v.key, _export(m)["sample_config"],
+                         "重新打开采样总开关不应把单独取消的采样器打开")
+        validate_config(_export(m))
+
+    def test_legacy_enabled_false_is_off_and_switching_to_light_clears_it(self):
+        cfg = {"config_version": 2,
+               "config": {"exp_ctx": {"exp_name": "t", "platform": "pixel"},
+                          "backend": {"name": "prepare_only", "config": {}}},
+               "sample_config": {"enabled": False, "vmstat": {}}}
+        from exp_framework.ui import config_model as cm
+        m = cm.ConfigTreeModel()
+        m.load(cfg)
+        self.assertEqual(m.sampling_mode(), "off")
+        self.assertNotEqual(m.find_path("sample_config").checked, Qt.Checked)
+        self.assertTrue(m.set_sampling_mode("light"))
+        out = _export(m)["sample_config"]
+        self.assertIs(out["enabled"], True)
+        self.assertEqual(out["mode"], "light")
+        validate_config(_export(m))
+
+    def test_a_config_without_sample_config_can_still_get_a_mode(self):
+        cfg = {"config_version": 2,
+               "config": {"exp_ctx": {"exp_name": "t", "platform": "pixel"},
+                          "backend": {"name": "prepare_only", "config": {}}}}
+        from exp_framework.ui import config_model as cm
+        m = cm.ConfigTreeModel()
+        m.load(cfg)
+        self.assertEqual(m.sampling_mode(), "full")
+        self.assertIsNone(m.find_path("sample_config"))
+        self.assertTrue(m.set_sampling_mode("light"))
+        self.assertEqual(_export(m)["sample_config"],
+                         {"enabled": True, "mode": "light"})
+        validate_config(_export(m))
+
+
+@unittest.skipUnless(HAVE_QT, "未安装 PySide6")
+class ConfigPanelSamplingModeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_combo_reflects_and_sets_the_mode(self):
+        from exp_framework.ui.config_panel import ConfigPanel
+        path = ROOT / "config" / "default_memstress_manifest.json"
+        panel = ConfigPanel()
+        self.addCleanup(panel.close)
+        panel.load(json.loads(path.read_text(encoding="utf-8")), str(path))
+        self.assertEqual(panel.mode_combo.currentText(), "full")
+        panel.mode_combo.setCurrentText("light")
+        self.assertEqual(panel.model.sampling_mode(), "light")
+        self.assertEqual(panel.model.prune_to_config()["sample_config"]["mode"], "light")
+        panel.mode_combo.setCurrentText("off")
+        self.assertEqual(panel.model.sampling_mode(), "off")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from PySide6.QtCore import QModelIndex, Qt, QTimer, Signal
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMenu,
+from PySide6.QtWidgets import (QApplication, QComboBox, QHBoxLayout, QLabel,
+                               QLineEdit, QListWidget, QListWidgetItem, QMenu,
                                QMessageBox, QSplitter, QTreeView, QVBoxLayout,
                                QWidget)
 
@@ -35,6 +35,7 @@ class ConfigPanel(QWidget):
         self.proxy = ConfigFilterProxy(self.model)
         self.proxy.setParent(self)
         self.model.edited.connect(self.edited)
+        self.model.edited.connect(self._refresh_sampling_mode)
         self.path: Optional[str] = None
 
         outer = QHBoxLayout(self)
@@ -73,6 +74,17 @@ class ConfigPanel(QWidget):
         self.section_label = QLabel("全部字段")
         self.section_label.setObjectName("subtitle")
         blay.addWidget(self.section_label)
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("采样模式"))
+        self.mode_combo = QComboBox()
+        for name in ("full", "light", "off"):
+            self.mode_combo.addItem(name)
+        self.mode_combo.currentTextChanged.connect(self._on_sampling_mode_changed)
+        mode_row.addWidget(self.mode_combo)
+        self.mode_hint = QLabel("full=全采 · light=只采 vmstat + 声明轻量的采样器 · off=不采样")
+        self.mode_hint.setObjectName("hint")
+        mode_row.addWidget(self.mode_hint, 1)
+        blay.addLayout(mode_row)
         frow = QHBoxLayout()
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText("过滤当前分区字段（键名 / 路径 / 值）")
@@ -119,9 +131,41 @@ class ConfigPanel(QWidget):
         name = self.model.name()
         self.title_label.setText(name or Path(path).stem)
         self._refresh_sections(keep_selection=keep_checks)
+        self._refresh_sampling_mode()
 
     def set_field_count(self, n: int) -> None:
         self.field_count_label.setText(f"最终配置 {n} 个键")
+
+    # ---------------- 采样模式 ----------------
+
+    def _refresh_sampling_mode(self) -> None:
+        """下拉对齐模型里的有效模式（加载、主开关、树内编辑后都走这里）。"""
+        if not hasattr(self, "mode_combo"):
+            return
+        sc = self.model.find_path("sample_config")
+        usable = sc is None or sc.ntype == "dict"
+        self.mode_combo.setEnabled(usable)
+        if not usable:
+            self.mode_combo.setToolTip("config.sample_config 不是对象，无法切换采样模式")
+            return
+        mode = self.model.sampling_mode()
+        self.mode_combo.blockSignals(True)
+        try:
+            i = self.mode_combo.findText(mode)
+            if i >= 0:
+                self.mode_combo.setCurrentIndex(i)
+        finally:
+            self.mode_combo.blockSignals(False)
+        self.mode_combo.setToolTip(
+            "切换 sample_config.mode：full=按配置全采 · light=只采 vmstat 与"
+            "声明 light 的采样器 · off=不采样（工作负载照跑）")
+
+    def _on_sampling_mode_changed(self, mode: str) -> None:
+        if not self.model.set_sampling_mode(mode):
+            self._refresh_sampling_mode()
+            return
+        # 没写过 sample_config 的配置，切模式时会建出这个分区——左栏跟着刷新。
+        self._refresh_sections(keep_selection=True)
 
     # ---------------- 分区 ----------------
 
