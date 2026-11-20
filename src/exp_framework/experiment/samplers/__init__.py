@@ -13,6 +13,7 @@ import 本包即触发各模块的 @register_sampler 副作用。**启动顺序�
 它读不到 /proc/lock_stat 就在写任何基线文件之前中止。
 """
 from . import tasktime    # noqa: F401
+from . import drprof      # noqa: F401
 from . import trace       # noqa: F401
 from . import simpleperf  # noqa: F401
 from . import lock_stat   # noqa: F401
