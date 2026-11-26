@@ -241,16 +241,43 @@ def wait_for_cool_down(
     stable_abs = 0
     prev_temps = None
     plateau_run = 0
+    offline_run = 0
+    empty_run = 0
     while True:
         if stop_event is not None and stop_event.is_set():
             print("[cool_down] aborted by stop signal", flush=True)
             return {z: -1.0 for z in zones}
+
+        # A device that falls off adb must fail the run instead of spinning
+        # here forever: max_wait_s=None means "cool until the thresholds are
+        # met", and with no device the thresholds are never met.
+        if not transport.is_online(serial):
+            offline_run += 1
+            print(f"[cool_down] device offline ({offline_run}/3)", flush=True)
+            if offline_run >= 3:
+                raise RuntimeError(
+                    f"device lost: {serial} went offline during cool_down")
+            sleep_interruptible(stop_event, poll_s)
+            continue
+        offline_run = 0
 
         temps = {}
         for z in zones:
             val = _read_thermal_opt(serial, z)
             if val is not None:
                 temps[z] = val
+
+        # Online but unreadable (broken su / missing thermal zone): also fail
+        # instead of looping forever. Six polls is about one minute at the
+        # default 10 s interval.
+        if not temps:
+            empty_run += 1
+            print(f"[cool_down] no thermal data ({empty_run}/6)", flush=True)
+            if empty_run >= 6:
+                raise RuntimeError(
+                    f"cool_down: no thermal data from {serial} for {empty_run} polls")
+        else:
+            empty_run = 0
 
         skin_temps = {}
         for alias, z in skin_zones:
