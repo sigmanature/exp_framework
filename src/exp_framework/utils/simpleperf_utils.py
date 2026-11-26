@@ -173,16 +173,29 @@ def _pid(serial: str) -> str:
 
 
 def stop(serial: str, cfg: Dict[str, Any], out_dir: Path,
-         wait_timeout_s: int = 30) -> Optional[Path]:
+         wait_timeout_s: int = 180) -> Optional[Path]:
     """停采集、等 data 落盘、pull 到 out_dir/<out>。返回本地路径（失败 None）。"""
     if not is_enabled(cfg):
         return None
     pid = _pid(serial)
     if pid.isdigit():
-        # duration_s==0 时进程仍在跑，SIGINT 让它收尾写文件；>0 时通常已自行退出
+        # duration_s==0 时进程仍在跑，SIGINT 让它收尾写文件；>0 时通常已自行退出。
+        # 必须等进程真正退出（post-processing 结束）再 pull：只看文件大小会
+        # 在录制中途 buffer 不变时误判为“已稳定”，拉到截断的 data。
         _root(serial, f"kill -INT {pid} 2>/dev/null; true")
+        alive = ""
+        deadline = time.monotonic() + wait_timeout_s
+        while time.monotonic() < deadline:
+            alive = _root(serial,
+                          f"kill -0 {pid} 2>/dev/null && echo alive").strip()
+            if not alive:
+                break
+            time.sleep(2)
+        if alive:
+            print(f"[simpleperf] still running after {wait_timeout_s}s "
+                  f"(pid {pid}); pulling may be incomplete", flush=True)
     remote = dev_out(cfg)
-    deadline = time.monotonic() + wait_timeout_s
+    deadline = time.monotonic() + 15
     last_size = -1
     while time.monotonic() < deadline:
         size = _root(serial, f"stat -c %s {remote} 2>/dev/null || echo -1").strip()
