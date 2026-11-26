@@ -85,6 +85,7 @@ def _build_script(cfg: Dict[str, Any]) -> str:
     wait_s = int(cfg.get("wait_s") or 0)
     pid_file = str(cfg.get("target_pid_file") or "").strip()
     extra = str(cfg.get("extra_args") or "")
+    system_wide = bool(cfg.get("system_wide"))
     if pid_file and wait_s <= 0:
         wait_s = 30
 
@@ -97,7 +98,11 @@ def _build_script(cfg: Dict[str, Any]) -> str:
         args.append(extra)
     argv = " ".join(args)
 
-    if pid_file:
+    if system_wide:
+        # -a avoids the per-thread record corruption seen on the 6.18 kernel;
+        # the report side filters by the kswapd pid instead of comm.
+        pid_line = ""
+    elif pid_file:
         # backend 在 spawn 进程后写 PID 文件；sampler 轮询到后 attach。
         # 不依赖 comm 名，也不怕进程在 sampler.start() 之后才启动。
         pid_line = (
@@ -134,6 +139,7 @@ def _build_script(cfg: Dict[str, Any]) -> str:
                     f'if [ -z "$PID" ]; then echo "target {target} not running" '
                     f'>> {LOGF}; exit 1; fi')
 
+    target_args = "-a" if system_wide else '-p "$PID"'
     return f"""#!/system/bin/sh
 # auto-generated simpleperf capture probe
 echo $$ > {PIDF}
@@ -141,8 +147,8 @@ DEV_OUT={dev_out(cfg)}
 {pid_line}
 # su 的 cwd 是只读 '/'，simpleperf 需要一个可写目录
 cd {DEV_DIR} || exit 1
-echo "simpleperf record -p $PID {argv} -o $DEV_OUT" >> {LOGF}
-exec /system/bin/simpleperf record -p "$PID" -o "$DEV_OUT" {argv}
+echo "simpleperf record {target_args} {argv} -o $DEV_OUT" >> {LOGF}
+exec /system/bin/simpleperf record {target_args} -o "$DEV_OUT" {argv}
 """
 
 
