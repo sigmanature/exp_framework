@@ -80,9 +80,13 @@ note "[param] feature_multi_pages_bypass = $have_bypass"
 # 只有 16k_no_bypass 依赖大块压缩，必须显式拒绝。
 if [ "$have_bypass" = yes ]; then
     got_bypass=$(cat /proc/sys/vm/zram_multi_pages_bypass)
-    [ "$got_bypass" = "$WANT_BYPASS" ] || die \
-        "mode=$MODE 要求 zram_multi_pages_bypass=$WANT_BYPASS，实测 $got_bypass；检查 config.zram.multi_pages_bypass"
-    log "zram_multi_pages_bypass=$got_bypass（符合 mode=$MODE）"
+    # 框架在第 4 步（prepare 之后）才写 config.zram，这里读到的是上一轮遗留值，
+    # 只提示不拦；权威校验在 device_run_bench.sh（那时 config.zram 已生效）。
+    if [ "$got_bypass" = "$WANT_BYPASS" ]; then
+        log "zram_multi_pages_bypass=$got_bypass（符合 mode=$MODE）"
+    else
+        log "WARN: zram_multi_pages_bypass=$got_bypass，mode=$MODE 期望 $WANT_BYPASS；以 run 前校验为准"
+    fi
 else
     case "$MODE" in
         16k_no_bypass) die "mode=$MODE 需要 /proc/sys/vm/zram_multi_pages_bypass，本内核没有（没有多页压缩补丁）" ;;
