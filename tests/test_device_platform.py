@@ -96,6 +96,17 @@ class ApplyConfigTest(unittest.TestCase):
             self.assertIsNone(dp.apply_device_platform(cfg, "X1"))
         self.assertEqual(cfg["config"]["exp_ctx"]["platform"], "pixel")
 
+    def test_variant_platform_on_same_product_is_kept(self):
+        """显式选 private_device_image 时不能被基础平台 private_device 误判为冲突。"""
+        from exp_framework.experiment.platform import PLATFORM_REGISTRY
+        if "private_device_image" not in PLATFORM_REGISTRY:
+            self.skipTest("用户插件 private_device_image 未加载")
+        cfg = {"config": {"exp_ctx": {"platform": "private_device_image"}}}
+        with mock.patch.object(dp, "infer_platform",
+                               return_value=("private_device", "product")):
+            self.assertIsNone(dp.apply_device_platform(cfg, "V1"))
+        self.assertEqual(cfg["config"]["exp_ctx"]["platform"], "private_device_image")
+
     def test_non_adb_transport_is_not_inferred(self):
         cfg = {"config": {"exp_ctx": {"platform": "linux"},
                           "transport": {"name": "ssh"}}}

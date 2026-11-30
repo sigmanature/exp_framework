@@ -37,6 +37,24 @@ def platform_for_product(product: str) -> str:
     return ""
 
 
+def platform_compatible_with(name: str, hint: str) -> bool:
+    """判断平台 name 是否与推断结果 hint 属于同一类设备。
+
+    用于配置显式写了变体平台（如 private_device_image）时：只要该变体声明的 product
+    映射回同一个基础平台，就允许继续，不改写用户显式写的平台名。
+    """
+    import exp_framework.platform  # noqa: F401  (注册副作用)
+    from exp_framework.experiment.platform import PLATFORM_REGISTRY
+
+    cls = PLATFORM_REGISTRY.get(str(name or ""))
+    if cls is None or not hint:
+        return False
+    for product in getattr(cls, "device_products", ()):
+        if platform_for_product(str(product)) == hint:
+            return True
+    return False
+
+
 def adb_device_infos(adb_bin: Optional[str] = None) -> List[Dict[str, str]]:
     """`adb devices -l` 的结构化结果（serial/state/product/model/...）。"""
     from exp_framework.transport import create_transport
@@ -110,6 +128,9 @@ def apply_device_platform(cfg: Dict[str, Any], serial: str) -> Optional[str]:
     if not hint:
         return None
     if declared and declared != hint:
+        if platform_compatible_with(declared, hint):
+            # 显式写的变体平台（如 private_device_image）与基础平台同源，保留用户选择。
+            return None
         return (f"设备 {serial} 的 product 推断为 {hint} 平台，"
                 f"但配置 exp_ctx.platform={declared}；请改配置或换设备")
     ctx["platform"] = hint
