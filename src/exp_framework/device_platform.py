@@ -28,7 +28,13 @@ def platform_for_product(product: str) -> str:
         if p in {str(x).strip().lower()
                  for x in getattr(cls, "device_products", ())}
     ]
-    return matched[0] if len(matched) == 1 else ""
+    if len(matched) == 1:
+        return matched[0]
+    # 多个平台声明同一 product 时（如 private_device 与用户插件 private_device_image），
+    # 平台名与 product 完全相同的那个优先；变体平台需要显式指定。
+    if len(matched) > 1 and p in matched:
+        return p
+    return ""
 
 
 def adb_device_infos(adb_bin: Optional[str] = None) -> List[Dict[str, str]]:

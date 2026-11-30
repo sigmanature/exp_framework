@@ -32,10 +32,18 @@ class ProductMappingTest(unittest.TestCase):
         self.assertEqual(dp.platform_for_product("oriole"), "pixel")
         self.assertEqual(dp.platform_for_product("cvd"), "cvd")
         self.assertEqual(dp.platform_for_product("private_device"), "private_device")
+        self.assertEqual(dp.platform_for_product("private_device"), "private_device")
 
     def test_undeclared_or_empty_product_is_unknown(self):
         self.assertEqual(dp.platform_for_product("unknown_board"), "")
         self.assertEqual(dp.platform_for_product(""), "")
+
+    def test_exact_name_beats_a_variant_claiming_the_same_product(self):
+        """private_device 真机同时被 private_device / private_device_image 声明时，必须选中 private_device。"""
+        from exp_framework.experiment.platform import PLATFORM_REGISTRY
+        if "private_device_image" not in PLATFORM_REGISTRY:
+            self.skipTest("用户插件 private_device_image 未加载")
+        self.assertEqual(dp.platform_for_product("private_device"), "private_device")
 
 
 class InferTest(unittest.TestCase):
