@@ -35,6 +35,11 @@
 在线设备按 `adb devices -l` 的 product 查表；离线设备用历史里的平台。**不在任何平台声明里的 product（例如小米 `unknown_board`）
 就是 unknown**：列表里保留、不自动切平台、入队也不拦，由用户自己负责。
 
+同一个 product 被多个平台声明时，按继承关系收敛：**插件变体**（用 `class Variant(Base)` 继承基础平台，
+因而继承了它的 `device_products`，如 `pixel_boot_image` 之于 `pixel`、`private_device_image` 之于 `private_device`）
+不改变设备身份，推断结果给基础平台；变体平台只有配置里显式写 `exp_ctx.platform` 才会用，且不会被当成冲突。
+互不继承的平台（不是同一类设备）抢同一 product 时不猜，仍返回 unknown。
+
 CLI 和 UI 共用这份推断：`expf devices` 直接列出在线设备与推断结果；`status/peek/log/wait-free` 不给
 `--platform` 时先按 product 推断、再退回队列历史；`enqueue/check/apply/sample/run` 会先按 `--serial` 推断，
 配置里没写平台就补上，写了但与设备冲突就拒绝（避免把 Pixel 的节点写到别的机器）。
@@ -89,7 +94,7 @@ config.transport(ssh): 未知参数 'prot'（是不是 'port'？）；已声明:
 
 只有配了 `password_file` 才会用密码，且**密码永远不出现在**命令行、环境变量的值、配置、`run_manifest.json`、日志里：
 
-- 配置里只有文件**路径**（`run_manifest.json` 会记录完整配置，log_view 还会把它放到网页上，所以密码本身绝不能进配置）。
+- 配置里只有文件**路径**（`run_manifest.json` 会记录完整配置，配置还会被复制、分享，所以密码本身绝不能进配置）。
 - 认证走 OpenSSH 的 `SSH_ASKPASS` 机制（8.4+ 的 `SSH_ASKPASS_REQUIRE=force`）：框架生成一个只含 `cat "$EXPF_SSH_PASSWORD_FILE"` 的小脚本
   （`~/.cache/expf/ssh/askpass.sh`，权限 700），ssh 需要密码时调用它。环境变量里放的是密码**文件的路径**。
 - 密码只在建立主连接时用一次。
@@ -110,11 +115,31 @@ config.transport(ssh): 未知参数 'prot'（是不是 'port'？）；已声明:
 | `push(serial, local, remote)` / `pull(serial, remote, local)` | 语义同 `adb push/pull`：目录拷进已存在的目标目录时落在 `目标/末段名`；失败不抛，返回非 0 + stderr |
 | `is_online(serial)` | 设备现在能不能用 |
 | `ensure_privilege(serial)` | 探测并记住特权模式（`run(root=True)` 之前必须调用）；没有可用方式抛 `RuntimeError` |
+| `ensure_privilege_if_possible(serial)`（可选，有默认实现） | 尽量拿特权；拿不到而 `privilege_optional = True` 时记成无特权模式并返回原因，否则照抛。local / ssh 是 True，adb 是 False |
 
 可选：`ensure_available()`（本机需要的工具在不在）、`devices()`（能枚举的设备）、`scratch_dir`（设备侧暂存目录，默认 `/tmp`）。
 
 所有传输都必须满足的行为（`tests/test_transport_contract.py` 对三种内置传输跑同一批用例）：命令的标准输入一律是 `/dev/null`
 （否则 `adb shell`/`ssh` 会吃掉调用者终端上的键盘输入）、超时/中断要杀整个进程树、特权命令在探测前调用是**报错**而不是悄悄降级。
+
+### 特权按需（local / ssh）
+
+以前 runner 一启动就探测特权，没有 root 也没有免密 sudo 就直接退出，哪怕这次只是只读采样——没有真机、想在自己的 Linux 机器上先试一下的人，
+第一条命令就失败。现在：
+
+- **`local` / `ssh` 拿不到特权时不再一律退出**：先看这份配置**真的需要 root 吗**（`expf validate` 会打印 `需要 root: 是/否`，并列出全部理由）。
+  不需要（只读采样）就醒目地打一行"没有 root / 免密 sudo，以普通用户运行"，以普通用户继续；需要就在**改任何东西之前**停下，
+  写明理由、为什么拿不到、怎么办。
+- **`adb` 一行没变**：Android 上要读的很多节点本来就要 root，而且 `adb root` 会重启 adbd，时机必须稳定。
+- "需要 root"的判定（有一条成立就需要，**全部理由都会列出**）：
+  - 配置里有会改设备状态的块：`sysctl_nodes` / `zram` / `vendor_hooks` / `precondition.restart`；
+  - 平台声明需要：`linux` 平台默认每轮固定 CPU 调频（`cpu_governor` / `no_turbo`），所以默认需要——想零特权试一下，把这两项置为空串；
+  - 启用的采样器 / 后端声明了 `requires_root`。**没声明的一律按"需要"**；只有确认普通用户就能读的才标 `false`：
+    `vmstat`、`buddyinfo`、`counters`、`cpufreq`、`thermal`，以及不碰设备的后端 `idle`、`prepare_only`。
+    `pagetypeinfo` 在有的内核上只有 root 能读（本机实测），所以保持"需要"。
+- 这是**声明**，不是对设备的探测：声明说"通常不需要"，设备上仍可能读不到。读不到时采样器照常把失败逐条记下来，不会静默。
+- 写自己的插件时：在 `sampler.json` / `backend.json` 里写 `"requires_root": false`，或在 Python 类上写 `requires_root = False`。
+- 无特权模式下 `run(root=True)` 按当前用户执行（不加 `sudo`）。
 
 ## 4. 写一个自己的传输
 
@@ -164,8 +189,7 @@ class DockerExec(Transport):
 
 只属于 Android 的动作（logcat 流、`adb install`、fastboot 刷机、`adb reboot`）不抽象，显式用 adb（`exp_framework.transport.adb`）。
 
-`sysctl_nodes` 的设置与回读只是“经传输执行 `echo v > 节点` / `cat 节点`”，不认识具体系统；写完后交给平台的 `after_nodes_applied(nodes)`
-收尾——安卓平台在节点含 zram 时确保 zram swap 启用（路径 `/dev/block/zram0` 是 Android 的，Linux 是 `/dev/zram0`，由平台自己决定）。
+`sysctl_nodes` 的设置与回读只是“经传输执行 `echo v > 节点` / `cat 节点`”，不认识具体系统。
 
 ## 7. expf UI 里的“测试目标”
 

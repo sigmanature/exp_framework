@@ -4,7 +4,10 @@
 如 oriole / private_device / cvd）。这里只做查表：
 
   - 有 product 且恰好一个平台声明 → 该平台；
-  - product 没被任何平台声明（或同时被多个平台抢）→ 返回空，不猜；
+  - 同一 product 被“一个基础平台 + 它的变体插件”同时声明（插件继承基础平台的
+    device_products，如 pixel 与 pixel_boot_image 都声明 oriole）→ 基础平台；
+    变体只是同一台设备上多做了刷机等动作，设备身份不变；
+  - product 没被任何平台声明，或被互不继承的平台抢 → 返回空，不猜；
   - 只有拿不到 product 的离线设备才退回队列历史里的平台。
 
 命令行（devices / status / enqueue / check / apply / sample / run）和 UI 的
@@ -13,6 +16,29 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+def base_platforms(matched: Sequence[str]) -> List[str]:
+    """从“都声明了同一 product 的平台”里只留最基础的一层（去掉它们的变体插件）。
+
+    变体（如 pixel_boot_image / private_device_image）都用 `class Variant(Base)` 继承基础平台，
+    因而也继承了基础平台的 device_products。设备身份由基础平台决定，变体只是同一台设备上
+    多做了刷机等准备动作，所以这里按继承关系把变体剔掉；互不继承的平台会全部留下，
+    由调用方当作“判不了”处理。
+    """
+    import exp_framework.platform  # noqa: F401  (注册副作用)
+    from exp_framework.experiment.platform import PLATFORM_REGISTRY
+
+    classes = {name: PLATFORM_REGISTRY.get(name) for name in matched}
+    out: List[str] = []
+    for name, cls in classes.items():
+        if cls is None:
+            continue
+        if any(other != name and base is not None and issubclass(cls, base)
+               for other, base in classes.items()):
+            continue
+        out.append(name)
+    return out
 
 
 def platform_for_product(product: str) -> str:
@@ -30,9 +56,13 @@ def platform_for_product(product: str) -> str:
     ]
     if len(matched) == 1:
         return matched[0]
-    # 多个平台声明同一 product 时（如 private_device 与用户插件 private_device_image），
-    # 平台名与 product 完全相同的那个优先；变体平台需要显式指定。
-    if len(matched) > 1 and p in matched:
+    # 多个平台声明同一 product：先按继承关系收敛到基础平台
+    # （pixel 与插件 pixel_boot_image 都声明 oriole → pixel；private_device 与 private_device_image → private_device）。
+    bases = base_platforms(matched)
+    if len(bases) == 1:
+        return bases[0]
+    # 剩下的互不继承（不是同一类设备）：只有平台名与 product 完全相同时才敢选它。
+    if p in matched:
         return p
     return ""
 

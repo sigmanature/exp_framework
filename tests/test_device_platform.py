@@ -46,6 +46,40 @@ class ProductMappingTest(unittest.TestCase):
         self.assertEqual(dp.platform_for_product("private_device"), "private_device")
 
 
+class VariantInheritanceTest(unittest.TestCase):
+    """插件变体（继承基础平台、因而继承它的 device_products）不能把设备判成 unknown。
+
+    真实案例：用户插件 pixel_boot_image 继承 pixel，两者都声明 oriole。曾经按
+    “平台名 == product”兜底，oriole 既不等于 pixel 也不等于 pixel_boot_image，
+    于是 platform_for_product('oriole') 返回空 —— UI 提示“无法从设备信息判断平台”，
+    expf devices 把 Pixel 6 显示成 unknown。设备身份应由基础平台决定。
+    """
+
+    def test_an_inherited_variant_resolves_to_the_base_platform(self):
+        from exp_framework.experiment.platform import PLATFORM_REGISTRY
+        from exp_framework.platform.pixel import Pixel
+
+        class PixelVariant(Pixel):        # 与 pixel_boot_image 同形：只继承、不重声明
+            pass
+
+        with mock.patch.dict(PLATFORM_REGISTRY,
+                             {"pixel": Pixel, "pixel_variant": PixelVariant}, clear=True):
+            self.assertEqual(dp.platform_for_product("oriole"), "pixel")
+            self.assertEqual(dp.base_platforms(["pixel", "pixel_variant"]), ["pixel"])
+
+    def test_platforms_that_are_not_variants_of_each_other_stay_unknown(self):
+        from exp_framework.experiment.platform import PLATFORM_REGISTRY, Platform
+        from exp_framework.platform.pixel import Pixel
+
+        class SameProductElsewhere(Platform):
+            device_products = ("oriole",)
+
+        with mock.patch.dict(PLATFORM_REGISTRY,
+                             {"pixel": Pixel, "elsewhere": SameProductElsewhere}, clear=True):
+            self.assertEqual(dp.platform_for_product("oriole"), "",
+                             "互不继承的平台抢同一 product 时不能猜")
+
+
 class InferTest(unittest.TestCase):
     def test_product_is_used_and_unknown_is_not_guessed(self):
         self.assertEqual(dp.infer_platform("X1", INFOS), ("private_device", "product"))

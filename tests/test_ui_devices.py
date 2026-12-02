@@ -316,6 +316,28 @@ class MainWindowDeviceTest(unittest.TestCase):
         self.assertEqual(self.win._device_platform_hint("C"), "cvd")
         self.assertEqual(self.win._device_platform_hint("X"), "")
 
+    def test_a_variant_plugin_sharing_the_product_still_switches_to_the_base_platform(self):
+        """装了继承 pixel 的刷机插件（pixel_boot_image 也声明 oriole）时，选 Pixel 仍要切到 pixel。
+
+        用户实际遇到的形态：设备下拉是本机 Pixel 6，平台却停在 private_device，状态栏说
+        “无法从设备信息判断平台（…），保留 private_device，请自行确认”。"""
+        from exp_framework.experiment.platform import PLATFORM_REGISTRY
+        from exp_framework.platform.pixel import Pixel
+
+        class PixelVariant(Pixel):
+            pass
+
+        with mock.patch.dict(PLATFORM_REGISTRY, dict(PLATFORM_REGISTRY,
+                                                    pixel_variant=PixelVariant)):
+            self.win._on_devices([{"serial": "SERIAL_PLACEHOLDER", "product": "oriole",
+                                   "model": "Pixel_6"}], "", False)
+            self.win.platform_combo.setCurrentText("private_device")
+            self.win.serial_combo.setCurrentText("SERIAL_PLACEHOLDER")
+            self.win._on_device_committed("SERIAL_PLACEHOLDER")
+        self.assertEqual(self.win.platform_combo.currentText(), "pixel")
+        self.assertIn("推断为 pixel", self.win.statusBar().currentMessage())
+        self.assertNotIn("无法从设备信息判断平台", self.win.statusBar().currentMessage())
+
     def test_preferences_are_reachable_from_a_menu_and_the_toolbar(self):
         from exp_framework.ui import main_window as mw
         menus = {}

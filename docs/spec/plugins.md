@@ -35,6 +35,8 @@ class MyBoard(Platform):
     description = "一句话说明"
     # 可选：`adb devices -l` 的 product 代号（如 oriole）→ 这个平台。
     # UI 用它把设备与平台对上；不声明 = 不参与自动识别（用户自己选平台）。
+    # 变体插件（`class MyBoardImage(MyBoard)`：只多加刷机等准备动作）直接继承即可，
+    # 设备仍识别为基础平台 myboard；配置里显式写 myboard_image 也不会被当成冲突。
     device_products = ("myboard", "myboard_pro")
     params = {
         "serial_port": {"type": "string", "required": True, "description": "串口设备，如 /dev/ttyUSB0"},
