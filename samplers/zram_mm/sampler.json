@@ -15,6 +15,21 @@
       "type": "integer",
       "default": 0,
       "description": "最多采样轮数；0=一直采到被停止"
+    },
+    "compact_at_end": {
+      "type": "boolean",
+      "default": false,
+      "description": "停止时做一次手动 compact 探针：先存 mm_stat，echo 1 > /sys/block/zram0/compact，再存 mm_stat，并生成 zram_mm_compact.tsv（各字段 before/after/delta）"
+    },
+    "classes": {
+      "type": "boolean",
+      "default": false,
+      "description": "同一时间戳额外采样 /sys/kernel/debug/zsmalloc/zram0/classes：每个 size class 按 inuse 比例（10%..90%、99%、100%）分桶的 zspage 数量。输出 zram_classes_raw.txt（原文）、zram_classes_samples.csv（class×时间 长表）、zram_classes_summary.csv（每采样点 zspage 满/部分汇总）；debugfs 未挂载时尝试挂载"
+    },
+    "classes_path": {
+      "type": "string",
+      "default": "/sys/kernel/debug/zsmalloc/zram0/classes",
+      "description": "zsmalloc classes 文件路径；仅在 classes=true 时使用"
     }
   }
 }
