@@ -34,6 +34,13 @@ _DEFAULT_BIN = "/home/user/workspace/android17/out/bcc_bin/tasktime"
 _HIST_RE = re.compile(
     r"^kswapd (wall|running|runnable) \(nid = (\d+)\) episodes = (\d+)$")
 _TOTAL_RE = re.compile(r"^total = (\d+) us, max = (\d+) us$")
+# -A 聚合块：tgid = 0 (all) kind = direct reclaim  count = N
+_DR_AGG_RE = re.compile(
+    r"^tgid = 0 \(all\) kind = direct(?: reclaim)?\s+count = (\d+)$")
+_DR_PHASE_RE = re.compile(
+    r"^\s*(wall|running|runnable)\s+total = (\d+) us, max = (\d+) us$")
+_DR_BUCKET_RE = re.compile(r"^\s*(\d+) -> (\d+)\s*:\s*(\d+)")
+_DR_SLEEP_RE = re.compile(r"^\s*sleep\s+total = (-?\d+) us")
 
 
 @dataclass
@@ -62,19 +69,94 @@ def resolve_tasktime_targets(serial: str, proc_names: Sequence[str],
 
 
 def _start_tasktime(serial: str, pids: str, interval_s: int = 2,
-                    hist: bool = True, binary: Optional[str] = None):
+                    hist: bool = True, binary: Optional[str] = None,
+                    agg: bool = False):
     """拉起 tasktime，返回 exec_proc 句柄（测试可替换）。
 
     pids 为空表示不传 -p：tasktime 进入 all-tgid 模式（需要新版二进制）。
+    agg=True 时传 -A：所有 tgid 的 direct reclaim 合并成一条系统级直方图。
     """
     argv: List[str] = []
     if pids:
         argv += ["-p", pids]
     if hist:
         argv.append("-H")
+    if agg:
+        argv.append("-A")
     argv.append(str(max(1, int(interval_s))))
     return exec_proc.start("device", serial, _DEV_NAME,
                            Path(binary or _DEFAULT_BIN), argv)
+
+
+def _parse_dr_agg(lines: Sequence[str]):
+    """解析 -A 的 `tgid = 0 (all) kind = direct` 聚合块。
+
+    每个 interval 一个块，块内依次是 wall/running/runnable 的
+    total+max+26 个 log2 桶，最后是 sleep 合计。跨块把 count/total/bucket
+    相加，max 取最大；sleep 直接相加。没有聚合块返回 None。
+    """
+    phases = {p: {"total_us": 0, "max_us": 0, "buckets": {}}
+              for p in ("wall", "running", "runnable")}
+    count = 0
+    blocks = 0
+    sleep_us = 0
+    in_agg = False
+    cur_phase = None
+    for line in lines:
+        s = line.strip()
+        m = _DR_AGG_RE.match(s)
+        if m:
+            in_agg = True
+            blocks += 1
+            count += int(m.group(1))
+            cur_phase = None
+            continue
+        if s.startswith("tgid = "):
+            # 非聚合的 per-tgid 块（all_tgids 模式）不参与
+            in_agg = False
+            cur_phase = None
+            continue
+        if not in_agg:
+            continue
+        m = _DR_PHASE_RE.match(s)
+        if m:
+            phase, total_us, max_us = m.group(1), int(m.group(2)), int(m.group(3))
+            phases[phase]["total_us"] += total_us
+            phases[phase]["max_us"] = max(phases[phase]["max_us"], max_us)
+            cur_phase = phase
+            continue
+        m = _DR_BUCKET_RE.match(s)
+        if m and cur_phase:
+            hi_us, n = int(m.group(2)), int(m.group(3))
+            buckets = phases[cur_phase]["buckets"]
+            buckets[hi_us] = buckets.get(hi_us, 0) + n
+            continue
+        m = _DR_SLEEP_RE.match(s)
+        if m:
+            sleep_us += int(m.group(1))
+            cur_phase = None
+    if not blocks:
+        return None
+    return {"blocks": blocks, "count": count, "sleep_us": sleep_us,
+            "phases": phases}
+
+
+def _bucket_pct(buckets: Mapping[int, int], q: float):
+    """log2 直方图的近似分位数（返回桶上界，单位 ms）。"""
+    total = sum(buckets.values())
+    if not total:
+        return None
+    target = total * q
+    cum = 0
+    for hi_us, n in sorted(buckets.items()):
+        cum += n
+        if cum >= target:
+            return hi_us / 1000.0
+    return max(buckets) / 1000.0
+
+
+def _fmt(v, nd: int = 3) -> str:
+    return "-" if v is None else f"{v:.{nd}f}"
 
 
 def _finish_tasktime(raw: str,
@@ -129,7 +211,8 @@ def _finish_tasktime(raw: str,
             slot[1] += total_us
             slot[2] = max(slot[2], max_us)
 
-    if not pid_first and not rec_first and not hist:
+    dr_agg = _parse_dr_agg(lines)
+    if not pid_first and not rec_first and not hist and not dr_agg:
         return ""
 
     out: List[str] = []
@@ -149,6 +232,35 @@ def _finish_tasktime(raw: str,
             avg_us = total_ms * 1000.0 / count if count > 0 else 0.0
             out.append(f"{kind:8s} {count:>6} {total_ms:>10.3f} "
                        f"{avg_us:>10.3f} {rec_max.get(kind, 0.0):>10.3f}")
+
+    if dr_agg:
+        ph = dr_agg["phases"]
+        wall_s = ph["wall"]["total_us"] / 1e6
+        run_s = ph["running"]["total_us"] / 1e6
+        runq_s = ph["runnable"]["total_us"] / 1e6
+        sleep_s = dr_agg["sleep_us"] / 1e6
+        out.append("")
+        out.append("direct reclaim aggregate (all tgids, -A)")
+        out.append(f"intervals={dr_agg['blocks']} events={dr_agg['count']} "
+                   f"wall={wall_s:.3f}s")
+        for phase in ("wall", "running", "runnable"):
+            p = ph[phase]
+            out.append(
+                f"{phase:8s} total={p['total_us'] / 1e6:9.3f}s "
+                f"max={p['max_us'] / 1000.0:9.3f}ms "
+                f"p50~{_fmt(_bucket_pct(p['buckets'], 0.50))}ms "
+                f"p90~{_fmt(_bucket_pct(p['buckets'], 0.90))}ms "
+                f"p99~{_fmt(_bucket_pct(p['buckets'], 0.99))}ms")
+        out.append(f"sleep    total={sleep_s:9.3f}s")
+        if wall_s > 0:
+            out.append(f"on_cpu   running={run_s:.3f}s "
+                       f"({run_s / wall_s * 100:.1f}% of wall)")
+            out.append(f"off_cpu  wall-running={wall_s - run_s:.3f}s "
+                       f"({(wall_s - run_s) / wall_s * 100:.1f}%) "
+                       f"[runnable={runq_s:.3f}s "
+                       f"({runq_s / wall_s * 100:.1f}%), "
+                       f"sleep={sleep_s:.3f}s "
+                       f"({sleep_s / wall_s * 100:.1f}%)]")
 
     if hist:
         out.append("")
@@ -195,6 +307,13 @@ class TasktimeSampler(Sampler):
             "type": "boolean",
             "default": True,
             "description": "打印 kswapd wall/running/runnable 直方图（-H）",
+        },
+        "dr_agg": {
+            "type": "boolean",
+            "default": False,
+            "description": "把所有 tgid 的 direct reclaim 合并成一条系统级 "
+                           "wall/running/runnable/sleep 直方图（-A，需要新版 tasktime）；"
+                           "-p 仍用于 PID CPU 时间和 kswapd 直方图",
         },
         "bin": {
             "type": "string",
@@ -264,12 +383,17 @@ class TasktimeSampler(Sampler):
                 return
 
         pids = ",".join(str(t.pid) for t in present)
+        dr_agg = bool(self.cfg.get("dr_agg", False))
         self.handle = _start_tasktime(
             serial, pids,
             interval_s=self._interval_s(),
             hist=bool(self.cfg.get("hist", True)),
             binary=_local_bin(self.cfg),
+            agg=dr_agg,
         )
+        if dr_agg:
+            print(f"[{serial}] tasktime: aggregate direct reclaim "
+                  f"histograms enabled (-A)", file=sys.stderr)
         if self.handle is not None:
             time.sleep(1)
             if not exec_proc.is_alive(self.handle):

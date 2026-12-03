@@ -76,9 +76,49 @@ class TasktimeParseTest(unittest.TestCase):
         self.assertIn("running      0          3      3.400", report)
         self.assertIn("runnable     0          3      0.600", report)
 
+    def test_aggregate_direct_reclaim_block(self):
+        block = """
+tgid = 0 (all) kind = direct reclaim  count = 3
+ wall total = 10000 us, max = 5000 us
+     usecs               : count    distribution
+       512 -> 1023       : 1        |****|
+      1024 -> 2047       : 1        |****|
+      4096 -> 8191       : 1        |****|
+ running total = 7000 us, max = 3500 us
+     usecs               : count    distribution
+       512 -> 1023       : 1        |****|
+      1024 -> 2047       : 1        |****|
+      4096 -> 8191       : 1        |****|
+ runnable total = 1000 us, max = 500 us
+     usecs               : count    distribution
+       512 -> 1023       : 1        |****|
+ sleep total = 2000 us (wall - running - runnable)
+"""
+        report = _finish_tasktime(
+            "PID       running(ms)\n97  1.0\n" + block + block, [])
+        self.assertIn("direct reclaim aggregate (all tgids, -A)", report)
+        self.assertIn("intervals=2 events=6 wall=0.020", report)
+        self.assertIn("wall     total=    0.020s max=    5.000ms "
+                      "p50~2.047ms p90~8.191ms p99~8.191ms", report)
+        self.assertIn("running  total=    0.014s max=    3.500ms", report)
+        self.assertIn("runnable total=    0.002s max=    0.500ms", report)
+        self.assertIn("sleep    total=    0.004s", report)
+        self.assertIn("on_cpu   running=0.014s (70.0% of wall)", report)
+        self.assertIn("off_cpu  wall-running=0.006s (30.0%) "
+                      "[runnable=0.002s (10.0%), sleep=0.004s (20.0%)]",
+                      report)
+
     def test_empty_output(self):
         self.assertEqual(_finish_tasktime("", []), "")
         self.assertEqual(_finish_tasktime("no samples\n", []), "")
+
+    def test_agg_flag_is_passed_to_device_argv(self):
+        from exp_framework.experiment.samplers import tasktime as tt
+        with mock.patch.object(tt.exec_proc, "start") as start:
+            tt._start_tasktime("SER", "95", interval_s=2, hist=True,
+                               binary="/bin/tasktime", agg=True)
+        argv = start.call_args[0][4]
+        self.assertEqual(argv, ["-p", "95", "-H", "-A", "2"])
 
 
 class DeviceTargetsTest(unittest.TestCase):
