@@ -52,6 +52,16 @@ def _read_bypass(serial: str) -> Optional[str]:
     return out or None
 
 
+def _read_compact_threshold(serial: str, path: str) -> Optional[str]:
+    out = _sh(serial, f"cat {path}/compact_threshold 2>/dev/null")
+    return out or None
+
+
+def _read_compact_delay_ms(serial: str, path: str) -> Optional[str]:
+    out = _sh(serial, f"cat {path}/compact_delay_ms 2>/dev/null")
+    return out or None
+
+
 def _swap_active(serial: str, devpath: str) -> bool:
     return devpath in _sh(serial, "cat /proc/swaps")
 
@@ -91,6 +101,8 @@ def inspect(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
         "disksize": _read_size(serial, zpath),
         "comp_algorithm": _read_alg(serial, zpath),
         "multi_pages_bypass": _read_bypass(serial),
+        "compact_threshold": _read_compact_threshold(serial, zpath),
+        "compact_delay_ms": _read_compact_delay_ms(serial, zpath),
         "swap_active": _swap_active(serial, devpath),
     }
 
@@ -115,6 +127,14 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
             raise ZramError("comp_algorithm 不能为空")
     want_byp = (None if "multi_pages_bypass" not in cfg
                 else _as_bypass(cfg.get("multi_pages_bypass")))
+    want_ct = (None if "compact_threshold" not in cfg
+               else _as_int(cfg.get("compact_threshold"), "compact_threshold"))
+    if want_ct is not None and not (0 <= want_ct < 100):
+        raise ZramError(f"compact_threshold 必须在 0..99，得到 {want_ct}")
+    want_cd = (None if "compact_delay_ms" not in cfg
+               else _as_int(cfg.get("compact_delay_ms"), "compact_delay_ms"))
+    if want_cd is not None and not (0 <= want_cd <= 60000):
+        raise ZramError(f"compact_delay_ms 必须在 0..60000，得到 {want_cd}")
     mode = str(cfg.get("reset", "auto"))
     if mode not in RESET_MODES:
         raise ZramError(f"reset 必须是 {RESET_MODES}，得到 {mode!r}")
@@ -123,9 +143,18 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
     cur_size = _read_size(serial, zpath)
     cur_alg = _read_alg(serial, zpath)
     cur_byp = _read_bypass(serial) if want_byp is not None else None
+    cur_ct = _read_compact_threshold(serial, zpath) if want_ct is not None else None
+    if want_ct is not None and cur_ct is None:
+        raise ZramError(f"内核没有 {zpath}/compact_threshold 节点，"
+                        f"无法设置 compact_threshold")
+    cur_cd = _read_compact_delay_ms(serial, zpath) if want_cd is not None else None
+    if want_cd is not None and cur_cd is None:
+        raise ZramError(f"内核没有 {zpath}/compact_delay_ms 节点，"
+                        f"无法设置 compact_delay_ms")
     active = _swap_active(serial, devpath)
     print(f"[zram] {dev} before: disksize={cur_size} alg={cur_alg!r} "
-          f"bypass={cur_byp!r} swap={'yes' if active else 'no'}",
+          f"bypass={cur_byp!r} delay_ms={cur_cd!r} "
+          f"swap={'yes' if active else 'no'}",
           flush=True)
 
     # disksize=0：关闭 zram/swap（不做 mkswap/swapon，也不需要算法/bypass）
@@ -181,6 +210,8 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
         reasons.append(f"alg {cur_alg!r}->{want_alg!r}")
     if want_byp is not None and cur_byp != str(want_byp):
         reasons.append(f"bypass {cur_byp!r}->{want_byp}")
+    if want_ct is not None and cur_ct != str(want_ct):
+        reasons.append(f"compact_threshold {cur_ct!r}->{want_ct}")
     need_reset = mode == "always" or bool(reasons)
     if mode == "never" and reasons:
         raise ZramError(
@@ -218,6 +249,13 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
                 raise ZramError(
                     f"写 multi_pages_bypass 失败: {got_byp!r} != {want_byp}")
 
+        if want_ct is not None:
+            _sh(serial, f"echo {want_ct} > {zpath}/compact_threshold")
+            got_ct = _read_compact_threshold(serial, zpath)
+            if got_ct != str(want_ct):
+                raise ZramError(
+                    f"写 compact_threshold 失败: {got_ct!r} != {want_ct}")
+
         _sh(serial, f"echo {want_size} > {zpath}/disksize")
         got_size = _read_size(serial, zpath)
         if got_size != str(want_size):
@@ -227,6 +265,15 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
         did_reset = True
         print(f"[zram] {dev} reset: " + "; ".join(reasons or ["always"]),
               flush=True)
+
+    if want_cd is not None:
+        got_cd = _read_compact_delay_ms(serial, zpath)
+        if got_cd != str(want_cd):
+            _sh(serial, f"echo {want_cd} > {zpath}/compact_delay_ms")
+            got_cd = _read_compact_delay_ms(serial, zpath)
+            if got_cd != str(want_cd):
+                raise ZramError(
+                    f"写 compact_delay_ms 失败: {got_cd!r} != {want_cd}")
 
     active = _swap_active(serial, devpath)
     if not active:
@@ -247,10 +294,19 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
         raise ZramError(
             f"zram 最终 bypass 不符: "
             f"{state['multi_pages_bypass']!r} != {want_byp}")
+    if want_ct is not None and state["compact_threshold"] != str(want_ct):
+        raise ZramError(
+            f"zram 最终 compact_threshold 不符: "
+            f"{state['compact_threshold']!r} != {want_ct}")
+    if want_cd is not None and state["compact_delay_ms"] != str(want_cd):
+        raise ZramError(
+            f"zram 最终 compact_delay_ms 不符: "
+            f"{state['compact_delay_ms']!r} != {want_cd}")
     if not state["swap_active"]:
         raise ZramError("zram 最终未处于 swapon 状态")
     print(f"[zram] {dev} after: disksize={state['disksize']} "
           f"alg={state['comp_algorithm']!r} "
-          f"bypass={state['multi_pages_bypass']!r} swap=yes "
+          f"bypass={state['multi_pages_bypass']!r} "
+          f"delay_ms={state['compact_delay_ms']!r} swap=yes "
           f"reset={did_reset}", flush=True)
     return {"reset": did_reset, **state}

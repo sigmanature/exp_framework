@@ -22,6 +22,7 @@ INTERVAL_MS=1000
 MAX_SAMPLES=0
 COMPACT_AT_END=0
 CLASSES=0
+COMPACT_TRACE=0
 CLASSES_PATH=/sys/kernel/debug/zsmalloc/zram0/classes
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -30,6 +31,7 @@ while [ $# -gt 0 ]; do
     --compact_at_end) COMPACT_AT_END=1; shift;;
     --classes) CLASSES=1; shift;;
     --classes_path) CLASSES_PATH="$2"; shift 2;;
+    --compact_trace) COMPACT_TRACE=1; shift;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
@@ -57,7 +59,20 @@ if [ "$CLASSES" = "1" ]; then
   fi
 fi
 
-echo "interval_ms=$INTERVAL_MS max_samples=$MAX_SAMPLES dev=/sys/block/zram0/mm_stat classes=$CLASSES classes_path=$CLASSES_PATH classes_ok=$CLASSES_OK" > "$OUT/meta.txt"
+TRACE=/sys/kernel/tracing/trace
+TRACE_OK=0
+if [ "$COMPACT_TRACE" = "1" ]; then
+  if [ -e "$TRACE" ]; then
+    echo 0 > /sys/kernel/tracing/tracing_on 2>/dev/null
+    echo > "$TRACE" 2>/dev/null
+    echo 1 > /sys/kernel/tracing/tracing_on 2>/dev/null
+    TRACE_OK=1
+  else
+    echo "zram_mm_sampler: tracefs not found: $TRACE" >&2
+  fi
+fi
+
+echo "interval_ms=$INTERVAL_MS max_samples=$MAX_SAMPLES dev=/sys/block/zram0/mm_stat classes=$CLASSES classes_path=$CLASSES_PATH classes_ok=$CLASSES_OK compact_trace=$COMPACT_TRACE trace_ok=$TRACE_OK" > "$OUT/meta.txt"
 
 STOP=0
 trap 'STOP=1' INT TERM
@@ -127,6 +142,11 @@ if [ "$COMPACT_AT_END" = "1" ]; then
     }
   }' > "$OUT/zram_mm_compact.tsv"
   echo "zram_mm_sampler: compact probe before=[$before] after=[$after] rc=$compact_rc"
+fi
+
+if [ "$TRACE_OK" = "1" ]; then
+  echo 0 > /sys/kernel/tracing/tracing_on 2>/dev/null
+  cat "$TRACE" > "$OUT/zram_compact_trace.txt" 2>/dev/null
 fi
 
 echo done > "$OUT/done"

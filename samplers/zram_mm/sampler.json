@@ -30,6 +30,11 @@
       "type": "string",
       "default": "/sys/kernel/debug/zsmalloc/zram0/classes",
       "description": "zsmalloc classes 文件路径；仅在 classes=true 时使用"
+    },
+    "compact_trace": {
+      "type": "boolean",
+      "default": false,
+      "description": "启停 ftrace 顶层 trace buffer：start 清空并 tracing_on=1，stop 把 trace 收进 zram_compact_trace.txt；用于抓 ZRAMCMP trace_printk"
     }
   }
 }
