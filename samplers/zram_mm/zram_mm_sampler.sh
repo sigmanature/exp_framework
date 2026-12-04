@@ -60,19 +60,30 @@ if [ "$CLASSES" = "1" ]; then
 fi
 
 TRACE=/sys/kernel/tracing/trace
+TRACE_PIPE=/sys/kernel/tracing/trace_pipe
+TRACE_PID=0
+TRACE_MODE=none
 TRACE_OK=0
 if [ "$COMPACT_TRACE" = "1" ]; then
   if [ -e "$TRACE" ]; then
     echo 0 > /sys/kernel/tracing/tracing_on 2>/dev/null
     echo > "$TRACE" 2>/dev/null
     echo 1 > /sys/kernel/tracing/tracing_on 2>/dev/null
+    if [ -e "$TRACE_PIPE" ]; then
+      # 流式消费：事件一产生就过滤落盘，不等 buffer 满后覆盖
+      awk '/ZRAMCMP/ {print; fflush()}' "$TRACE_PIPE" > "$OUT/zram_compact_trace.txt" &
+      TRACE_PID=$!
+      TRACE_MODE=pipe
+    else
+      TRACE_MODE=file
+    fi
     TRACE_OK=1
   else
     echo "zram_mm_sampler: tracefs not found: $TRACE" >&2
   fi
 fi
 
-echo "interval_ms=$INTERVAL_MS max_samples=$MAX_SAMPLES dev=/sys/block/zram0/mm_stat classes=$CLASSES classes_path=$CLASSES_PATH classes_ok=$CLASSES_OK compact_trace=$COMPACT_TRACE trace_ok=$TRACE_OK" > "$OUT/meta.txt"
+echo "interval_ms=$INTERVAL_MS max_samples=$MAX_SAMPLES dev=/sys/block/zram0/mm_stat classes=$CLASSES classes_path=$CLASSES_PATH classes_ok=$CLASSES_OK compact_trace=$COMPACT_TRACE trace_ok=$TRACE_OK trace_mode=$TRACE_MODE" > "$OUT/meta.txt"
 
 STOP=0
 trap 'STOP=1' INT TERM
@@ -144,9 +155,15 @@ if [ "$COMPACT_AT_END" = "1" ]; then
   echo "zram_mm_sampler: compact probe before=[$before] after=[$after] rc=$compact_rc"
 fi
 
+if [ "$TRACE_PID" != "0" ]; then
+  kill "$TRACE_PID" 2>/dev/null
+  wait "$TRACE_PID" 2>/dev/null
+fi
 if [ "$TRACE_OK" = "1" ]; then
   echo 0 > /sys/kernel/tracing/tracing_on 2>/dev/null
-  cat "$TRACE" > "$OUT/zram_compact_trace.txt" 2>/dev/null
+  if [ "$TRACE_MODE" = "file" ]; then
+    cat "$TRACE" > "$OUT/zram_compact_trace.txt" 2>/dev/null
+  fi
 fi
 
 echo done > "$OUT/done"

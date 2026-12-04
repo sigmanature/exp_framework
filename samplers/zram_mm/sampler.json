@@ -34,7 +34,7 @@
     "compact_trace": {
       "type": "boolean",
       "default": false,
-      "description": "启停 ftrace 顶层 trace buffer：start 清空并 tracing_on=1，stop 把 trace 收进 zram_compact_trace.txt；用于抓 ZRAMCMP trace_printk"
+      "description": "流式抓 ZRAMCMP：start 清空 trace、tracing_on=1，并用 awk 从 trace_pipe 过滤 ZRAMCMP 落盘；stop 杀掉 reader。不会因 ftrace ring buffer 覆盖而丢早期事件"
     }
   }
 }
