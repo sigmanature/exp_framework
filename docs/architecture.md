@@ -183,7 +183,7 @@ vmstat 起止快照 50 → power 60 → 周期源包 70 → 周期引擎 80 → 
     "backend": {
       "name": "memstress",
       "config": {
-        "packages": ["com.tencent.mm", "com.sankuai.meituan"],
+        "packages": ["com.example.chat", "com.example.food"],
         "max_cycles": 120,
         "burst_size": 4,
         "hold_ms": 15,
