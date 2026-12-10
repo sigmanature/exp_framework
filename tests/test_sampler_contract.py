@@ -237,7 +237,7 @@ class BuiltinRegistryTest(unittest.TestCase):
     def test_start_order_by_order_key(self):
         names = self.names()
         head = ["tasktime", "drprof", "trace", "simpleperf", "deferred_split",
-                "mlat", "perfetto", "pgl", "procmem", "scudo", "smaps", "zram_mm",
+                "perfetto", "procmem", "scudo", "smaps", "zram_mm",
                 "lock_stat", "vmstat_snapshot", "power"]
         self.assertEqual(names[:len(head)], head)
         self.assertEqual(names[-2:], ["cycle_sample", "logcat"])
@@ -264,8 +264,8 @@ class BuiltinRegistryTest(unittest.TestCase):
 
     def test_soft_start_builtins_are_the_external_probes(self):
         soft = [c.name for c in ordered_samplers() if not c.required]
-        self.assertEqual(soft, ["drprof", "simpleperf", "deferred_split", "mlat",
-                                "perfetto", "pgl", "procmem", "scudo", "smaps", "zram_mm"])
+        self.assertEqual(soft, ["drprof", "simpleperf", "deferred_split",
+                                "perfetto", "procmem", "scudo", "smaps", "zram_mm"])
 
     def test_only_source_packages_are_periodic(self):
         periodic = {c.name for c in ordered_samplers() if c.periodic}

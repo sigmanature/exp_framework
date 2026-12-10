@@ -53,7 +53,7 @@ expf sampling ~/runs/cfg.json --dry-run    # 只预览，不写文件
 | `cpufreq` | 只读各 CPU 的 `scaling_cur_freq` |
 | `tasktime` | 一次进程 CPU 时间分桶，成本低，是调度侧基线 |
 
-`trace`、`smaps`、`simpleperf`、`perfetto`、`procmem`、`mlat`、`pgl`、`scudo` 等重采样不在其中。
+`trace`、`smaps`、`simpleperf`、`perfetto`、`procmem`、`scudo` 等重采样不在其中。
 要给某个采样器加进来，只改它自己的声明，不用改框架。
 
 ### `vmstat` 的例外
