@@ -80,6 +80,10 @@ def _start_tasktime(serial: str, pids: str, interval_s: int = 2,
     pids 为空表示不传 -p：tasktime 进入 all-tgid 模式（需要新版二进制）。
     agg=True 时传 -A：所有 tgid 的 direct reclaim 合并成一条系统级直方图。
     """
+    if not binary:
+        raise RuntimeError(
+            "tasktime 二进制未配置：设置环境变量 TASKTIME_BIN，"
+            "或 sample_config.tasktime.bin 指向本机二进制")
     argv: List[str] = []
     if pids:
         argv += ["-p", pids]
@@ -421,10 +425,6 @@ class TasktimeSampler(Sampler):
         pids = ",".join(str(t.pid) for t in present)
         dr_agg = bool(self.cfg.get("dr_agg", False))
         binary = _local_bin(self.cfg)
-        if not binary:
-            raise RuntimeError(
-                "tasktime 二进制未配置：设置环境变量 TASKTIME_BIN，"
-                "或 sample_config.tasktime.bin 指向本机二进制")
         self.handle = _start_tasktime(
             serial, pids,
             interval_s=self._interval_s(),

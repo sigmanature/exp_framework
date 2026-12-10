@@ -13,10 +13,12 @@ opencode 项目级 .opencode/plugins/exp-lock-gate 只在 exp_framework 为
 协议：stdin 接收一次 JSON 请求，stdout 返回一次 JSON 决策。
 """
 import json
+import os
 import subprocess
 import sys
+from pathlib import Path
 
-GATE = "/home/user/tools/expf/scripts/lock_gate.py"
+GATE = os.environ.get("EXPF_LOCK_GATE", str(Path(__file__).with_name("lock_gate.py")))
 PROTOCOL_VERSION = 1
 
 
