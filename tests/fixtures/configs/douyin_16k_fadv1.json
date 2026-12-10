@@ -1,0 +1,25 @@
+{
+  "config_version": 2,
+  "name": "douyin 全16K fadvise_order2=1（min_order2, strip_dr/kswapd/eexist/retry=1）",
+  "config": {
+    "rounds": 1,
+    "exp_ctx": {
+      "platform": "pixel",
+      "exp_name": "douyin_16k_fadv1"
+    },
+    "platform": {
+      "cooldown": false,
+      "lock_freq": false
+    },
+    "backend": {
+      "name": "douyin_coldstart",
+      "config": {
+        "app_pkg": "com.example.video",
+        "settle_s": 5
+      }
+    },
+    "sysctl_nodes": [],
+    "boot_params": []
+  },
+  "sample_config": {}
+}

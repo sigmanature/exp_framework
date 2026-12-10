@@ -1,0 +1,78 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "memcg 压力下的 MADV_PAGEOUT / swapin 微基准：后台 vmlinux 构建占满 cgroup，前台 bench 100MB 换出再换入。",
+  "runs_on": "device",
+  "entry": "run.sh",
+  "params": {
+    "memcg_mb": {
+      "type": "integer",
+      "default": 1024,
+      "description": "临时 cgroup 的 memory.max（MB）；build 与 bench 都放在里面"
+    },
+    "build_jobs": {
+      "type": "integer",
+      "default": 20,
+      "description": "后台内核构建的 -j"
+    },
+    "wait_s": {
+      "type": "integer",
+      "default": 90,
+      "description": "启动构建后等待多少秒再开始 bench（让压力起来）"
+    },
+    "bench_rounds": {
+      "type": "integer",
+      "default": 10,
+      "description": "bench 轮数（每轮 fill -> MADV_PAGEOUT -> swapin）"
+    },
+    "size_mb": {
+      "type": "integer",
+      "default": 100,
+      "description": "bench 区域大小（MB）"
+    },
+    "pattern": {
+      "type": "string",
+      "default": "legacy",
+      "description": "bench 数据 pattern：legacy/period2k/counter4k"
+    },
+    "bench_bin": {
+      "type": "string",
+      "default": "/home/test/pagout_bench",
+      "description": "bench 可执行文件路径"
+    },
+    "src": {
+      "type": "string",
+      "default": "/home/test/kexp-src"
+    },
+    "kconfig": {
+      "type": "string",
+      "default": "/home/test/linux-mm-new/arm64_defconfig.config"
+    },
+    "arch": {
+      "type": "string",
+      "enum": [
+        "arm64",
+        "x86"
+      ],
+      "default": "arm64"
+    },
+    "target": {
+      "type": "string",
+      "default": "vmlinux"
+    },
+    "out_dir_base": {
+      "type": "string",
+      "default": "/home/test/pagout-build"
+    },
+    "bench_cpu": {
+      "type": "integer",
+      "default": 0,
+      "description": "bench 绑定的 CPU 编号"
+    },
+    "build_cpus": {
+      "type": "string",
+      "default": "1-27",
+      "description": "构建绑定的 CPU 列表（taskset 语法）；空串=不绑"
+    }
+  }
+}

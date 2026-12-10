@@ -199,12 +199,20 @@ class SshTransport(Transport):
 
     # ---------------- 权限 ----------------
 
+    privilege_optional = True
+
     def _mode_of(self, serial: str) -> str:
         try:
             return self._mode[serial]
         except KeyError:
             raise TransportError(f"privilege mode not initialized on {serial}: "
                                  f"call transport.ensure_privilege(serial) first") from None
+
+    def _set_no_privilege(self, serial: str) -> None:
+        self._mode[serial] = "none"
+
+    def has_privilege(self, serial: str) -> bool:
+        return self._mode.get(serial) in ("direct", "sudo", "sudo_pw")
 
     def ensure_privilege(self, serial: str) -> None:
         """uid 0 → 直接；否则 `sudo -n` 可用 → sudo；否则有 password_file 且 `sudo -S` 验证通过 → sudo_pw；都不行抛错。"""

@@ -20,7 +20,7 @@
 
 | 概念 | 说明 |
 |---|---|
-| **输入配置（config）** | 用户编辑的 JSON 文件，定义实验参数与采样项。见 `config/*.json` |
+| **输入配置（config）** | 用户编辑的 JSON 文件，定义实验参数与采样项。见 `$XDG_CONFIG_HOME/expf/configs/`（`expf configs path`） |
 | **运行时清单（run_manifest.json）** | 框架生成的实验档案：状态、起止时间、采样计数、后端结果。**程序生成，不要手改** |
 | **实验后端（Experiment）** | 一个类，描述一个实验"跑什么"。注册后可通过 `backend.name` 选择 |
 | **采样前端（sample）** | `sample_start` / `sample_end` 两段通用逻辑，由采样配置驱动 |
@@ -64,9 +64,8 @@
 │   │   └── samplers/          # 内置采样器（Python 类）
 │   ├── transport/             # 传输层：怎么到达设备侧。adb.py / ssh.py / local.py + 契约与注册表（__init__）
 │   ├── backend/               # 内置后端（memstress、frag_ab、idle…）+ packaged（外部脚本后端，如 backends/madvise_pagout）
-│   ├── platform/              # 平台插件，**每个平台一个目录，平台专有代码全在里面**
+│   ├── platform/              # 平台：内置 pixel/ 与 linux.py；私有平台放 $XDG_CONFIG_HOME/expf/platforms/
 │   │   ├── pixel/             #   Pixel 6：冷却/锁频（prep.py）、热模型、重打包刷 vendor_boot（boot.py、vendor_boot.py）
-│   │   ├── cvd/        #   虚拟设备 CVD：拉起/停止、guest 准备、装 synthetic APK
 │   │   └── linux.py           #   Linux 主机/虚拟机（ssh 或本机）：什么都不替你做，见 spec/transport.md §8
 │   ├── utils/                 # 跨平台通用工具：adb、exec_proc（进程生命周期）、android_device（通用设备动作）、
 │   │                          #   preferences（共享偏好 ~/.config/expf/preferences.json）、
@@ -74,8 +73,7 @@
 │   ├── tools/                 # 独立分析/构建/采集脚本（见下），核心不 import 它们
 │   └── ui/                    # expf ui（Qt 看板）；target_logic.py（测试目标的纯逻辑，无 Qt）/ target_panel.py（传输卡片与选项对话框）
 ├── samplers/  backends/  platforms/   # 外部插件：目录 + 清单（docs/spec/manifest.md）或单个 .py（docs/spec/plugins.md），
-│                              #   仓库根、~/.config/expf/、$EXPF_PLUGIN_DIRS 三处都认；与内置同一契约
-├── config/                    # 实验配置模板（config_version: 2）
+│                              #   仓库根、$XDG_CONFIG_HOME/expf/、$EXPF_PLUGIN_DIRS 三处都认；与内置同一契约
 ├── scripts/                   # 命令入口：与 tools/ 同名的薄壳、迁移/清理/生成脚本
 ├── tests/  docs/  references/
 ```
@@ -95,7 +93,7 @@
 - **出错不静默**：Python 插件加载失败整文件回滚、重名不覆盖，原因在 stderr、校验报错和 `expf manifest check` 里都能看到。
   → `docs/spec/plugins.md`
 
-共享偏好（编辑器命令等）在 `~/.config/expf/preferences.json`，expf CLI / UI / log_view 同读一份，分层与来源见 `docs/spec/preferences.md`。
+共享偏好（编辑器命令等）在 `~/.config/expf/preferences.json`，expf CLI / UI 同读一份，分层与来源见 `docs/spec/preferences.md`。
 
 三类东西不要混：
 - **核心**（`experiment/`、`cli.py`、`scheduler.py`…）：定义契约，不知道具体平台/具体采样器。
@@ -142,7 +140,7 @@ class Experiment(ABC):
   规范见 [spec/manifest.md](spec/manifest.md)。包与内置同名是错误，不会静默覆盖。
 
 **开关语义：键存在才启用，不写就是关闭**（`enabled: false` 可显式关掉一个已列出的）。默认层
-`config/default_sample_config.json` 只放参数默认值、从不含 `enabled`；参数默认值的优先级是
+`src/exp_framework/data/default_sample_config.json` 只放参数默认值、从不含 `enabled`；参数默认值的优先级是
 采样器自己的声明 ＜ 默认层 ＜ 实验 config。合并结果对每个采样器显式写出 `enabled`，进 `run_manifest.json`。
 唯一例外：`logcat`/crash 检测是“后端有目标包就开”（它会让实验在目标包 crash 时停止，属于实验正确性），
 启用状态写进 manifest 的 `crash_detection`；实际启动的采样器清单写进 `samplers`。
@@ -212,8 +210,7 @@ vmstat 起止快照 50 → power 60 → 周期源包 70 → 周期引擎 80 → 
 要点：
 
 - `config_version: 2` 必填；`exp_ctx.platform` 是**平台身份的唯一来源**（必填，已注册的平台名），
-  `config.platform` 只放该平台自身的扁平设置。旧字段（`exp_ctx.domain`、`platform: {name, config}`、
-  `cycle_sample.probes`、没有 `config_version`）一律报错并提示 `scripts/migrate_sample_config.py`，不保留兼容代码。
+  `config.platform` 只放该平台自身的扁平设置。
 - `sample_config` 里**只列要开的**；没列的（这里的 simpleperf、lock_stat、cpufreq、thermal…）就是关闭。
   列出但没写参数的（`"power": {}`）取默认。未知键、拼写错误、参数类型不对都在入队前被 `validate_config` 拒绝。
 - 不跑实验就能核对：`expf validate`（离线，打印它实际会做什么）、`expf check`（设备只读）。
@@ -256,14 +253,14 @@ class MyBench(Experiment):
         return {"rounds": rounds, "results": ...}   # 并入 run_manifest.json
 ```
 
-2. **新建 `config/my_bench_config.json`**：定义 `backend.config` 参数
+2. **新建配置**（`$XDG_CONFIG_HOME/expf/configs/my_bench_config.json`，或先 `expf configs path`）：定义 `backend.config` 参数
    与需要的 `sample_config` 采样项；别忘了 `config_version: 2` 与
    `exp_ctx.platform`。
 
 3. **运行**：
 
 ```bash
-expf enqueue --config config/my_bench_config.json --serial <serial>
+expf enqueue --config my_bench_config --serial <serial>
 ```
 
 采样、设备准备、Ctrl-C 打断、清理、归档全部自动获得。新后端需要关心的

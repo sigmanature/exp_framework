@@ -15,9 +15,11 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional, Sequence
 
 from exp_framework import transport
+from exp_framework.transport.adb import start_logcat_stream
 from exp_framework.utils.signal_utils import sleep_interruptible
 
 from exp_framework.experiment.experiment import Experiment, register
+from .memstress_parse import parse_launch_types, write_lmkd_summary
 
 
 # ---------------- 包/活动解析（memstress 私有） ----------------
@@ -94,88 +96,6 @@ def resolve_activity(serial: str, pkg: str) -> Optional[str]:
     return None
 
 
-def _launch_type_stats(path: Path) -> Dict[str, Any]:
-    """按“每个应用的第一次启动”和“后续启动”聚合，并给出保活率。
-
-    列：cycle, pos, comp, ltype, ts_start, elapsed_s[, am_total_ms]。
-    第 7 列是 am start -W 的 TotalTime（首帧口径）；旧产物没有该列，
-    此时只统计 elapsed。
-
-    cold 时延集合：每个应用第一次启动、且当时 ltype=cold。
-    hot 时延集合 ：第一次启动之后、当时 ltype=hot 的启动。
-    第一次之后又被判定为 cold 的启动（中途被杀）只进保活率分母，
-    不进 cold 时延集合，避免同一应用被算两次冷启动。
-    keep_alive = 后续启动中 hot 的次数 / 后续启动总次数。
-    """
-    if not path.exists():
-        return {}
-    rows: List[tuple] = []
-    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        fields = line.split("\t")
-        if len(fields) < 6:
-            continue
-        try:
-            ts = float(fields[4])
-            elapsed = float(fields[5])
-        except ValueError:
-            continue
-        tt_ms: Optional[int] = None
-        if len(fields) >= 7 and fields[6].strip():
-            try:
-                parsed = int(fields[6])
-            except ValueError:
-                parsed = 0
-            if parsed > 0:
-                tt_ms = parsed
-        rows.append((fields[2], fields[3], ts, elapsed, tt_ms))
-    if not rows:
-        return {}
-
-    def pct(values: List[float], q: float) -> float:
-        return round(values[min(len(values) - 1, int(len(values) * q))], 3)
-
-    def stats(group: List[tuple]) -> Dict[str, Any]:
-        elapsed = sorted(r[3] for r in group)
-        out: Dict[str, Any] = {
-            "count": len(group),
-            "elapsed_p50_s": pct(elapsed, 0.50),
-            "elapsed_p90_s": pct(elapsed, 0.90),
-            "elapsed_max_s": round(elapsed[-1], 3),
-        }
-        tt = sorted(r[4] for r in group if r[4] is not None)
-        if tt:
-            out.update({
-                "first_frame_p50_ms": pct(tt, 0.50),
-                "first_frame_p90_ms": pct(tt, 0.90),
-                "first_frame_max_ms": round(tt[-1], 3),
-            })
-        return out
-
-    by_comp: Dict[str, List[tuple]] = {}
-    for r in sorted(rows, key=lambda x: x[2]):
-        by_comp.setdefault(r[0], []).append(r)
-
-    cold_rows: List[tuple] = []
-    hot_rows: List[tuple] = []
-    retention_total = retention_hot = 0
-    for group in by_comp.values():
-        if group[0][1] == "cold":
-            cold_rows.append(group[0])
-        for r in group[1:]:
-            retention_total += 1
-            if r[1] == "hot":
-                retention_hot += 1
-                hot_rows.append(r)
-
-    out: Dict[str, Any] = {}
-    if cold_rows:
-        out["cold"] = stats(cold_rows)
-    if hot_rows:
-        out["hot"] = stats(hot_rows)
-    if retention_total:
-        out["keep_alive"] = round(retention_hot / retention_total, 3)
-    return out
-
 
 # ---------------- 设备端 cycle runner 脚本生成 ----------------
 
@@ -193,6 +113,7 @@ def _generate_device_cycle_script(
     home_after_launch: bool = True,
     home_before_launch: bool = False,
     pre_launch_settle_ms: int = 300,
+    post_home_cmd: str = "",
     float_extras: Dict[str, float],
     stop_path: str = "/data/local/tmp/memstress_stop",
 ) -> str:
@@ -205,6 +126,17 @@ def _generate_device_cycle_script(
     # 的“启动后停留 N 秒”：让本次启动的内存申请走完一轮回收，测稳态而非瞬时冲刷）。
     home_cmd = ("input keyevent KEYCODE_HOME >/dev/null 2>&1"
                 if home_after_launch else "true  # home_after_launch=false")
+
+    # HOME 之后的可选设备端命令（例如 echo 1 > /sys/block/zram0/compact）。
+    # 只在 am start 成功且 home_after_launch=true 的分支执行；命令以 root 运行。
+    # 每次执行把 (cycle, pos, pkg, wall_ns, rc) 追加到 post_home.tsv。
+    post_home_block = """if [ -n "$POST_HOME_CMD" ]; then
+      _ph0=$(date +%s%N)
+      eval "$POST_HOME_CMD"
+      _phrc=$?
+      _ph1=$(date +%s%N)
+      printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$cycle" "$pos" "$_pkg" "$((_ph1-_ph0))" "$_phrc" >> "$POST_HOME_LOG"
+    fi"""
 
     # home_before_launch=True -> 每次 launch 前把前台归零（HOME）+ 关系统弹窗。
     # 动机：不按 HOME 时，上一个 app 的欢迎/插件页或系统授权弹窗会占着前台，
@@ -254,10 +186,12 @@ EVENTS=/data/local/tmp/memstress_events.tsv
 LTYPES=/data/local/tmp/memstress_launch_types.tsv
 LMETRICS=/data/local/tmp/memstress_launch_metrics.tsv
 RMETRICS=/data/local/tmp/memstress_launch_rss.tsv
+POST_HOME_LOG=/data/local/tmp/memstress_post_home.tsv
 WEND=/data/local/tmp/memstress_workload_end
 DONE=/data/local/tmp/memstress_done
+POST_HOME_CMD={shlex.quote(post_home_cmd)}
 STOP={shlex.quote(stop_path)}
-rm -f "$LOG" "$EVENTS" "$LTYPES" "$LMETRICS" "$RMETRICS" "$WEND" "$DONE" /data/local/tmp/hang_snapshot.log
+rm -f "$LOG" "$EVENTS" "$LTYPES" "$LMETRICS" "$RMETRICS" "$POST_HOME_LOG" "$WEND" "$DONE" /data/local/tmp/hang_snapshot.log
 if [ -e "$STOP" ]; then echo "stopped_before_start" > "$DONE"; exit 143; fi
 
 MAX_CYCLES={max_cycles}
@@ -420,6 +354,7 @@ for cycle in $(seq 1 $MAX_CYCLES); do
       printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$_pkg" "$_ltype" post_dwell "${{_pid1:-0}}" "$(procstat "${{_pid1:-}}")" "$elapsed" >> "$LMETRICS"
       printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$pos" "$_pkg" "$_ltype" post_dwell "$(procmem "${{_pid1:-}}")" >> "$RMETRICS"
       {home_cmd}
+      {post_home_block}
     elif [ $is_timeout -eq 1 ]; then
       msg=$(sanitize_one_line "$output")
       printf '%s\ttimeout\t%s\t%s\t%s\t%s\t%s\n' "$cycle" "$comp" "$rc" "$elapsed" "$ts_start" "$msg" >> "$EVENTS"
@@ -511,6 +446,11 @@ class Memstress(Experiment):
         "home_before_launch": {
             "type": "boolean", "default": False,
             "description": "每次启动前是否先按 HOME"},
+        "post_home_cmd": {
+            "type": "string", "default": "",
+            "description": "HOME 之后在设备端执行的命令（需要 home_after_launch=true；以 root 运行）。"
+                           "空=不执行。例如 echo 1 > /sys/block/zram0/compact。"
+                           "每个 trip 的 wall_ns/rc 记入 memstress/post_home.tsv"},
         "proact_keeper": {
             "type": "integer", "default": 0,
             "description": "每 100ms 写 compaction_proactiveness 的常驻进程；0=关闭，其他值=写入的 proactiveness"},
@@ -547,6 +487,10 @@ class Memstress(Experiment):
         "memstress/cycle_log.jsonl": "sample",
         "memstress/device_*.tsv": "sample", "memstress/launch_*.tsv": "sample",
         "memstress/launch_rss.tsv": "sample",
+        "memstress/post_home.tsv": "sample",
+        "memstress/lmkd_raw.txt": "sample",
+        "memstress/lmkd_kills.tsv": "sample",
+        "memstress/lmkd_summary.json": "result",
         "memstress/dumpsys_meminfo_start.txt": "sample", "memstress/workload_end.txt": "sample",
         "memstress/device_done.txt": "evidence", "memstress/hang_snapshot.log": "evidence",
         "memstress/launch_failures.txt": "evidence",
@@ -631,6 +575,48 @@ rm -f "$PID"
             self.serial, f"rm -f {self._PROACT_STOP} "
                          f"/data/local/tmp/proact_keep_pid",
             timeout_s=15, check=False)
+
+    # ---- lmkd kill 采集：只收自己关心的 tag，负载窗口结束后立即停/解析 ----
+
+    _LMKD_FILTERS = ("lowmemorykiller:V", "lmkd:V", "am_kill:I", "*:S")
+
+    def _start_lmkd_capture(self) -> None:
+        if getattr(self, "_lmkd_handle", None) is not None:
+            return
+        try:
+            self._lmkd_handle = start_logcat_stream(
+                self.serial, self.work_dir, clear_logcat=False,
+                filename="lmkd_raw.txt", filters=self._LMKD_FILTERS)
+            print(f"[{self.serial}] lmkd capture started", file=sys.stderr)
+        except Exception as e:
+            # 采集失败只影响 lmkd 统计，不该让整轮负载失败。
+            self._lmkd_handle = None
+            print(f"[{self.serial}] lmkd capture unavailable: {e}",
+                  file=sys.stderr)
+
+    def _stop_lmkd_capture(self, parse: bool = True) -> None:
+        handle = getattr(self, "_lmkd_handle", None)
+        self._lmkd_handle = None
+        if handle is not None:
+            try:
+                handle.stop()
+            except Exception as e:
+                print(f"[{self.serial}] lmkd capture stop failed: {e}",
+                      file=sys.stderr)
+        raw_path = self.work_dir / "lmkd_raw.txt"
+        if not parse or not raw_path.exists():
+            return
+        try:
+            summary = write_lmkd_summary(raw_path, self.work_dir)
+            print(f"[{self.serial}] lmkd kills={summary['lmkd']['total']} "
+                  f"am_kill={summary['am_kill']['total']}", file=sys.stderr)
+        except Exception as e:
+            print(f"[{self.serial}] lmkd summary failed: {e}", file=sys.stderr)
+
+    def cleanup(self) -> None:
+        # 异常/取消路径下 run() 可能没走到解析点：兜底停流，避免 adb logcat 残留。
+        self._stop_lmkd_capture(parse=False)
+        super().cleanup()
 
     # ---- prepare：包/活动解析（平台命令式设备拉起由 platform 轴负责）----
 
@@ -765,6 +751,11 @@ rm -f "$PID"
         home_after_launch = bool(self._cfg("home_after_launch", True))
         home_before_launch = bool(self._cfg("home_before_launch", False))
         pre_launch_settle_ms = int(self._cfg("pre_launch_settle_ms", 300))
+        post_home_cmd = str(self._cfg("post_home_cmd", "") or "").strip()
+        if post_home_cmd and not home_after_launch:
+            raise RuntimeError(
+                "memstress: post_home_cmd 需要 home_after_launch=true "
+                "（钩子挂在每趟 am start 成功后的 HOME 之后）")
         self.proact_keeper = int(self._cfg("proact_keeper", 0) or 0)
 
         synthetic_float_extras: Dict[str, float] = {}
@@ -804,6 +795,7 @@ rm -f "$PID"
             home_after_launch=home_after_launch,
             home_before_launch=home_before_launch,
             pre_launch_settle_ms=pre_launch_settle_ms,
+            post_home_cmd=post_home_cmd,
             float_extras=synthetic_float_extras,
             stop_path=self._stop_path,
         )
@@ -812,6 +804,11 @@ rm -f "$PID"
 
         if self.proact_keeper > 0:
             self._start_proact_keeper()
+
+        # lmkd 只关心自己的几个 tag，负载一开始就收，结束立刻停；
+        # 这样统计窗口 = 本次 run，不会把前置准备/别的 round 的 kill 混进来。
+        if not self.stop_event.is_set():
+            self._start_lmkd_capture()
 
         if not self.stop_event.is_set():
             started = False
@@ -929,6 +926,9 @@ rm -f "$PID"
         if self.proact_keeper > 0:
             self._stop_proact_keeper()
 
+        # 负载结束：先停 lmkd 流并落 summary，再拉其余设备端产物。
+        self._stop_lmkd_capture(parse=True)
+
         # pull 设备端产物
         for remote, local in (
             ("/data/local/tmp/memstress_cycles.tsv", "device_cycles.tsv"),
@@ -936,6 +936,7 @@ rm -f "$PID"
             ("/data/local/tmp/memstress_launch_types.tsv", "launch_types.tsv"),
             ("/data/local/tmp/memstress_launch_metrics.tsv", "launch_metrics.tsv"),
             ("/data/local/tmp/memstress_launch_rss.tsv", "launch_rss.tsv"),
+            ("/data/local/tmp/memstress_post_home.tsv", "post_home.tsv"),
             ("/data/local/tmp/memstress_workload_end", "workload_end.txt"),
             ("/data/local/tmp/memstress_done", "device_done.txt"),
             ("/data/local/tmp/hang_snapshot.log", "hang_snapshot.log"),
@@ -1065,7 +1066,7 @@ rm -f "$PID"
         timing: Dict[str, Any] = {}
         # 冷/热分开的启动统计（elapsed=uptime 墙钟；first_frame=am TotalTime）。
         # 旧产物的 launch_types.tsv 只有 6 列，first_frame 字段会自动缺省。
-        lt_stats = _launch_type_stats(self.work_dir / "launch_types.tsv")
+        lt_stats = parse_launch_types(self.work_dir / "launch_types.tsv")
         if lt_stats:
             timing["launch_by_type"] = lt_stats
         if len(cycle_start_ts) >= 2:

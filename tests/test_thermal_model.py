@@ -21,7 +21,7 @@ class TestVirtualSkin(unittest.TestCase):
             "thermal_zone19": 34.2,   # usb
             "thermal_zone20": 34.5,   # disp
             "thermal_zone22": 49.2,   # gnss
-            "thermal_zone25": 32.8,   # battery
+            "thermal_zone26": 32.8,   # battery
         }
         skin = compute_virtual_skin(temps)
         # VIRTUAL-QI-GNSS = 0.25*47.4 + 0.75*49.2 = 48.75（最大）
@@ -32,7 +32,7 @@ class TestVirtualSkin(unittest.TestCase):
         temps = {
             "thermal_zone16": 50.0, "thermal_zone17": 30.0,
             "thermal_zone19": 30.0, "thermal_zone20": 30.0,
-            "thermal_zone22": 30.0, "thermal_zone25": 35.0,
+            "thermal_zone22": 30.0, "thermal_zone26": 35.0,
         }
         skin = compute_virtual_skin(temps)
         # VIRTUAL-QUIET-BATT = 2.15*50 - 1.15*35 = 107.5 - 40.25 = 67.25（最大）

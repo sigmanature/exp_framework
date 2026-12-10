@@ -72,15 +72,6 @@ def copy_like_adb(src: str, dst: str) -> subprocess.CompletedProcess:
 class LocalTransport(Transport):
     description = "在运行 expf 的这台机器上直接测试"
     scratch_dir = "/tmp"
-    params = {
-        "scratch_dir": {"type": "string", "default": "/tmp",
-                        "description": "设备侧暂存根目录（<scratch_dir>/expf/）；长实验请改持久盘"},
-    }
-
-    def __init__(self, cfg=None):
-        super().__init__(cfg)
-        self.scratch_dir = self.cfg.get("scratch_dir") or "/tmp"
-
     params: dict = {}                   # 没有可调参数：写了任何参数都会被校验拒绝
 
     def __init__(self, cfg=None):
@@ -112,12 +103,20 @@ class LocalTransport(Transport):
             lines.append(f"⚠ 特权不可用: {exc}")
         return lines
 
+    privilege_optional = True
+
     def _mode_of(self, serial: str) -> str:
         try:
             return self._mode[serial]
         except KeyError:
             raise TransportError(f"privilege mode not initialized on {serial}: "
                                  f"call transport.ensure_privilege(serial) first") from None
+
+    def _set_no_privilege(self, serial: str) -> None:
+        self._mode[serial] = "none"
+
+    def has_privilege(self, serial: str) -> bool:
+        return self._mode.get(serial) in ("direct", "sudo")
 
     def ensure_privilege(self, serial):
         if os.geteuid() == 0:

@@ -1,6 +1,6 @@
-# 共享偏好 `~/.config/expf/preferences.json`
+# 共享偏好 `$XDG_CONFIG_HOME/expf/preferences.json`
 
-expf CLI、expf UI、log_view 读**同一份**偏好文件。目前只有编辑器命令；以后加偏好也走这套：一个 schema
+expf CLI 和 expf UI 读**同一份**偏好文件。目前只有编辑器命令；以后加偏好也走这套：一个 schema
 （`src/exp_framework/utils/preferences.py` 的 `SCHEMA`，词汇与插件 `params` 相同）同时驱动取值校验、
 `expf config` 的帮助与报错、UI 对话框的说明。
 
@@ -28,7 +28,7 @@ expf CLI、expf UI、log_view 读**同一份**偏好文件。目前只有编辑�
 expf -c editor.command='subl {file}:{line}' config test-open
 ```
 
-用户文件位置默认 `~/.config/expf/preferences.json`，环境变量 `EXPF_PREFERENCES` 可改（多套环境/测试）。
+用户文件位置默认 `$XDG_CONFIG_HOME/expf/preferences.json`（未设置时 `~/.config/expf/preferences.json`），环境变量 `EXPF_PREFERENCES` 可改（多套环境/测试）。
 文件格式是平铺的点号键（和 VS Code 的 settings.json 一样）：
 
 ```json
@@ -38,7 +38,7 @@ expf -c editor.command='subl {file}:{line}' config test-open
 ```
 
 **文件有问题不会静默回退到默认值**：JSON 坏了、有未知键（会提示“是不是 xxx？”）、类型不对、命令模板不合法，
-`expf config *`、UI 和 log_view 都会明说并指向该文件。
+`expf config *` 和 UI 都会明说并指向该文件。
 
 ## 3. 编辑器命令模板
 
@@ -54,8 +54,8 @@ expf -c editor.command='subl {file}:{line}' config test-open
 - 模板里 `{file}` 和 `{dir}` 都没写时，路径追加成最后一个参数（`vim -p` → `vim -p /path/file`）。
 - 程序名（第一个词）里不能有占位符；未知占位符、引号不配对、空模板，设置时就报错。
 - 例子：`code --goto {file}:{line}`、`subl {file}:{line}`、`emacsclient -n +{line} {file}`。
-- **终端编辑器**（`vim`、`nano`…）从图形界面或网页（没有终端）启动会卡住或立刻退出，所以 UI/log_view 里
-  会拒绝并提示设置一个图形编辑器；`expf config test-open` 用的就是 UI/log_view 同样的非交互方式。
+- **终端编辑器**（`vim`、`nano`…）从图形界面或网页（没有终端）启动会卡住或立刻退出，所以 UI 里
+  会拒绝并提示设置一个图形编辑器；`expf config test-open` 用的就是 UI 同样的非交互方式。
 
 ## 4. `expf config`
 
@@ -75,4 +75,3 @@ expf -c editor.command='subl {file}:{line}' config test-open
   和模板问题；有环境变量/`-c` 会覆盖你输入的值时给出警告；每个字段旁有“测试打开”按钮，用**对话框里当前输入**
   （未保存也行）真的打开一次，并显示运行的命令与结果。留空保存 = 从文件删除该键。模板目录、默认输出目录仍是
   界面私有设置（QSettings），不在共享文件里。
-- **log_view**：读同一份文件，用同一个实现展开命令（见 log_view 的 SKILL）。

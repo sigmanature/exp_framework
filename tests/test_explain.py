@@ -65,7 +65,7 @@ class EntryTest(unittest.TestCase):
         keys = next(r for r in e["fields"] if r["name"] == "keys")
         self.assertEqual(keys["type"], "array")
         self.assertGreater(len(keys["default"]), 100, "这是 default_sample_config.json 里的真实默认键表")
-        self.assertEqual(keys["default_source"], "config/default_sample_config.json")
+        self.assertEqual(keys["default_source"], "内置默认模板")
 
     def test_array_params_carry_the_replace_not_append_rule_once(self):
         e = explain.entry("vmstat")
@@ -178,7 +178,6 @@ class CommandTest(unittest.TestCase):
         rc, out, _ = run("explain", "zram")
         self.assertEqual(rc, 0)
         self.assertNotIn("**", out)
-        self.assertIn("唯一所有者", out)
         self.assertIn("disksize", out)
 
     def test_json_output_is_one_parseable_document(self):

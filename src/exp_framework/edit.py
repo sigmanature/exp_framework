@@ -346,7 +346,11 @@ def run_edit(config: str, ops: Optional[Sequence[Tuple[str, str]]], output: Opti
              backend: Optional[str] = None, keep: Optional[str] = None) -> int:
     """成功 0；路径错 / 校验不过 / 无法写出 2。"""
     ops = list(ops or [])
-    src = Path(config)
+    from exp_framework.utils.xdg import ConfigNotFound, resolve_config
+    try:
+        src = resolve_config(config)
+    except ConfigNotFound as exc:
+        return _fail(str(exc), as_json)
     try:
         base = json.loads(src.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError) as exc:
@@ -393,16 +397,20 @@ def run_edit(config: str, ops: Optional[Sequence[Tuple[str, str]]], output: Opti
         print(ln)
     for w in warns:
         print(w.replace("**", ""))
-    print(f"校验通过。" + (f"已写出 {target}" if target else "未写出（预览）：加 -o 输出文件 或 -i 原地修改"))
+    print("校验通过。" + (f"已写出 {target}" if target else "未写出（预览）：加 -o 输出文件 或 -i 原地修改"))
     return 0
 
 
 def run_diff(a: str, b: str, as_json: bool = False) -> int:
     """比较两份配置。退出码约定同 diff(1)：0 相同 / 1 有差异 / 2 读不了。"""
+    from exp_framework.utils.xdg import ConfigNotFound, resolve_config
     docs = []
     for p in (a, b):
         try:
-            docs.append(json.loads(Path(p).read_text(encoding="utf-8-sig")))
+            docs.append(json.loads(resolve_config(p).read_text(encoding="utf-8-sig")))
+        except ConfigNotFound as exc:
+            print(f"diff: {exc}", file=sys.stderr)
+            return 2
         except (OSError, ValueError) as exc:
             print(f"diff: 读不了 {p}: {exc}", file=sys.stderr)
             return 2

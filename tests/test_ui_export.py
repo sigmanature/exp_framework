@@ -25,7 +25,7 @@ except Exception:                                        # pragma: no cover
 
 from exp_framework.experiment.validation import ConfigError, validate_config  # noqa: E402
 
-TEMPLATES = sorted(p for p in (ROOT / "config").glob("*.json") if p.name != "default_sample_config.json")
+TEMPLATES = sorted(p for p in (ROOT / "tests" / "fixtures" / "configs").glob("*.json") if p.name != "default_sample_config.json")
 
 
 def _make_window(testcase):
@@ -52,6 +52,10 @@ def _make_window(testcase):
     p4 = mock.patch.object(MainWindow, "_ensure_scheduler_async", return_value=None)
     p4.start()
     testcase.addCleanup(p4.stop)
+    p5 = mock.patch("exp_framework.ui.main_window._default_template_dir",
+                    return_value=ROOT / "tests" / "fixtures" / "configs")
+    p5.start()
+    testcase.addCleanup(p5.stop)
     win = MainWindow()
     testcase.addCleanup(win.close)
     return win
@@ -84,7 +88,7 @@ class UiExportTest(unittest.TestCase):
         return m
 
     def test_there_are_templates(self):
-        self.assertGreater(len(TEMPLATES), 50)
+        self.assertGreaterEqual(len(TEMPLATES), 5)
 
     def test_every_template_exports_a_valid_config(self):
         for path in TEMPLATES:
@@ -110,7 +114,7 @@ class UiExportTest(unittest.TestCase):
                 self.assertNotIn(v.key, cfg["sample_config"])
                 validate_config(cfg)
                 checked += 1
-        self.assertGreater(checked, 50)
+        self.assertGreaterEqual(checked, 4)
 
     def test_no_enabled_is_injected_into_sampler_sections(self):
         for path in TEMPLATES:
@@ -122,7 +126,7 @@ class UiExportTest(unittest.TestCase):
                         self.assertIn("enabled", src.get(k, {}), f"{k}: UI 凭空注入了 enabled")
 
     def test_master_switch_still_works(self):
-        m = self.load(ROOT / "config" / "default_memstress_manifest.json")
+        m = self.load(ROOT / "tests" / "fixtures" / "configs" / "default_memstress_manifest.json")
         sc = m.find_path("sample_config")
         m.set_checked(sc, Qt.Unchecked)
         self.assertEqual(_export(m)["sample_config"], {"enabled": False})
@@ -139,7 +143,7 @@ class UiExportTest(unittest.TestCase):
         UI 还在写已无作用的顶层 serial，测试里的复刻也跟着写，两边都对、但都是错的）。
         这里用真实的 MainWindow 导出同一模板，两者必须一致。"""
         win = _make_window(self)
-        path = ROOT / "config" / "default_memstress_manifest.json"
+        path = ROOT / "tests" / "fixtures" / "configs" / "default_memstress_manifest.json"
         win.model.load(json.loads(path.read_text(encoding="utf-8")))
         win.serial_combo.setEditText("S")
         win.platform_combo.setCurrentText("pixel")
@@ -151,7 +155,7 @@ class UiExportTest(unittest.TestCase):
 
     def test_empty_platform_is_not_silently_defaulted_to_pixel(self):
         win = _make_window(self)
-        path = ROOT / "config" / "default_memstress_manifest.json"
+        path = ROOT / "tests" / "fixtures" / "configs" / "default_memstress_manifest.json"
         data = json.loads(path.read_text(encoding="utf-8"))
         del data["config"]["exp_ctx"]["platform"]
         win.model.load(data)
@@ -163,7 +167,7 @@ class UiExportTest(unittest.TestCase):
             validate_config(cfg)
 
     def test_name_is_the_only_title_key(self):
-        m = self.load(ROOT / "config" / "default_memstress_manifest.json")
+        m = self.load(ROOT / "tests" / "fixtures" / "configs" / "default_memstress_manifest.json")
         self.assertTrue(m.name())
         self.assertEqual(_export(m)["name"], m.name())
         from exp_framework.ui import config_model as cm
@@ -173,7 +177,7 @@ class UiExportTest(unittest.TestCase):
     # ---------------- 采样模式（full / light / off）----------------
 
     def test_sampling_mode_roundtrip(self):
-        m = self.load(ROOT / "config" / "default_memstress_manifest.json")
+        m = self.load(ROOT / "tests" / "fixtures" / "configs" / "default_memstress_manifest.json")
         self.assertEqual(m.sampling_mode(), "full")
         self.assertTrue(m.set_sampling_mode("light"))
         sc = _export(m)["sample_config"]
@@ -189,7 +193,7 @@ class UiExportTest(unittest.TestCase):
         validate_config(_export(m))
 
     def test_master_switch_keeps_individual_sampler_checks(self):
-        m = self.load(ROOT / "config" / "default_memstress_manifest.json")
+        m = self.load(ROOT / "tests" / "fixtures" / "configs" / "default_memstress_manifest.json")
         sc = m.find_path("sample_config")
         victims = [c for c in sc.children
                    if c.children and c.key not in ("enabled", "cycle_sample")]
@@ -242,7 +246,7 @@ class ConfigPanelSamplingModeTest(unittest.TestCase):
 
     def test_combo_reflects_and_sets_the_mode(self):
         from exp_framework.ui.config_panel import ConfigPanel
-        path = ROOT / "config" / "default_memstress_manifest.json"
+        path = ROOT / "tests" / "fixtures" / "configs" / "default_memstress_manifest.json"
         panel = ConfigPanel()
         self.addCleanup(panel.close)
         panel.load(json.loads(path.read_text(encoding="utf-8")), str(path))

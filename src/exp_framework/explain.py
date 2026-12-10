@@ -3,7 +3,7 @@
 它**不存任何信息**，只读已有的声明并排版：
   - 核心配置键 → experiment/schema.py（含义、子字段、注意事项、示例）
   - 采样器 / 后端 / 平台 / 传输 → 各自的 `params` 声明（清单型包读 sampler.json / backend.json，Python 类读类属性）
-  - 默认值 → 分层合并后的真实值（采样器声明 < config/default_sample_config.json），并标出来自哪一层
+  - 默认值 → 分层合并后的真实值（采样器声明 < 内置默认模板），并标出来自哪一层
   - 通用规则 → 只在这里写一次（例如“数组类参数写了就是整表替换默认值”）
 
 用法见 `expf explain --help`；输出结构见 `entry()`（`--json` 就是它）。
@@ -91,7 +91,7 @@ def _field_rows(params: Dict[str, Dict[str, Any]], defaults: Optional[Dict[str, 
 
 
 def _sampler_defaults(key: str, classes: List[Any]) -> Dict[str, Tuple[Any, str]]:
-    """采样器参数的有效默认值与来源：采样器声明 < config/default_sample_config.json。"""
+    """采样器参数的有效默认值与来源：采样器声明 < 内置默认模板。"""
     from exp_framework.experiment.config import load_default_sample_config
     out: Dict[str, Tuple[Any, str]] = {}
     for cls in classes:
@@ -100,7 +100,7 @@ def _sampler_defaults(key: str, classes: List[Any]) -> Dict[str, Tuple[Any, str]
     layer = load_default_sample_config().get(key) or {}
     for k, v in layer.items():
         if k != "enabled":
-            out[k] = (v, "config/default_sample_config.json")
+            out[k] = (v, "内置默认模板")
     return out
 
 

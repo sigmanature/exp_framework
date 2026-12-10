@@ -94,7 +94,8 @@ class ValidateModeTest(Base):
         cfg = _cfg()
         cfg["config"]["platform"] = {"cooldown": True}
         _, out, _ = self.run_mode(modes.run_validate, self.write(cfg))
-        self.assertIn("设置: {cooldown=True}  默认: {lock_freq=False}", out)
+        # 用户只写了 cooldown；没写的 lock_freq 的默认值也要显示出来。不绑死 pixel 的全部默认项（它会随新参数增加）
+        self.assertIn("设置: {cooldown=True}  默认: {lock_freq=False", out)
 
     def test_unknown_platform_setting_is_rejected_by_validate(self):
         cfg = _cfg()
@@ -119,12 +120,12 @@ class ValidateModeTest(Base):
         (self.tmp / "bad.json").write_text("{", encoding="utf-8")
         self.assertEqual(self.run_mode(modes.run_validate, str(self.tmp / "bad.json"))[0], 2)
 
-    def test_old_format_is_rejected_with_migration_hint(self):
+    def test_config_without_version_is_rejected(self):
         old = _cfg()
         del old["config_version"]
         rc, _, err = self.run_mode(modes.run_validate, self.write(old))
         self.assertEqual(rc, 2)
-        self.assertIn("migrate_sample_config", err)
+        self.assertIn("config_version", err)
 
     def test_cli_wiring(self):
         rc = cli.main(["validate", self.write(_cfg())])
@@ -303,7 +304,7 @@ class CheckModeTest(Base):
 
 
 class ApplyModeTest(Base):
-    def stack(self, st, read_values=None, ensure_zram=True):
+    def stack(self, st, read_values=None):
         st.enter_context(mock.patch("exp_framework.transport.ensure_privilege"))
         written = {}
         st.enter_context(mock.patch("exp_framework.utils.device_nodes.set_node",
@@ -311,12 +312,11 @@ class ApplyModeTest(Base):
         st.enter_context(mock.patch(
             "exp_framework.utils.device_nodes.read_node",
             side_effect=lambda s, p: (read_values or {}).get(p, written.get(p, ""))))
-        zram = st.enter_context(mock.patch("exp_framework.utils.android_device.ensure_zram"))
-        return written, zram
+        return written, None
 
     def test_writes_nodes_reads_back_prints_everything_and_enqueues_nothing(self):
         with contextlib.ExitStack() as st:
-            written, zram = self.stack(st, read_values={
+            written, _ = self.stack(st, read_values={
                 "/sys/kernel/mm/transparent_hugepage/enabled": "always madvise [never]"})
             flash = st.enter_context(mock.patch("exp_framework.platform.pixel.boot.flash_and_reboot"))
             rc, out, _ = self.run_mode(modes.run_apply, self.write(_cfg()), None, False)
@@ -327,7 +327,6 @@ class ApplyModeTest(Base):
             self.assertIn(n["param"], out)                        # 成功项也打印
         self.assertEqual(out.count("[OK]"), 3)
         self.assertIn("boot_params 1 项（不处理", out)
-        zram.assert_called_once_with(S)                           # 节点含 zram → ensure_zram
         flash.assert_not_called()
         self.assertIsNone(lockmod.exp_lock_peek(P, S), "apply 不入队")
         self.assertEqual(lockmod.exp_lock_get(P, S), None)
@@ -430,8 +429,11 @@ class SampleModeTest(Base):
         new = modes.sample_config_for(_cfg(), S, 30)
         c = new["config"]
         self.assertEqual(c["backend"], {"name": "idle", "config": {"duration_s": 30}})
-        for k in ("sysctl_nodes", "boot_params", "precondition", "platform", "rounds"):
+        for k in ("sysctl_nodes", "boot_params", "precondition", "rounds"):
             self.assertNotIn(k, c, k)
+        # platform 块不再是“剥掉”，而是写成该平台的显式关闭设置（见 SampleOnlyDoesNotChangeTheDeviceTest）：
+        # 意图不变——所有会改设备状态的平台动作都是关的。
+        self.assertEqual(c["platform"], {"cooldown": False, "lock_freq": False})
         self.assertEqual(new["sample_config"], _cfg()["sample_config"])     # 采样配置原样保留
         validate_config(new)
 
@@ -515,6 +517,60 @@ class SampleModeTest(Base):
         self.assertIn("hello from runner", out)
 
 
+class SampleOnlyDoesNotChangeTheDeviceTest(unittest.TestCase):
+    """`expf sample` 承诺“只采样、不改设备”。回归：以前 sample_config_for 把整个 platform 块剥掉，而 linux 平台每轮固定 CPU 调频 /
+    关 turbo 是“默认开”的，剥掉设置反而回到默认开——在有 root 的机器上悄悄写 sysfs，没有 root 的机器上整个 sample 失败。"""
+
+    def derived(self, plat_name, **conf):
+        cfg = {"config_version": 2, "config": {"exp_ctx": {"exp_name": "t", "platform": plat_name, "serial": "S"},
+                                               "backend": {"name": "idle", "config": {}}, **conf}, "sample_config": {"vmstat": {}}}
+        return modes.sample_config_for(cfg, "S", 5)
+
+    def test_linux_gets_its_cpu_locking_explicitly_turned_off(self):
+        new = self.derived("linux", sysctl_nodes=[NODES[0]])
+        self.assertEqual(new["config"]["platform"], {"cpu_governor": "", "no_turbo": ""})
+        from exp_framework.experiment.privilege import needs_root
+        self.assertEqual(needs_root(new), [], "只采样的 linux 配置不该需要 root")
+        validate_config(new)
+
+    def test_a_user_who_asked_linux_to_lock_the_cpu_is_overridden_in_sample_mode(self):
+        new = self.derived("linux", platform={"cpu_governor": "powersave", "no_turbo": "0"})
+        self.assertEqual(new["config"]["platform"], {"cpu_governor": "", "no_turbo": ""})
+
+    def test_pixel_cooldown_and_lock_freq_are_explicitly_off_even_if_the_user_turned_them_on(self):
+        new = self.derived("pixel", platform={"cooldown": True, "lock_freq": True})
+        self.assertEqual(new["config"]["platform"], {"cooldown": False, "lock_freq": False})
+
+    def test_a_platform_with_nothing_to_turn_off_gets_no_platform_block(self):
+        from exp_framework.experiment.platform import PLATFORM_REGISTRY, Platform, register_platform
+
+        @register_platform
+        class NoopBoard(Platform):
+            pass
+
+        self.addCleanup(PLATFORM_REGISTRY.pop, "noop_board", None)
+        new = self.derived("noop_board")
+        self.assertNotIn("platform", new["config"])
+
+    def test_everything_that_changes_state_is_still_stripped(self):
+        new = self.derived("linux", sysctl_nodes=[NODES[0]], zram={"disksize": 1}, vendor_hooks={"m": {}},
+                           boot_params=[BOOT[0]], precondition={"mode": "once", "restart": True}, rounds=3)
+        for k in ("sysctl_nodes", "zram", "vendor_hooks", "boot_params", "precondition", "rounds"):
+            self.assertNotIn(k, new["config"], k)
+        self.assertEqual(new["config"]["backend"]["name"], "idle")
+
+    def test_every_registered_platform_declares_what_sample_only_means_for_it(self):
+        """新写的平台如果有“默认会改设备”的准备动作，必须覆盖 sample_only_settings；这里至少保证三个内置的都返回 dict 且校验得过。"""
+        from exp_framework.experiment.platform import PLATFORM_REGISTRY
+        for name, cls in PLATFORM_REGISTRY.items():
+            with self.subTest(platform=name):
+                settings = cls.sample_only_settings()
+                self.assertIsInstance(settings, dict)
+                if settings:
+                    unknown = set(settings) - set(cls.declared_params() or settings)
+                    self.assertEqual(unknown, set(), "sample_only_settings 里的键必须是该平台声明过的设置")
+
+
 class ManifestCheckTest(Base):
     def pkg(self, root, name, manifest, kind="sampler", files=("run.sh",)):
         d = Path(root) / name
@@ -547,6 +603,23 @@ class ManifestCheckTest(Base):
         self.assertIn("backend  bk", out)
         self.assertIn("未声明，透传成命令行", out)
 
+    def test_a_param_without_a_description_is_a_warning_not_a_failure(self):
+        """没有 description 的参数，`expf explain` 和 UI 提示就没东西可显示：警告，但不改变退出码。"""
+        d = self.pkg(self.tmp, "nodesc", '{"params": {"depth": {"type": "integer"}, "mode": {"type": "string", '
+                                         '"description": "有说明"}}}', kind="backend")
+        rc, out, _ = self.run_mode(modes.run_manifest_check, [str(d)], None)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("WARN  backend nodesc  参数缺说明: depth", out)
+        self.assertNotIn("mode（", out.split("WARN")[1], "有说明的参数不该被点名")
+        self.assertIn("1 个有警告（参数缺说明）", out)
+
+    def test_no_warning_when_every_param_is_described(self):
+        d = self.pkg(self.tmp, "described", '{"params": {"depth": {"type": "integer", "description": "深度"}}}', kind="backend")
+        rc, out, _ = self.run_mode(modes.run_manifest_check, [str(d)], None)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("WARN", out)
+        self.assertNotIn("有警告", out)
+
     def test_nothing_found_is_an_error(self):
         rc, _, err = self.run_mode(modes.run_manifest_check, [str(self.tmp)], None)
         self.assertEqual(rc, 2)
@@ -576,19 +649,19 @@ class EnqueueConfigRefactorTest(Base):
         del cfg["config"]["exp_ctx"]["platform"]
         cfg["config"]["platform"] = {}
         with mock.patch("exp_framework.device_platform.infer_platform",
-                        return_value=("private_device", "product")), \
+                        return_value=("pixel", "product")), \
                 mock.patch("exp_framework.cli._ensure"), \
                 mock.patch.object(cli, "SPEC_ROOT", self.tmp / "specs"):
             rc, exp_id, _ = cli.enqueue_config(cfg, S, ensure=True)
         self.assertEqual(rc, 0)
         self.assertTrue(exp_id.startswith("t_"))
         rows = lockmod.exp_lock_iter_runs(device=S)
-        self.assertEqual({r["platform"] for r in rows}, {"private_device"})
+        self.assertEqual({r["platform"] for r in rows}, {"pixel"})
 
     def test_enqueue_rejects_platform_mismatch(self):
         err = io.StringIO()
         with mock.patch("exp_framework.device_platform.infer_platform",
-                        return_value=("private_device", "product")), \
+                        return_value=("linux", "product")), \
                 mock.patch.object(cli, "SPEC_ROOT", self.tmp / "specs"), \
                 contextlib.redirect_stderr(err):
             rc, exp_id, _ = cli.enqueue_config(_cfg(), S, ensure=False)

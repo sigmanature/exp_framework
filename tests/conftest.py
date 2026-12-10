@@ -95,3 +95,74 @@ def _no_transport_binding_leaks():
     transport.unbind()
     yield
     transport.unbind()
+
+
+@pytest.fixture(autouse=True)
+def _fast_wait_online(request, monkeypatch):
+    """runner 启动时会先 `transport.wait_online(serial, timeout_s=300)` 等设备上线（设备掉线后等一等，是有意的产品行为）。
+    测试里的设备标识是假的，永远不在线，于是每个走到 `_bring_up` 的测试都真的等 300 秒——整个套件因此要 17 分钟。
+
+    这里把默认的等待上限压到 1 秒、轮询间隔压到 0.1 秒，行为路径不变（设备不在线 -> 返回 False -> 报 device_lost），
+    只是不再真等。需要测“真等多久”的测试用 `@pytest.mark.real_wait_online` 标记，或自己传 timeout_s。"""
+    if request.node.get_closest_marker("real_wait_online"):
+        return
+    from exp_framework import transport
+    real = transport.wait_online
+
+    def quick(serial, *, timeout_s=300, poll_s=5, **kw):
+        return real(serial, timeout_s=min(timeout_s, 1.0), poll_s=min(poll_s, 0.1), **kw)
+
+    monkeypatch.setattr(transport, "wait_online", quick)
+
+
+# ---------------------------------------------------------------------------------------------
+# 慢测试分档：日常用 `pytest -m "not slow"`（约 1 分钟），同步 live 前 / 合并前跑全量（不加 -m）。
+#
+# 为什么是这里的一张清单、而不是在每个测试上写 @pytest.mark.slow：套件是纯 unittest 风格，70 个测试文件没有一个
+# import pytest；为 10 个测试给 6 个文件各加一个 pytest 依赖不值得。清单靠两道检查不腐烂：
+#   1. tests/test_slow_list.py：清单里的每一项必须对应源码里真实存在的类和方法（测试改名后清单不会悄悄失效）；
+#   2. 会话结束时列出“跑了 >= SLOW_SECONDS 却没标 slow”的测试，提示补进清单（只提示，不让套件变红）。
+# ---------------------------------------------------------------------------------------------
+SLOW_SECONDS = 3.0
+SLOW_TESTS = (
+    # 真起 runner 跑完整生命周期，固有开销（启动 + 采样器收尾）就要几秒，缩短配置里的 duration 也压不下去
+    "test_platform_linux.py::RunnerEndToEndTest::test_whole_lifecycle_over_ssh_the_platform_default",
+    "test_platform_linux.py::RunnerEndToEndTest::test_whole_lifecycle_over_the_local_transport",
+    "test_platform_linux.py::RunnerEndToEndTest::test_the_sampler_session_ends_promptly_and_leaves_no_heartbeat_thread_behind",
+    "test_samples_count.py::EndToEndTest::test_manifest_samples_matches_the_rows_actually_on_disk",
+    "test_privilege.py::NoPrivilegeLocalTest::test_read_only_sampling_runs_to_the_end_without_privilege",
+    # 真实采样 vmstat / buddyinfo 若干个周期
+    "test_transport_e2e.py::SshSampler::test_builtin_vmstat_and_buddyinfo_samplers_collect_real_data",
+    "test_transport_e2e.py::LocalSampler::test_builtin_vmstat_and_buddyinfo_samplers_collect_real_data",
+    # 验证“真实经过的时间”：信号升级的宽限期、按墙钟而不是按检查次数计的宽限。缩短等待就等于不测它了
+    "test_exec_proc.py::DeviceCommandTest::test_device_stop_signal_sequence",
+    "test_exec_proc.py::WrapperCleanupTest::test_grace_is_measured_in_wall_clock_not_in_number_of_checks",
+    # 起真实子进程跑 expf validate / manifest check 做插件发现
+    "test_pyplugins.py::RealDiscoveryInASubprocessTest::test_validate_and_check_see_the_plugins",
+    # 把示例 08 真的跑一遍（已缩到 2 秒负载）
+    "test_examples.py::RunTheOfflineExamplesTest::test_08_the_sampler_runs_for_real_and_leaves_what_the_readme_says",
+)
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "slow: 真起进程 / 真等时间的端到端测试（日常用 -m \"not slow\" 跳过，见 tests/conftest.py）")
+
+
+def pytest_collection_modifyitems(config, items):
+    """给清单里的测试加 slow 标记。清单项是否都对得上真实测试，由 tests/test_slow_list.py 单独检查
+    （不在这里检查：指定了某个文件或 -k 时，清单里别处的项本来就收集不到）。"""
+    for item in items:
+        if item.nodeid.removeprefix("tests/") in SLOW_TESTS:
+            item.add_marker(pytest.mark.slow)
+
+
+def pytest_terminal_summary(terminalreporter):
+    """列出“跑了 >= SLOW_SECONDS 却没标 slow”的测试，提醒补进 SLOW_TESTS。只提示，不改变结果。"""
+    unmarked = []
+    for rep in terminalreporter.getreports("passed"):
+        if rep.when == "call" and rep.duration >= SLOW_SECONDS and "slow" not in rep.keywords:
+            unmarked.append((rep.duration, rep.nodeid))
+    if unmarked:
+        terminalreporter.section("跑得慢但没标 slow 的测试（补进 tests/conftest.py 的 SLOW_TESTS）")
+        for dur, nodeid in sorted(unmarked, reverse=True):
+            terminalreporter.line(f"{dur:5.1f}s  {nodeid}")

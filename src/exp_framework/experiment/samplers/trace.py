@@ -50,6 +50,7 @@ def _stacktrace_residual(serial: str) -> List[str]:
 
 @register_sampler
 class TraceSampler(Sampler):
+    description = "设备端 ftrace 抓取（按 captures 配置事件、过滤器、缓冲大小）"
     name = config_key = "trace"
     outputs = {"trace_*.txt": "sample"}
     order = 20

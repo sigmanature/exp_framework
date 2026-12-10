@@ -57,6 +57,11 @@ def _read_compact_threshold(serial: str, path: str) -> Optional[str]:
     return out or None
 
 
+def _read_compact_low_threshold(serial: str, path: str) -> Optional[str]:
+    out = _sh(serial, f"cat {path}/compact_low_threshold 2>/dev/null")
+    return out or None
+
+
 def _read_compact_delay_ms(serial: str, path: str) -> Optional[str]:
     out = _sh(serial, f"cat {path}/compact_delay_ms 2>/dev/null")
     return out or None
@@ -102,6 +107,7 @@ def inspect(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
         "comp_algorithm": _read_alg(serial, zpath),
         "multi_pages_bypass": _read_bypass(serial),
         "compact_threshold": _read_compact_threshold(serial, zpath),
+        "compact_low_threshold": _read_compact_low_threshold(serial, zpath),
         "compact_delay_ms": _read_compact_delay_ms(serial, zpath),
         "swap_active": _swap_active(serial, devpath),
     }
@@ -131,6 +137,11 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
                else _as_int(cfg.get("compact_threshold"), "compact_threshold"))
     if want_ct is not None and not (0 <= want_ct < 100):
         raise ZramError(f"compact_threshold 必须在 0..99，得到 {want_ct}")
+    want_cl = (None if "compact_low_threshold" not in cfg
+               else _as_int(cfg.get("compact_low_threshold"),
+                            "compact_low_threshold"))
+    if want_cl is not None and not (0 <= want_cl < 100):
+        raise ZramError(f"compact_low_threshold 必须在 0..99，得到 {want_cl}")
     want_cd = (None if "compact_delay_ms" not in cfg
                else _as_int(cfg.get("compact_delay_ms"), "compact_delay_ms"))
     if want_cd is not None and not (0 <= want_cd <= 60000):
@@ -147,13 +158,18 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
     if want_ct is not None and cur_ct is None:
         raise ZramError(f"内核没有 {zpath}/compact_threshold 节点，"
                         f"无法设置 compact_threshold")
+    cur_cl = (_read_compact_low_threshold(serial, zpath)
+              if want_cl is not None else None)
+    if want_cl is not None and cur_cl is None:
+        raise ZramError(f"内核没有 {zpath}/compact_low_threshold 节点，"
+                        f"无法设置 compact_low_threshold")
     cur_cd = _read_compact_delay_ms(serial, zpath) if want_cd is not None else None
     if want_cd is not None and cur_cd is None:
         raise ZramError(f"内核没有 {zpath}/compact_delay_ms 节点，"
                         f"无法设置 compact_delay_ms")
     active = _swap_active(serial, devpath)
     print(f"[zram] {dev} before: disksize={cur_size} alg={cur_alg!r} "
-          f"bypass={cur_byp!r} delay_ms={cur_cd!r} "
+          f"bypass={cur_byp!r} low={cur_cl!r} delay_ms={cur_cd!r} "
           f"swap={'yes' if active else 'no'}",
           flush=True)
 
@@ -212,6 +228,8 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
         reasons.append(f"bypass {cur_byp!r}->{want_byp}")
     if want_ct is not None and cur_ct != str(want_ct):
         reasons.append(f"compact_threshold {cur_ct!r}->{want_ct}")
+    if want_cl is not None and cur_cl != str(want_cl):
+        reasons.append(f"compact_low_threshold {cur_cl!r}->{want_cl}")
     need_reset = mode == "always" or bool(reasons)
     if mode == "never" and reasons:
         raise ZramError(
@@ -256,6 +274,13 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
                 raise ZramError(
                     f"写 compact_threshold 失败: {got_ct!r} != {want_ct}")
 
+        if want_cl is not None:
+            _sh(serial, f"echo {want_cl} > {zpath}/compact_low_threshold")
+            got_cl = _read_compact_low_threshold(serial, zpath)
+            if got_cl != str(want_cl):
+                raise ZramError(
+                    f"写 compact_low_threshold 失败: {got_cl!r} != {want_cl}")
+
         _sh(serial, f"echo {want_size} > {zpath}/disksize")
         got_size = _read_size(serial, zpath)
         if got_size != str(want_size):
@@ -298,6 +323,10 @@ def apply(serial: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
         raise ZramError(
             f"zram 最终 compact_threshold 不符: "
             f"{state['compact_threshold']!r} != {want_ct}")
+    if want_cl is not None and state["compact_low_threshold"] != str(want_cl):
+        raise ZramError(
+            f"zram 最终 compact_low_threshold 不符: "
+            f"{state['compact_low_threshold']!r} != {want_cl}")
     if want_cd is not None and state["compact_delay_ms"] != str(want_cd):
         raise ZramError(
             f"zram 最终 compact_delay_ms 不符: "

@@ -1,7 +1,7 @@
 """设备 → 平台推断（CLI 与 UI 共用）。
 
 平台自己用 `device_products` 声明 `adb devices -l` 的 product（设备代号，
-如 oriole / private_device / cvd）。这里只做查表：
+如 oriole / raven）。这里只做查表：
 
   - 有 product 且恰好一个平台声明 → 该平台；
   - 同一 product 被“一个基础平台 + 它的变体插件”同时声明（插件继承基础平台的
@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 def base_platforms(matched: Sequence[str]) -> List[str]:
     """从“都声明了同一 product 的平台”里只留最基础的一层（去掉它们的变体插件）。
 
-    变体（如 pixel_boot_image / private_device_image）都用 `class Variant(Base)` 继承基础平台，
+    变体（如 myboard_image）都用 `class Variant(Base)` 继承基础平台，
     因而也继承了基础平台的 device_products。设备身份由基础平台决定，变体只是同一台设备上
     多做了刷机等准备动作，所以这里按继承关系把变体剔掉；互不继承的平台会全部留下，
     由调用方当作“判不了”处理。
@@ -57,20 +57,18 @@ def platform_for_product(product: str) -> str:
     if len(matched) == 1:
         return matched[0]
     # 多个平台声明同一 product：先按继承关系收敛到基础平台
-    # （pixel 与插件 pixel_boot_image 都声明 oriole → pixel；private_device 与 private_device_image → private_device）。
+    # （基础平台与变体插件都声明 oriole → 基础平台）。
     bases = base_platforms(matched)
     if len(bases) == 1:
         return bases[0]
-    # 剩下的互不继承（不是同一类设备）：只有平台名与 product 完全相同时才敢选它。
-    if p in matched:
-        return p
+    # 剩下的互不继承（不是同一类设备）：判不了，不猜。
     return ""
 
 
 def platform_compatible_with(name: str, hint: str) -> bool:
     """判断平台 name 是否与推断结果 hint 属于同一类设备。
 
-    用于配置显式写了变体平台（如 private_device_image）时：只要该变体声明的 product
+    用于配置显式写了变体平台（如 myboard_image）时：只要该变体声明的 product
     映射回同一个基础平台，就允许继续，不改写用户显式写的平台名。
     """
     import exp_framework.platform  # noqa: F401  (注册副作用)
@@ -159,7 +157,7 @@ def apply_device_platform(cfg: Dict[str, Any], serial: str) -> Optional[str]:
         return None
     if declared and declared != hint:
         if platform_compatible_with(declared, hint):
-            # 显式写的变体平台（如 private_device_image）与基础平台同源，保留用户选择。
+            # 显式写的变体平台（如 myboard_image）与基础平台同源，保留用户选择。
             return None
         return (f"设备 {serial} 的 product 推断为 {hint} 平台，"
                 f"但配置 exp_ctx.platform={declared}；请改配置或换设备")

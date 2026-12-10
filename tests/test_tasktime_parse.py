@@ -76,6 +76,29 @@ class TasktimeParseTest(unittest.TestCase):
         self.assertIn("running      0          3      3.400", report)
         self.assertIn("runnable     0          3      0.600", report)
 
+    def test_kswapd_bucket_percentiles(self):
+        report = _finish_tasktime(RAW, [TasktimeTarget("kswapd0", 97)])
+        self.assertIn("p50_ms", report)
+        wall = next(l for l in report.splitlines() if l.startswith("wall "))
+        self.assertEqual(wall.split()[-3:], ["1.023", "2.047", "2.047"])
+
+    def test_hist_objects_selects_sections(self):
+        block = """
+tgid = 0 (all) kind = direct reclaim  count = 1
+ wall total = 1000 us, max = 1000 us
+     usecs               : count    distribution
+       512 -> 1023       : 1        |****|
+ sleep total = 0 us (wall - running - runnable)
+"""
+        raw = "PID       running(ms)\n97  1.0\n" + block
+        only_direct = _finish_tasktime(raw, [], hist_objects=("direct",))
+        self.assertIn("direct reclaim aggregate (all tgids, -A)", only_direct)
+        self.assertNotIn("kswapd busy windows", only_direct)
+        only_kswapd = _finish_tasktime(
+            RAW, [TasktimeTarget("kswapd0", 97)], hist_objects=("kswapd",))
+        self.assertIn("kswapd busy windows", only_kswapd)
+        self.assertNotIn("direct reclaim aggregate", only_kswapd)
+
     def test_aggregate_direct_reclaim_block(self):
         block = """
 tgid = 0 (all) kind = direct reclaim  count = 3

@@ -66,9 +66,14 @@ class CycleSampler(Sampler):
         result = stop_cycle_probes(self.sess.serial, self.sess.out_dir,
                                    self.cycle_cfg,
                                    warnings=self.sess.errors) or {}
-        counters = result.get("counters")
-        if isinstance(counters, int):
-            self.sess.sampling_result = {"samples": counters, "errors": 0}
+        # samples = 周期采样的时间点数。以前只认 counters 这一个探针（最初周期采样只有它），所以用 vmstat / buddyinfo 等其它周期源时
+        # run_manifest 里永远是 samples=0，和磁盘上几十行的 CSV 对不上。现在取所有“周期读取型”探针（file / files）行数的最大值——
+        # 它们按同一个时钟采，行数应当一致，取最大值对个别源晚一拍更稳健。cmd / stream 型探针的“行数”是命令输出行数，
+        # 不是时间点数，不参与。counters 单独开时数值和以前完全一样。
+        periodic = {p["name"] for p in (self.cycle_cfg.get("probes") or []) if p.get("kind") in ("file", "files")}
+        rows = [n for k, n in result.items() if k in periodic and isinstance(n, int)]
+        if rows:
+            self.sess.sampling_result = {"samples": max(rows), "errors": 0}
 
     @classmethod
     def cleanup_remote(cls, serial: str) -> None:

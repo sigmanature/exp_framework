@@ -5,3 +5,5 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 backends/douyin_coldstart/smaps_sampler
+config/
+.worklog/

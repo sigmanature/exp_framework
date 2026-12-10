@@ -1,0 +1,66 @@
+{
+  "config_version": 2,
+  "config": {
+    "exp_ctx": {
+      "serial": "SERIAL_PLACEHOLDER",
+      "platform": "pixel",
+      "exp_name": "madvise_ocpt_16k_no_bypass"
+    },
+    "sysctl_nodes": [
+      {
+        "param": "kfragd_enabled",
+        "path": "/proc/sys/vm/kfragd_enabled",
+        "expected": "0"
+      },
+      {
+        "param": "mthp_16k",
+        "path": "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled",
+        "expected": "[always]"
+      }
+    ],
+    "backend": {
+      "name": "madvise_pagout",
+      "config": {
+        "mode": "16k_no_bypass",
+        "group": "16k_no_bypass",
+        "bench_rounds": 10,
+        "pattern": "period2k",
+        "size_mb": 100,
+        "seed": 1592594996,
+        "bench_file": "/data/local/tmp/corpus_bench/zcap_cold_1g.pages",
+        "bench_remote": "/data/local/tmp/madvise_pagout_bench",
+        "pin_cpu": "80",
+        "framework_stop": true,
+        "swapin": true,
+        "lock_freq": "global",
+        "lock_freq_little": 1803000,
+        "lock_freq_mid": 2253000,
+        "lock_freq_big": 2802000
+      }
+    },
+    "platform": {
+      "cooldown": false,
+      "lock_freq": false
+    },
+    "zram": {
+      "device": "zram0",
+      "disksize": 8589934592,
+      "comp_algorithm": "lzo-rle",
+      "multi_pages_bypass": 0,
+      "swap_priority": 100,
+      "reset": "always"
+    },
+    "rounds": 1,
+    "hooks": {
+      "run.execute.before": [
+        {
+          "command": "/home/user/tools/expf/scripts/ocpt_bg.sh \"$EXPF_SERIAL\" \"$EXPF_RUN_DIR\"",
+          "timeout_s": 20
+        }
+      ]
+    }
+  },
+  "sample_config": {
+    "enabled": false
+  }
+}

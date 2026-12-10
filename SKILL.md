@@ -42,6 +42,5 @@ expf run      examples/01_hello_local/hello.json   # 跑一次完整的只读采
 - 带输出的小例子，按编号学：`examples/`
 - 每个命令的全部选项：`docs/cli.md`
 - 一次运行产出的文件：`docs/spec/artifacts.md`
-- 本文件瘦身之前的完整内容（Android THP 16KB 场景）：`docs/cases/android_thp_skill_legacy.md`
 
 安装这三个 skill 给本机的 AI 工具：`python3 scripts/install_skills.py --dry-run`，确认后去掉 `--dry-run`。

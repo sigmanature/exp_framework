@@ -1,0 +1,67 @@
+{
+  "config_version": 2,
+  "name": "内核开关的完整写法：sysctl 节点 + zram + vendor_hooks，每项带说明和补丁",
+  "config": {
+    "exp_ctx": {
+      "exp_name": "kernel_switches",
+      "platform": "linux",
+      "serial": "user@host"
+    },
+    "transport": {
+      "name": "ssh"
+    },
+    "platform": {
+      "cpu_governor": "performance",
+      "no_turbo": "1"
+    },
+    "backend": {
+      "name": "idle",
+      "config": {
+        "duration_s": 60
+      }
+    },
+    "vendor_hooks": {
+      "vendor_hook_b": {
+        "state": "loaded",
+        "params": {
+          "refill_cpus": "0-3"
+        },
+        "ko": "/vendor_dlkm/lib/modules/vendor_hook_b.ko",
+        "description": "回收线程绑核",
+        "patch": "patches/vendor_hook_b_refill.patch"
+      }
+    },
+    "zram": {
+      "device": "zram0",
+      "disksize": 4294967296,
+      "comp_algorithm": "zstd",
+      "reset": "auto"
+    },
+    "sysctl_nodes": [
+      {
+        "param": "kfragd_enabled",
+        "path": "/proc/sys/vm/kfragd_enabled",
+        "expected": "0",
+        "description": "实验期间关掉 kfragd，避免它改变碎片状态",
+        "patch": "patches/kfragd.patch"
+      },
+      {
+        "param": "swappiness",
+        "path": "/proc/sys/vm/swappiness",
+        "expected": "100",
+        "description": "让回收更积极地用 swap"
+      }
+    ]
+  },
+  "sample_config": {
+    "cycle_sample": {
+      "interval_s": 5
+    },
+    "vmstat": {
+      "extra_keys": [
+        "thp_fault_alloc"
+      ]
+    },
+    "buddyinfo": {}
+  }
+}

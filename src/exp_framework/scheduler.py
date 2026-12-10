@@ -48,8 +48,18 @@ STALE_HEARTBEAT_S = 120.0   # 存活心跳陈旧阈值（>即视为进程可能�
 MAX_LAUNCH_AGE_S = 120.0    # launch 占位最大年龄（超过且 pid 死 → 重试）
 RETRY_MAX = 3               # 同一 queued 项连续 spawn 失败次数上限
 DEVICE_LOSS_COOLDOWN_S = 90 # device_lost 后暂停 spawn 的冷却
-SELF_BOOT_PLATFORMS = {"cvd"}  # 设备由 runner 拉起，不能做 spawn 前在线门
+
 _cooldown: Dict[str, float] = {}
+
+
+def _self_boot(platform_name: str) -> bool:
+    """平台声明 Cap.SELF_BOOT 时，设备由 runner 的 prepare 拉起，不能做 spawn 前在线门。"""
+    try:
+        import exp_framework.platform  # noqa: F401  (插件注册副作用)
+        from exp_framework.experiment.platform import Cap, platform_has
+        return platform_has(platform_name, Cap.SELF_BOOT)
+    except Exception:
+        return False
 
 
 def _transport_online(config_path: str, device: str) -> bool:
@@ -182,7 +192,7 @@ def tick() -> Dict[str, List[str]]:
         if _cooldown.get(key, 0) > time.monotonic():
             actions.setdefault(key, []).append("wait_device(cooldown)")
             continue
-        if platform not in SELF_BOOT_PLATFORMS and not _transport_online(
+        if not _self_boot(platform) and not _transport_online(
                 head.get("config_path", ""), device):
             actions.setdefault(key, []).append("wait_device(offline)")
             continue

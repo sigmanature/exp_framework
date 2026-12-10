@@ -12,6 +12,8 @@ from exp_framework.experiment.experiment import Experiment, register
 
 @register("prepare_only")
 class PrepareOnly(Experiment):
+    description = "只执行平台准备的空壳：验证设备拉起与准备链路，不装负载、不采样"
+    requires_root = False          # 后端自己不碰设备（平台准备另算）
     def prepare(self) -> Dict[str, Any]:
         return {"prepare_only": True}
 

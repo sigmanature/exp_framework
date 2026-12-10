@@ -74,6 +74,7 @@ def odpm_delta(start_path: Path, end_path: Path, duration_s: float) -> dict:
 
 @register_sampler
 class PowerSampler(Sampler):
+    description = "ODPM 能耗计起止读数（依赖 Pixel 的 PowerStats HAL，其它厂商设备上读不到）"
     name = config_key = "power"
     requires_os = ("android",)          # odpm 是 Pixel PowerStats HAL
     outputs = {"odpm_*.txt": "sample", "odpm_delta.json": "result"}

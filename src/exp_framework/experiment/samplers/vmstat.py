@@ -47,6 +47,7 @@ class VmstatSampler(Sampler):
     键存在 → 快照与周期采样都开。"""
     name = "vmstat_snapshot"
     config_key = "vmstat"
+    requires_root = False          # 只读 /proc/vmstat，普通用户可读（已实测）
     light = True                   # 轻采样固定保留：起止快照 + derive 是基线证据
     outputs = {
         "vmstat_start.json": "sample", "vmstat_end.json": "sample",

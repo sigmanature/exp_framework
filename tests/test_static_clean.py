@@ -58,7 +58,7 @@ class StaticCleanTest(unittest.TestCase):
         from exp_framework.experiment.platform import PLATFORM_REGISTRY
         from exp_framework.experiment.sampler import SAMPLER_REGISTRY
         self.assertTrue({"memstress", "idle", "prepare_only"} <= set(REGISTRY))
-        self.assertTrue({"pixel", "cvd"} <= set(PLATFORM_REGISTRY))
+        self.assertTrue({"pixel", "linux"} <= set(PLATFORM_REGISTRY))
         self.assertTrue({"tasktime", "trace", "simpleperf", "lock_stat", "vmstat_snapshot",
                          "power", "cycle_sample", "logcat"} <= set(SAMPLER_REGISTRY))
 

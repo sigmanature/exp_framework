@@ -53,7 +53,7 @@ class CardsTest(unittest.TestCase):
         self.assertEqual((by["ssh"].note, by["local"].note), ("", ""))
 
     def test_platform_filter_and_defaults(self):
-        self.assertEqual(tl.platforms_supporting("adb"), ["pixel", "cvd"])
+        self.assertEqual(tl.platforms_supporting("adb"), ["pixel"])
         self.assertEqual(tl.platforms_supporting("ssh"), ["linux"])
         self.assertEqual(tl.platforms_supporting("local"), ["linux"])
         self.assertEqual(tl.platforms_supporting("nope"), [])
@@ -120,12 +120,12 @@ class OptionFieldsTest(unittest.TestCase):
     def test_fields_come_from_the_transports_own_declaration(self):
         ssh = {f.key: f for f in tl.option_fields("ssh")}
         self.assertEqual(set(ssh), {"port", "identity_file", "password_file", "connect_timeout_s", "control_persist_s",
-                                    "ssh_bin", "scp_bin"})
+                                    "ssh_bin", "scp_bin", "scratch_dir"})
         self.assertEqual((ssh["port"].type, ssh["port"].default), ("integer", 22))
         self.assertTrue(ssh["password_file"].secret_path)
         self.assertFalse(ssh["identity_file"].secret_path)
         self.assertTrue(ssh["password_file"].description)
-        self.assertEqual([f.key for f in tl.option_fields("adb")], ["adb_bin"])
+        self.assertIn("adb_bin", [f.key for f in tl.option_fields("adb")])
         self.assertEqual(tl.option_fields("local"), [])
 
     def test_validation_is_the_same_one_as_expf_validate(self):

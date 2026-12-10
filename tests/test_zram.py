@@ -32,6 +32,8 @@ class FakeZram:
             return f"[{self.alg}] lzo lz4 zstd\n"
         if cmd == "cat /proc/sys/vm/zram_multi_pages_bypass":
             return self.bypass + "\n"
+        if cmd.startswith("test -e /dev/block/zram0"):
+            return "yes\n"
         if cmd == "cat /proc/swaps":
             return ("Filename Type Size Used Priority\n"
                     "/dev/block/zram0 partition 8388604 0 100\n"
@@ -93,12 +95,14 @@ class ZramApplyTest(unittest.TestCase):
         self.assertEqual(
             sum(c == "echo 1 > /sys/block/zram0/reset"
                 for c in self.dev.cmds), 1)
+        # 顺序由内核约束决定：disksize 一旦写入 init_done() 置位，之后写 comp_algorithm 会返回 -EBUSY，
+        # 所以算法（和 bypass）必须在 disksize 之前。（见 utils/zram.py 里的注释）
         order = [
             self._idx("swapoff "),
             self._idx("echo 1 > /sys/block/zram0/reset"),
-            self._idx("echo 8589934592 > /sys/block/zram0/disksize"),
             self._idx("echo lzo-rle > /sys/block/zram0/comp_algorithm"),
             self._idx("echo 0 > /proc/sys/vm/zram_multi_pages_bypass"),
+            self._idx("echo 8589934592 > /sys/block/zram0/disksize"),
             self._idx("mkswap "),
             self._idx("swapon "),
         ]
@@ -156,14 +160,6 @@ class ZramValidationTest(unittest.TestCase):
     def test_unknown_zram_key_rejected(self):
         with self.assertRaises(ConfigError):
             validate_config(self._cfg(dict(CFG, delya=1)))
-
-    def test_zram_and_sysctl_zram_nodes_conflict(self):
-        nodes = [{"param": "zram_disksize",
-                  "path": "/sys/block/zram0/disksize",
-                  "expected": "8589934592"}]
-        with self.assertRaises(ConfigError) as cm:
-            validate_config(self._cfg(dict(CFG), nodes))
-        self.assertIn("冲突", str(cm.exception))
 
     def test_bad_reset_mode_rejected(self):
         with self.assertRaises(ConfigError):

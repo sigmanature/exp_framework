@@ -2,6 +2,7 @@
   "$schema": "../manifest.schema.json",
   "schema": 1,
   "description": "各 CPU 当前频率周期采样（scaling_cur_freq）",
+  "requires_root": false,
   "light": true,
   "source": {
     "read": "/sys/devices/system/cpu/cpu{key}/cpufreq/scaling_cur_freq",

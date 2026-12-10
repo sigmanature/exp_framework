@@ -88,6 +88,33 @@
       "type": "string",
       "default": "zstd",
       "description": "zram 压缩算法"
+    },
+    "kconfig_mode": {
+      "type": "string",
+      "enum": [
+        "file",
+        "defconfig",
+        "allmodconfig",
+        "allyesconfig"
+      ],
+      "default": "file",
+      "description": "基础配置来源：file=用 kconfig 文件；defconfig/allmodconfig/allyesconfig=在 O= 里现生成（后两者会显著加大编译压力）"
+    },
+    "config_fragments": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "追加的配置片段文件（merge_config.sh 语义），逗号拼接后传给后端"
+    },
+    "extra_configs": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "逐条设置，形如 CONFIG_DEBUG_INFO_REDUCED=n / CONFIG_DEBUG_INFO_BTF=y；逗号拼接后传给后端"
     }
   }
 }

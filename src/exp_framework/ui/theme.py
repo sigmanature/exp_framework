@@ -8,6 +8,8 @@ from __future__ import annotations
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication
 
+from exp_framework.ui import palette
+
 ACCENT = "#3d5a8d"        # Perfetto 选中/主按钮蓝
 ACCENT_HOVER = "#34507f"
 ACCENT_SOFT = "#dde5f2"   # 树选中行（浅蓝，保证文字可读）
@@ -15,6 +17,17 @@ NAV_BG = "#eef0f4"
 BORDER = "#d4d8df"
 TEXT = "#202124"
 MUTED = "#6b7280"
+
+
+def _tone_rules() -> str:
+    """审计结论条 / 徽章按 tone 属性着色的规则。色值全部来自 palette（成败配色的唯一来源），这里不手写十六进制。"""
+    out = []
+    for tone in palette.TONES:
+        fg, bg, bd = palette.fg(tone), palette.bg(tone), palette.border(tone)
+        out.append(f'QFrame#auditBanner[tone="{tone}"] {{ background: {bg}; border: 1px solid {bd}; border-left: 6px solid {fg}; border-radius: 4px; }}')
+        out.append(f'QLabel#auditHeadline[tone="{tone}"] {{ color: {fg}; }}')
+        out.append(f'QLabel#auditBadge[tone="{tone}"] {{ color: {fg}; background: {bg}; border: 1px solid {bd}; border-radius: 9px; padding: 1px 9px; font-weight: 600; }}')
+    return "\n".join(out)
 
 _QSS = f"""
 QMainWindow, QDialog {{ background: #f6f7f9; }}
@@ -135,6 +148,16 @@ QStatusBar {{ background: #ffffff; border-top: 1px solid {BORDER}; color: {MUTED
 QSplitter::handle {{ background: {BORDER}; }}
 QSplitter::handle:horizontal {{ width: 1px; }}
 QSplitter::handle:vertical {{ height: 1px; }}
+
+/* ---- 审计面板：结论条 / 徽章 / 分层字号 ---- */
+QLabel#auditHeadline {{ font-size: 22px; font-weight: 700; }}
+QLabel#auditDetail {{ color: {TEXT}; font-size: 13px; }}
+QLabel#auditMeta {{ color: {MUTED}; font-size: 12px; }}
+QLabel#auditBadge {{ font-size: 12px; }}
+QLabel#auditSection {{ color: {TEXT}; font-size: 14px; font-weight: 700; }}
+QPlainTextEdit#auditPreview {{ font-family: "DejaVu Sans Mono", "Menlo", "Consolas", monospace; font-size: 12px; background: #ffffff; }}
+QLabel#auditFileNote {{ color: {MUTED}; font-size: 13px; padding: 24px; }}
+{_tone_rules()}
 """
 
 

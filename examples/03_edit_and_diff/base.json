@@ -1,0 +1,16 @@
+{
+  "config_version": 2,
+  "name": "基础模板：4k 基线",
+  "config": {
+    "exp_ctx": {"exp_name": "zram_4k", "platform": "linux", "serial": "local"},
+    "transport": {"name": "local"},
+    "platform": {"cpu_governor": "", "no_turbo": ""},
+    "backend": {"name": "idle", "config": {"duration_s": 30}},
+    "sysctl_nodes": [
+      {"param": "swappiness", "path": "/proc/sys/vm/swappiness", "expected": "60", "description": "回收倾向"},
+      {"param": "thp_enabled", "path": "/sys/kernel/mm/transparent_hugepage/enabled", "expected": "[never]",
+       "description": "透明大页开关；带方括号 = sysfs 里“当前选中项”的写法"}
+    ]
+  },
+  "sample_config": {"cycle_sample": {"interval_s": 5}, "vmstat": {}}
+}

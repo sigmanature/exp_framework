@@ -57,10 +57,12 @@ class RunnerMainIntegrationTest(unittest.TestCase):
         with mock.patch("exp_framework.transport.adb.AdbTransport.ensure_available"), \
                 mock.patch.object(runner.signal, "signal"), \
                 mock.patch("exp_framework.transport.ensure_privilege"), \
+                mock.patch("exp_framework.transport.wait_online", return_value=True), \
                 mock.patch.object(runner, "_device_online", return_value=True), \
                 mock.patch.object(runner, "_device_residual_check",
                                   return_value=[]), \
-                mock.patch.object(runner, "sample_cleanup_remote"):
+                mock.patch.object(runner, "sample_cleanup_remote"), \
+                mock.patch("exp_framework.utils.android_device.keep_screen_on"):
             return runner.main(["--serial", D, "--claim-key", f"{P}:{D}"])
 
     def _item(self, exp_id):

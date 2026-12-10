@@ -2,6 +2,7 @@
   "$schema": "../manifest.schema.json",
   "schema": 1,
   "description": "thermal zone 温度周期采样（zone 编号是 SoC 相关的，换机型需重标定）",
+  "requires_root": false,
   "light": true,
   "source": {
     "read": "/sys/class/thermal/{key}/temp",

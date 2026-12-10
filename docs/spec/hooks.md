@@ -67,7 +67,7 @@ payload 示例（`backend_round.execute.after`）：
 
 ```json
 {"ts": 1794350928, "hook": "backend_round.execute.after",
- "exp_id": "kb74_..._dr0", "serial": "test@203.0.113.10",
+ "exp_id": "kb74_..._dr0", "serial": "test@example.com",
  "run_dir": "/home/user/.worklog/kb74_..._dr0",
  "round": 2, "of": 3, "valid": false, "wall": "131.0s", "rc": "2",
  "framework_round": 1}

@@ -8,7 +8,7 @@
   apply     写 vendor_hooks / zram / sysctl_nodes 并回读，然后什么都不跑。不入队——它本质不是实验；
             但会改设备状态，所以设备上有 running 的实验就拒绝（没有 --force）。
             --boot-params 才会执行配置里的 boot_params 处理逻辑（由平台决定：pixel 会
-            重打包/刷机/重启，cvd 只读 cmdline）。顺序：先 boot_params 后节点。
+            重打包/刷机/重启，自举平台只读 cmdline）。顺序：先 boot_params 后节点。
   sample    只启动采样器：走队列（占用设备要互斥）+ idle 后端，前台跟随日志，
             Ctrl-C = cancel，等采样器停止并落盘后打印产物目录。
   sampling  查看 / 切换配置的采样模式（full / light / off），只改配置文件，不连设备、不入队。
@@ -48,8 +48,13 @@ def load_and_validate(path: str, serial: Optional[str] = None,
     配置没写平台就补上，写了但与设备不一致就拒绝。离线 `validate` 传 False。
     """
     from exp_framework.experiment.validation import ConfigError, validate_config
+    from exp_framework.utils.xdg import ConfigNotFound, resolve_config
     try:
+        path = str(resolve_config(path))
         cfg = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except ConfigNotFound as exc:
+        _err(str(exc))
+        return None, 2
     except (OSError, json.JSONDecodeError) as exc:
         _err(f"读取配置失败 {path}: {exc}")
         return None, 2
@@ -109,6 +114,7 @@ def _transport_lines(cfg: Dict[str, Any], pname: str) -> List[str]:
 
 def describe(cfg: Dict[str, Any]) -> List[str]:
     """配置“实际会做什么”的逐行描述（validate 打印）。"""
+    from exp_framework.experiment import patches, privilege
     from exp_framework.experiment.config import (backend_from_config,
                                                  platform_from_config,
                                                  resolve_precondition_mode,
@@ -119,9 +125,20 @@ def describe(cfg: Dict[str, Any]) -> List[str]:
              f"平台: {pname}  设置: {{{', '.join(f'{k}={_brief(v)}' for k, v in pcfg.items())}}}"
              + _platform_defaults_note(pname, pcfg),
              *_transport_lines(cfg, pname),
+             privilege.explain_line(privilege.needs_root(cfg)),
              f"rounds: {resolve_rounds(glob)}  precondition: {resolve_precondition_mode(glob) or '无'}",
              f"sysctl_nodes: {len(glob.get('sysctl_nodes') or [])} 项  "
              f"boot_params: {len(glob.get('boot_params') or [])} 项"]
+    refs = patches.references(glob)
+    if refs:
+        by: Dict[str, List[str]] = {}
+        for p, who in refs:
+            by.setdefault(p, []).append(who)
+        lines.append(f"补丁: {len(by)} 个（运行时快照进运行目录并记 sha256）")
+        for p, who in by.items():
+            found = patches.resolve(p)
+            lines.append(f"  {p}  " + (f"找到 {found}" if found else "⚠ 现在找不到（运行时也会找不到，结果里只有路径）")
+                         + f"  ← {'、'.join(who)}")
     if glob.get("vendor_hooks"):
         lines.append("vendor_hooks: {" + ", ".join(
             f"{m}={(it or {}).get('state', 'loaded')}"
@@ -286,12 +303,17 @@ def running_runs(platform: str, serial: str) -> List[Dict[str, Any]]:
 def _privilege(cfg: Dict[str, Any], serial: str) -> Optional[str]:
     """按配置创建并绑定传输（缺省取平台默认），再探测并绑定权限模式；失败返回原因文案。"""
     from exp_framework import transport
+    from exp_framework.experiment import privilege
     try:
         transport.setup(cfg, serial)
-        transport.ensure_privilege(serial)
+        why = transport.ensure_privilege_if_possible(serial)
     except RuntimeError as exc:
         return str(exc)
-    return None
+    if why is None:
+        return None
+    # check / apply 的语义：apply 永远要写；check 只读，配置里没有需要 root 的东西就允许无特权地读
+    reasons = privilege.needs_root(cfg)
+    return privilege.refusal(reasons, serial, why) if reasons else None
 
 
 def _with_serial(cfg: Dict[str, Any], serial: str) -> Dict[str, Any]:
@@ -507,7 +529,7 @@ def run_apply(path: str, serial: Optional[str], boot_params: bool = False) -> in
             total += 1
     print(f"\n[sysctl_nodes] 写入并回读 {len(nodes)} 项")
     if nodes:
-        ok, n = _print_results("  汇总", sysctl_util.apply(glob, _make_platform(cfg, serial, glob)))
+        ok, n = _print_results("  汇总", sysctl_util.apply(glob))
         bad, total = bad + n - ok, total + n
     print(f"\n总计: {total - bad}/{total} OK，{bad} 项不一致")
     return 0 if bad == 0 else 1
@@ -524,6 +546,12 @@ def sample_config_for(cfg: Dict[str, Any], serial: str,
     for k in ("sysctl_nodes", "boot_params", "precondition", "platform",
               "rounds", "zram", "vendor_hooks"):
         c.pop(k, None)
+    # 平台设置不能只剥掉：有的平台把“改设备”做成默认开（linux 每轮锁 CPU 调频），剥掉反而回到默认开。由平台自己说怎么关。
+    from exp_framework.experiment.platform import PLATFORM_REGISTRY
+    plat = PLATFORM_REGISTRY.get(((cfg.get("config") or {}).get("exp_ctx") or {}).get("platform"))
+    quiet = plat.sample_only_settings() if plat is not None else {}
+    if quiet:
+        c["platform"] = dict(quiet)
     ctx = c.setdefault("exp_ctx", {})
     ctx["serial"] = serial
     ctx["exp_name"] = f"sample_{serial.replace(':', '_')}"
@@ -845,7 +873,7 @@ def run_run(path: str, serial: Optional[str], out_base: Optional[str] = None,
 
 def run_manifest_check(targets: Sequence[str], kind: Optional[str]) -> int:
     """逐个检查插件并打印每一项的 OK/FAIL（成功项也打印）。覆盖两种形态：
-    清单型包（目录 + sampler.json/backend.json）和单文件 Python 插件（*.py，平台只有这一种）。"""
+    清单型包（目录 + sampler.json/backend.json）和 Python 插件（单文件 `*.py` 或包目录）。"""
     from exp_framework.experiment import manifest as mf
     from exp_framework.experiment import pyplugins
     old_warn, pyplugins.WARN = pyplugins.WARN, False   # 下面会逐个列出每个插件的状态，不让 import 时再打一遍
@@ -871,6 +899,9 @@ def run_manifest_check(targets: Sequence[str], kind: Optional[str]) -> int:
         if d.is_file() and d.suffix == ".py":
             py_files.append(d)
             continue
+        if d.is_dir() and (d / "__init__.py").is_file():
+            py_files.append(d)          # 直接给一个多文件插件包
+            continue
         for k in kinds:
             if (d / f"{k}.json").is_file():
                 pkg_dirs.append((k, d))
@@ -878,11 +909,21 @@ def run_manifest_check(targets: Sequence[str], kind: Optional[str]) -> int:
                 pkg_dirs += [(k, p) for p in sorted(d.iterdir())
                              if p.is_dir() and (p / f"{k}.json").is_file()]
         if d.is_dir():
-            py_files += [p for p in sorted(d.glob("*.py")) if not p.name.startswith(("_", "."))]
+            py_files += pyplugins.files_in(d)
     if not pkg_dirs and not py_files:
         _err("没有找到任何插件（包目录下需有 sampler.json 或 backend.json，或是 .py 插件文件）")
         return 2
     bad = 0
+    warns = 0
+
+    def _warn_missing_desc(label: str, specs: Any) -> None:
+        """参数没有 description：`expf explain` / UI 提示就没东西可显示。只警告，不影响退出码。"""
+        nonlocal warns
+        miss = sorted(k for k, v in (specs or {}).items() if not str((v or {}).get("description") or "").strip())
+        if miss:
+            warns += 1
+            print(f"WARN  {label}  参数缺说明: {', '.join(miss)}（给每个参数写一句 description）")
+
     seen: Dict[Tuple[str, str], Path] = {}
     for k, d in pkg_dirs:
         try:
@@ -902,6 +943,7 @@ def run_manifest_check(targets: Sequence[str], kind: Optional[str]) -> int:
         else:                      # source 型没有消费者 → 拒绝任何字段；entry 型 → 透传成命令行
             params = "(无参数，写任何字段都会报错)" if m.sources else "(未声明，透传成命令行)"
         print(f"OK    {k:<8s} {m.name:<18s} runs_on={m.runs_on:<6s} {what:<14s} params: {params}")
+        _warn_missing_desc(f"{k} {m.name}", m.params)
     n_py = 0
     for f in py_files:
         res = pyplugins.check(f)
@@ -915,7 +957,9 @@ def run_manifest_check(targets: Sequence[str], kind: Optional[str]) -> int:
             specs = cls.declared_params()
             params = (", ".join(sorted(specs)) or "(无)") if specs is not None else "(未声明，不校验)"
             print(f"OK    {k:<8s} {name:<18s} python  {res.path.name:<22s} params: {params}")
-    print(f"\n汇总: {len(seen) + n_py} 个有效（清单型包 {len(seen)}，Python 插件 {n_py}）, {bad} 个失败")
+            _warn_missing_desc(f"{k} {name}", specs)
+    print(f"\n汇总: {len(seen) + n_py} 个有效（清单型包 {len(seen)}，Python 插件 {n_py}）, {bad} 个失败"
+          + (f"，{warns} 个有警告（参数缺说明）" if warns else ""))
     return 0 if bad == 0 else 1
 
 

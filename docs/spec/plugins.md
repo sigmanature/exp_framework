@@ -14,10 +14,11 @@
 
 ## 1. 放哪儿
 
-把 `.py` 文件放进任一**插件根**下的对应子目录，下一次任何 `expf` 进程启动就会加载它（runner 每次实验都是新进程，所以不用重启调度器）：
+把 `.py` 文件（或一个含 `__init__.py` 的包目录，多文件插件用）放进任一**插件根**下的对应子目录，
+下一次任何 `expf` 进程启动就会加载它（runner 每次实验都是新进程，所以不用重启调度器）：
 
 1. 仓库根：`<repo>/samplers/`、`backends/`、`platforms/`、`transports/`
-2. 用户目录：`~/.config/expf/samplers/`、`backends/`、`platforms/`、`transports/`
+2. 用户目录：`$XDG_CONFIG_HOME/expf/samplers/`、`backends/`、`platforms/`、`transports/`
 3. 环境变量 `EXPF_PLUGIN_DIRS`（冒号分隔），其下同样分四个子目录
 
 文件名以 `_` 或 `.` 开头的被忽略（放辅助模块用）。不递归子目录。
@@ -27,7 +28,7 @@
 平台：
 
 ```python
-# ~/.config/expf/platforms/myboard.py
+# $XDG_CONFIG_HOME/expf/platforms/myboard.py
 from exp_framework.experiment.platform import Platform, register_platform
 
 @register_platform("myboard")
@@ -54,7 +55,7 @@ config 里就是 `"exp_ctx": {"platform": "myboard"}` 加 `"platform": {"serial_
 后端（`self.backend_config` 已含声明的默认值）：
 
 ```python
-# ~/.config/expf/backends/mytest.py
+# $XDG_CONFIG_HOME/expf/backends/mytest.py
 from exp_framework.experiment.experiment import Experiment, register
 
 @register("mytest")
@@ -67,7 +68,7 @@ class MyTest(Experiment):
 采样器（`self.cfg` 是 `sample_config[config_key]`，已按三层默认值合并；**键存在才启用**，和所有采样器一样）：
 
 ```python
-# ~/.config/expf/samplers/mysamp.py
+# $XDG_CONFIG_HOME/expf/samplers/mysamp.py
 from exp_framework.experiment.sampler import Sampler, register_sampler
 
 @register_sampler

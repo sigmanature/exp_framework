@@ -14,6 +14,7 @@ from exp_framework.utils.lockstat_utils import (capture_lock_stat,
 
 @register_sampler
 class LockStatSampler(Sampler):
+    description = "/proc/lock_stat 起止快照 + 差分（锁竞争统计；默认关）"
     name = config_key = "lock_stat"
     outputs = {"lock_stat_start.txt": "sample", "lock_stat_end.txt": "sample", "lock_stat_delta.txt": "result"}
     order = 40

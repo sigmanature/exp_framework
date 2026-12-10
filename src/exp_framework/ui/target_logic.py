@@ -54,8 +54,14 @@ def transport_names() -> List[str]:
 
 def platforms_supporting(transport_name: str) -> List[str]:
     """支持该传输的平台（注册顺序）。"""
-    platforms, _ = _registries()
-    return [n for n, cls in platforms.items() if transport_name in tuple(getattr(cls, "transports", ("adb",)))]
+    from exp_framework.experiment.platform import platform_names
+    return platform_names(transport=transport_name)
+
+
+def platform_names() -> List[str]:
+    """全部已注册平台名（注册顺序；内置在前，插件在后）。"""
+    from exp_framework.experiment.platform import platform_names as _names
+    return _names()
 
 
 def platform_transports(platform: str) -> Tuple[str, ...]:

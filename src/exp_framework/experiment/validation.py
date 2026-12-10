@@ -8,8 +8,6 @@
 只做"形状"层面的校验（字段存在/类型/注册名/枚举值/未知键）。依赖设备状态的检查
 （sysctl 回读、vmstat key 是否存在、进程名能否解析……）仍留在持锁阶段或
 `expf check`，因为它们只有设备处于准备好的状态时才有意义。
-
-旧写法不留兼容：遇到旧字段直接报错并给出迁移提示（scripts/migrate_sample_config.py）。
 """
 from __future__ import annotations
 
@@ -22,8 +20,6 @@ from exp_framework.experiment.config import (SAMPLE_MODES, backend_from_config,
                                              resolve_rounds,
                                              sampler_config_keys)
 
-_MIGRATE_HINT = "（用 scripts/migrate_sample_config.py 迁移旧配置）"
-_MIGRATE_HINT_CLEAN = "\n清理/迁移模板里的遗留键与字段位置: python3 scripts/clean_templates.py <路径> --write"
 CONFIG_VERSION = 2
 
 
@@ -31,35 +27,19 @@ class ConfigError(ValueError):
     """配置不合法。入队时返回 2 不入队；runner 认领前抛出则拒绝该队列项。"""
 
 
-# 顶层合法键。其它一律报错——以前不管顶层未知键，于是 116 个模板里混进了 `_template`、
-# 从不被读取的 `serial`、以及 39 份 run_manifest 复制来的空占位键（start_host_ts/status/...），
-# 谁也没发现。拼写错误（比如 `delya`）同样会被悄悄忽略，实验按没有延时去跑。
+# 顶层、config 层、exp_ctx 层的未知键一律报错：拼写错误（`delya`、`sysctl_node`）不报错的话，实验会按没写这一项去跑。
 from exp_framework.experiment import schema  # 核心键的声明表：键名、子字段、说明都读它，这里不再各写一份
 
 TOP_LEVEL_KEYS = schema.keys("file")
-_RUNTIME_KEYS = ("start_host_ts", "end_host_ts", "status", "packages_resolved", "samples", "sample_errors")
-
-
-# config 层与 exp_ctx 层的合法键。同样的道理：未知键以前被静默忽略（拼错 `sysctl_node` 实验照跑、什么都没设）。
 CONFIG_KEYS = schema.keys("config")
 EXP_CTX_KEYS = schema.field_names("exp_ctx")
 ZRAM_KEYS = schema.field_names("zram")
-_DEAD_CONFIG_KEYS = {
-    "counters": "没有任何代码读 config.counters（采样的 counters 在 sample_config.counters）",
-    "interval_s": "没有任何代码读 config.interval_s（采样间隔在 sample_config.cycle_sample.interval_s 与各采样器的 interval_s）",
-}
-_PLATFORM_OWNED_CTX = ("vendor_boot_dir", "vendor_boot_dist_dir")
 
 
-def _unknown_key_errors(obj: Dict[str, Any], allowed: Sequence[str], where: str,
-                        special: Optional[Dict[str, str]] = None) -> List[str]:
-    import difflib
+def _unknown_key_errors(obj: Dict[str, Any], allowed: Sequence[str], where: str) -> List[str]:
     errs = []
     for k in obj:
         if k in allowed:
-            continue
-        if special and k in special:
-            errs.append(f"{where}.{k}: {special[k]}")
             continue
         hint = difflib.get_close_matches(str(k), list(allowed), n=1)
         errs.append(f"{where}: 未知键 {k!r}" + (f"（是不是 {hint[0]!r}？）" if hint else "")
@@ -67,9 +47,8 @@ def _unknown_key_errors(obj: Dict[str, Any], allowed: Sequence[str], where: str,
     return errs
 
 
-def _vendor_hook_errors(hooks: Any, nodes: Sequence[Dict[str, Any]]) -> List[str]:
-    """config.vendor_hooks 形状校验：以模块名为键的对象；并禁止和 sysctl_nodes 里同一模块的参数节点混用
-    （和 zram 一样：同一个东西只能有一个所有者，免得两处都能改、谁先谁后说不清）。"""
+def _vendor_hook_errors(hooks: Any) -> List[str]:
+    """config.vendor_hooks 形状校验：以模块名为键的对象。"""
     from exp_framework.utils import vendor_hook as vh
     if hooks is None:
         return []
@@ -110,14 +89,6 @@ def _vendor_hook_errors(hooks: Any, nodes: Sequence[Dict[str, Any]]) -> List[str
         for key in ("description", "patch"):
             if key in item and not isinstance(item[key], str):
                 errs.append(f"{where}.{key} 必须是字符串，得到 {type(item[key]).__name__}")
-    owned = [m for m in hooks if isinstance(m, str)]
-    for n in nodes or []:
-        path = str((n or {}).get("path", ""))
-        for m in owned:
-            if path.startswith(f"/sys/module/{m}/parameters/"):
-                errs.append(f"config.vendor_hooks 与 sysctl_nodes 冲突：模块 {m} 由 config.vendor_hooks 管理，"
-                            f"请把 sysctl_nodes 里的 {path} 改成 vendor_hooks.{m}.params."
-                            f"{path.rsplit('/', 1)[-1]}")
     return errs
 
 
@@ -162,8 +133,8 @@ def _hooks_errors(hooks: Any) -> List[str]:
                 errs.append(f"{where}.when 必须是对象")
     return errs
 
-def _zram_errors(zram: Any, nodes: Sequence[Dict[str, Any]]) -> List[str]:
-    """config.zram 形状校验，并禁止和旧 sysctl_nodes 里的 zram 节点混用。"""
+def _zram_errors(zram: Any) -> List[str]:
+    """config.zram 形状校验。"""
     if zram is None:
         return []
     if not isinstance(zram, dict):
@@ -198,34 +169,19 @@ def _zram_errors(zram: Any, nodes: Sequence[Dict[str, Any]]) -> List[str]:
     if reset not in ("always", "auto", "never"):
         errs.append(
             f"config.zram.reset 必须是 always/auto/never，得到 {reset!r}")
-    bad_nodes = [str(n.get("path")) for n in nodes or []
-                 if "zram" in str(n.get("path", ""))]
-    if bad_nodes:
-        errs.append(
-            "config.zram 与 sysctl_nodes 里的 zram 节点冲突："
-            f"zram 统一由 config.zram 管理，请从 sysctl_nodes 删除 {bad_nodes}")
     return errs
 
 
 def _check_top_level_keys(cfg: Dict[str, Any]) -> None:
-    import difflib
     errs = []
     for k in cfg:
         if k in TOP_LEVEL_KEYS:
             continue
-        if k == "_template":
-            errs.append("`_template` 已改名为 `name`")
-        elif k == "serial":
-            errs.append("顶层 `serial` 不起作用（设备由 --serial 或 config.exp_ctx.serial 指定），请删除")
-        elif k in _RUNTIME_KEYS:
-            errs.append(f"`{k}` 是运行结果字段（run_manifest 里才有），不属于输入配置，请删除")
-        else:
-            hint = difflib.get_close_matches(str(k), list(TOP_LEVEL_KEYS), n=1)
-            errs.append(f"未知顶层键 {k!r}" + (f"（是不是 {hint[0]!r}？）" if hint else ""))
+        hint = difflib.get_close_matches(str(k), list(TOP_LEVEL_KEYS), n=1)
+        errs.append(f"未知顶层键 {k!r}" + (f"（是不是 {hint[0]!r}？）" if hint else ""))
     if errs:
         raise ConfigError("顶层键不合法:\n  - " + "\n  - ".join(errs)
-                          + f"\n允许的顶层键: {list(TOP_LEVEL_KEYS)}。清理模板可运行 "
-                            f"`python3 scripts/clean_templates.py <路径> --write`")
+                          + f"\n允许的顶层键: {list(TOP_LEVEL_KEYS)}")
 
 
 def validate_config(cfg: Dict[str, Any]) -> None:
@@ -233,17 +189,13 @@ def validate_config(cfg: Dict[str, Any]) -> None:
     if not isinstance(cfg, dict) or not isinstance(cfg.get("config"), dict):
         raise ConfigError("配置缺少 config 对象")
     if cfg.get("config_version") != CONFIG_VERSION:
-        # 新旧格式里同一份 JSON 含义可能相反（如 power:{} 旧=缺省也开，新=不写才关），
-        # 不能靠结构猜，所以要求显式版本标记；旧配置必须迁移后才能用。
-        raise ConfigError(
-            f"配置缺少 config_version: {CONFIG_VERSION}（当前为旧格式或未标注版本）"
-            + _MIGRATE_HINT)
+        raise ConfigError(f"配置缺少 config_version: {CONFIG_VERSION}")
     _check_top_level_keys(cfg)
     conf = cfg["config"]
-    shape_errs = _unknown_key_errors(conf, CONFIG_KEYS, "config", special=_DEAD_CONFIG_KEYS)
-    shape_errs += _zram_errors(conf.get("zram"), conf.get("sysctl_nodes") or [])
+    shape_errs = _unknown_key_errors(conf, CONFIG_KEYS, "config")
+    shape_errs += _zram_errors(conf.get("zram"))
     shape_errs += _hooks_errors(conf.get("hooks"))
-    shape_errs += _vendor_hook_errors(conf.get("vendor_hooks"), conf.get("sysctl_nodes") or [])
+    shape_errs += _vendor_hook_errors(conf.get("vendor_hooks"))
     shape_errs += schema.check_config(conf)       # sysctl_nodes / boot_params / precondition：未知键、缺必填、类型
 
     # 注册表由 import 副作用填充；放在函数内以避免 CLI 无谓地提前加载后端模块。
@@ -282,13 +234,7 @@ def validate_config(cfg: Dict[str, Any]) -> None:
     ctx = conf.get("exp_ctx")
     if not isinstance(ctx, dict):
         raise ConfigError("config.exp_ctx 缺失或不是对象（平台身份 exp_ctx.platform 写在这里）")
-    if "domain" in ctx:
-        raise ConfigError("config.exp_ctx.domain 已移除，请改用 exp_ctx.platform"
-                          + _MIGRATE_HINT)
-    shape_errs += _unknown_key_errors(
-        ctx, EXP_CTX_KEYS, "config.exp_ctx",
-        special={k: f"是平台自己的设置，已迁到 config.platform.{k}（exp_ctx 只放 exp_name/platform/serial）"
-                 for k in _PLATFORM_OWNED_CTX})
+    shape_errs += _unknown_key_errors(ctx, EXP_CTX_KEYS, "config.exp_ctx")
     pname = ctx.get("platform")
     if not pname:
         raise ConfigError("config.exp_ctx.platform 缺失（平台身份的唯一来源，同时是队列分片键）")
@@ -299,10 +245,6 @@ def validate_config(cfg: Dict[str, Any]) -> None:
     if plat is not None:
         if not isinstance(plat, dict):
             raise ConfigError("config.platform 必须是对象（该平台自己的设置，如 cooldown/lock_freq）")
-        if "name" in plat or set(plat) == {"config"}:
-            raise ConfigError(
-                "config.platform 不再含 name/config 包装：平台身份写在 exp_ctx.platform，"
-                "config.platform 直接放该平台的设置" + _MIGRATE_HINT)
         # 平台自己声明了 params → 严格校验（未知键带近似名提示、类型、枚举、必填）；
         # 没声明（尚未补声明的第三方插件）→ 透传
         from exp_framework.experiment import manifest as mf
@@ -316,7 +258,7 @@ def validate_config(cfg: Dict[str, Any]) -> None:
             shape_errs += [e for e in mf.check_values(specs, {}, f"config.platform({pname})") if "缺少必填" in e]
     shape_errs += _transport_errors(conf.get("transport"), pname)
     if shape_errs:
-        raise ConfigError("配置键不合法:\n  - " + "\n  - ".join(shape_errs) + _MIGRATE_HINT_CLEAN)
+        raise ConfigError("配置键不合法:\n  - " + "\n  - ".join(shape_errs))
 
     # precondition 是后端的钩子（backend.precondition()）。打包后端是外部脚本，没有这个钩子——
     # 配了也是空操作；与其静默忽略，不如明说
@@ -454,13 +396,7 @@ def _cycle_sample_errors(val: Any) -> List[str]:
     if not isinstance(val, dict):
         return [f"sample_config.cycle_sample 应为对象，得到 {val!r}"]
     errs: List[str] = []
-    if "probes" in val:
-        errs.append("sample_config.cycle_sample.probes 已移除：每个周期采样源现在是 "
-                    "sample_config 下的具名采样器（如 \"vmstat\": {}、\"buddyinfo\": {\"interval_s\": 5}），"
-                    "声明（kind/path/parse/out…）挪进了采样器包的清单" + _MIGRATE_HINT)
     for k, v in val.items():
-        if k == "probes":
-            continue
         if k != "interval_s":
             errs.append(f"sample_config.cycle_sample.{k}: 未知字段；只有 interval_s")
         elif isinstance(v, bool) or not isinstance(v, int) or v < 1:

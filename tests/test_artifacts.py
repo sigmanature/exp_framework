@@ -70,13 +70,13 @@ class ClassifyTest(unittest.TestCase):
          A.Decl("memstress/*.log", "log", "backend:memstress"),
          A.Decl("memstress/hang_snapshot.log", "evidence", "backend:memstress"),
          A.Decl("state/*", "evidence", "framework"),
-         A.Decl("state/restart_ledger.tsv", "evidence", "platform:cvd")]
+         A.Decl("state/restart_ledger.tsv", "evidence", "platform:labbox")]
 
     def test_most_specific_pattern_wins(self):
         self.assertEqual(A.classify("memstress/hang_snapshot.log", self.D).role, "evidence")
         self.assertEqual(A.classify("memstress/runner_self.log", self.D).role, "log")
         self.assertEqual(A.classify("memstress/other.tsv", self.D).role, "result")
-        self.assertEqual(A.classify("state/restart_ledger.tsv", self.D).producer, "platform:cvd")
+        self.assertEqual(A.classify("state/restart_ledger.tsv", self.D).producer, "platform:labbox")
         self.assertEqual(A.classify("state/exit_code", self.D).producer, "framework")
 
     def test_no_match_is_none(self):
@@ -198,8 +198,6 @@ class GoldenRealRunTest(unittest.TestCase):
         "round_1/memstress/runner_self.log": ("log", "backend:memstress"),
         "round_1/memstress/device_cycle_runner.sh": ("script", "backend:memstress"),
         "round_1/memstress/resolved_activities.json": ("config", "backend:memstress"),
-        "cvd.log": ("log", "platform:cvd"), "pre_snapshot.txt": ("evidence", "platform:cvd"),
-        "state/restart_ledger.tsv": ("evidence", "platform:cvd"),
         "douyin_swipe/douyin_swipe_meta.json": ("result", "backend:douyin_swipe"),
         "frag_ab/fragab_meta.json": ("result", "backend:frag_ab"),
     }

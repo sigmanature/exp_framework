@@ -1,0 +1,32 @@
+{
+  "config_version": 2,
+  "name": "通过 ssh 控制一台 Linux 服务器：只读采样",
+  "config": {
+    "exp_ctx": {
+      "exp_name": "ssh_linux",
+      "platform": "linux",
+      "serial": "user@host"
+    },
+    "transport": {
+      "name": "ssh",
+      "password_file": "~/.expf/ssh_pw"
+    },
+    "platform": {
+      "cpu_governor": "",
+      "no_turbo": ""
+    },
+    "backend": {
+      "name": "idle",
+      "config": {
+        "duration_s": 60
+      }
+    }
+  },
+  "sample_config": {
+    "cycle_sample": {
+      "interval_s": 5
+    },
+    "vmstat": {},
+    "buddyinfo": {}
+  }
+}

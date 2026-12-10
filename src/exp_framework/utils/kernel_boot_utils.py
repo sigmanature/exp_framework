@@ -6,7 +6,7 @@ experiment/platform.Platform 的两个方法：
   - check_boot_params(boot_params)  只读：读回每一项并比较，永不写设备、永不刷机
   - apply_boot_params(boot_params)  基类默认 = check；Pixel 覆盖为"读回→不匹配则重打包
     vendor_boot → fastboot 刷入 → 重启 → 回读"（那条链在 platform/pixel/boot.py）；
-    cvd 只读 /proc/cmdline
+    自举平台只读 /proc/cmdline
 
 本模块只放跨平台通用的读回/比较。config["boot_params"] 每项 = {param, expected}，另有三个
 可选字段：path（回读节点）、contains（旧写法：子串匹配）、absent（要求不存在，结果取反）。
@@ -86,7 +86,7 @@ def read_params(serial: str, params: List[Dict[str, Any]]) -> List[Dict[str, Any
 
 
 def check_cmdline(serial: str, params: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """只读：/proc/cmdline 里是否含 param=expected（cvd 的 boot 参数由启动命令行注入）。"""
+    """只读：/proc/cmdline 里是否含 param=expected（自举平台的 boot 参数由启动命令行注入）。"""
     out = transport.shell(serial, "cat /proc/cmdline", timeout_s=15, check=False)
     results: List[Dict[str, Any]] = []
     for p in params:

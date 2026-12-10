@@ -42,7 +42,13 @@ _ACTIVE_STATES = ("queued", "running")
 
 
 def _load_config(path: str) -> Dict[str, Any]:
-    with open(path, encoding="utf-8") as f:
+    from exp_framework.utils.xdg import ConfigNotFound, resolve_config
+    try:
+        real = resolve_config(path)
+    except ConfigNotFound as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    with open(real, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -201,6 +207,46 @@ def cmd_enqueue(args) -> int:
                               agent_tool=args.agent_tool,
                               ensure=not args.no_ensure)
     return rc
+
+
+def cmd_configs_path(args) -> int:
+    """打印默认配置目录（不创建；写文件的一方自己 mkdir）。"""
+    from exp_framework.utils import xdg
+    print(xdg.configs_dir())
+    return 0
+
+
+def cmd_configs_list(args) -> int:
+    """列出配置集群里的配置；重名时后者被遮蔽（先找到的生效）。"""
+    from exp_framework.utils import xdg
+    roots = xdg.configs_dirs()
+    rows = []
+    seen = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*.json")):
+            if not path.is_file():
+                continue
+            name = path.relative_to(root).as_posix()
+            shadowed_by = seen.get(name)
+            rows.append({"name": name, "path": str(path), "root": str(root),
+                         "shadowed_by": shadowed_by})
+            seen.setdefault(name, str(path))
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    if not rows:
+        print(f"（配置集群为空）默认目录: {xdg.configs_dir()}")
+        return 0
+    width = max(len(r["name"]) for r in rows)
+    for r in rows:
+        suffix = f"  (被 {r['shadowed_by']} 遮蔽)" if r["shadowed_by"] else ""
+        line = f"{r['name']:<{width}}  {r['path']}{suffix}"
+        if args.show_origin:
+            line += f"  (根: {r['root']})"
+        print(line)
+    return 0
 
 
 def _ensure() -> None:
@@ -1049,6 +1095,17 @@ def build_parser() -> argparse.ArgumentParser:
     ct.add_argument("--dir", dest="directory", action="store_true", help="测试打开目录")
     ct.add_argument("--dry-run", action="store_true", help="只显示将运行的命令，不启动")
     ct.set_defaults(func=lambda a: _modes().run_config_test_open(a.target, a.directory, a.dry_run))
+
+    cg = sub.add_parser("configs", help="用户配置集群（默认 $XDG_CONFIG_HOME/expf/configs）："
+                                        "path 打印目录，list 列出配置")
+    cgs = cg.add_subparsers(dest="cfgcmd", required=True)
+    cgp = cgs.add_parser("path", help="打印默认配置目录（不创建）")
+    cgp.set_defaults(func=cmd_configs_path)
+    cgl = cgs.add_parser("list", help="列出 $EXPF_CONFIG_DIRS 与默认目录里的配置；重名标出被遮蔽的")
+    cgl.add_argument("--show-origin", action="store_true",
+                     help="每项标出完整路径（默认也打完整路径；保留此开关给脚本习惯）")
+    cgl.add_argument("--json", action="store_true")
+    cgl.set_defaults(func=cmd_configs_list)
 
     ui = sub.add_parser("ui", help="本地 Qt GUI（需 pip install \"exp-framework[gui]\"）")
     ui.add_argument("ui_args", nargs=argparse.REMAINDER,

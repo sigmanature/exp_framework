@@ -5,9 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "exp-framework"
 version = "0.1.0"
-description = "Android THP/mTHP long-running experiment framework (sampling, memstress workload, device prep)"
+description = "Declarative, queue-based kernel experiment framework: one config sets the kernel switches, runs the workload, samples, and records what was set (Android via adb, Linux via ssh or locally)"
 requires-python = ">=3.10"
-# Core runner: zero third-party deps (host prerequisite: adb in PATH).
+# Core runner: zero third-party deps. adb is only needed when a config uses the adb transport; the GUI needs the `gui` extra.
 dependencies = []
 
 [project.optional-dependencies]
@@ -21,3 +21,12 @@ expf = "exp_framework.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+exp_framework = ["data/*.json"]
+
+[tool.pytest.ini_options]
+markers = [
+    "real_wait_online: 这个测试需要真实的 transport.wait_online 等待时长（默认测试里会被压到 1 秒，见 tests/conftest.py）",
+    "slow: 真起进程 / 真等时间的端到端测试，清单在 tests/conftest.py 的 SLOW_TESTS；日常用 pytest -m \"not slow\" 跳过",
+]

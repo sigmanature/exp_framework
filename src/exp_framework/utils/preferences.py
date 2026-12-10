@@ -77,9 +77,12 @@ class Value:
 # ------------------------------------------------------------------ 取值与文件
 
 def user_file() -> Path:
-    """用户偏好文件。环境变量 EXPF_PREFERENCES 可改位置（测试/多套环境用）。"""
+    """用户偏好文件。环境变量 EXPF_PREFERENCES 可改单个文件位置（测试/多套环境用）。"""
     override = os.environ.get("EXPF_PREFERENCES")
-    return Path(override) if override else Path.home() / ".config" / "expf" / "preferences.json"
+    if override:
+        return Path(override)
+    from exp_framework.utils import xdg
+    return xdg.config_home() / "preferences.json"
 
 
 def coerce(key: str, text: str) -> Any:

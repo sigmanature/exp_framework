@@ -55,6 +55,10 @@ class Transport(Declared, ABC):
     name: str = ""
     description: str = ""
     scratch_dir: str = "/tmp"          # 设备侧放脚本/临时产物的目录（adb: /data/local/tmp）
+    # True: 拿不到 root 时可以降级成“无特权”模式继续（前提是这次配置不需要 root，见 experiment/privilege.py）。
+    # local / ssh 是 True：Linux 主机上读 /proc/vmstat 等本来就不需要 root。adb 是 False：Android 上要读的很多节点
+    # 本来就要 root，而且 `adb root` 会重启 adbd，时机必须稳定——所以 adb 的特权探测一行都不变。
+    privilege_optional: bool = False
 
     def __init__(self, cfg: Optional[Mapping[str, Any]] = None):
         self.cfg: Dict[str, Any] = {**self.param_defaults(), **(cfg or {})}
@@ -85,6 +89,29 @@ class Transport(Declared, ABC):
         """探测并记住特权模式；没有可用的特权方式就抛 RuntimeError（实验早停）。"""
 
     # ---------------- 可选 ----------------
+
+    def ensure_privilege_if_possible(self, serial: str) -> Optional[str]:
+        """尽量拿到特权；成功返回 None。
+
+        拿不到时：`privilege_optional` 的传输（local / ssh）把该设备记成“无特权”模式并**返回原因**（调用方决定这次配置能不能
+        在无特权下继续）；adb 照旧直接抛错。无特权模式下 `run(root=True)` 按当前用户执行，不加 sudo。"""
+        try:
+            self.ensure_privilege(serial)
+            return None
+        except RuntimeError as exc:
+            if not self.privilege_optional:
+                raise
+            self._set_no_privilege(serial)
+            return str(exc)
+
+    def _set_no_privilege(self, serial: str) -> None:
+        """记成无特权模式。local / ssh 在各自的 _mode 字典里写 "none"。"""
+        raise NotImplementedError(f"{self.name} 传输没有实现无特权模式")
+
+    def has_privilege(self, serial: str) -> bool:
+        """这个设备当前是否有特权（none 模式 = 否；没探测过 = 否）。"""
+        return False
+
 
     def ensure_available(self) -> None:
         """传输所需的本机工具在不在（adb / ssh 可执行文件…）；不可用抛 RuntimeError。"""
@@ -286,6 +313,25 @@ def is_online(serial: str) -> bool:
 
 def ensure_privilege(serial: str) -> None:
     for_serial(serial).ensure_privilege(serial)
+
+
+def ensure_privilege_if_possible(serial: str) -> Optional[str]:
+    """尽量拿到特权，成功返回 None；拿不到而传输允许降级时返回原因（并记成无特权模式）；adb 拿不到仍抛错。
+
+    探测本身仍走模块级 `ensure_privilege`（单一入口：测试和外部代码 mock 它就能覆盖这条路径）。"""
+    t = for_serial(serial)
+    try:
+        ensure_privilege(serial)
+        return None
+    except RuntimeError as exc:
+        if not t.privilege_optional:
+            raise
+        t._set_no_privilege(serial)
+        return str(exc)
+
+
+def has_privilege(serial: str) -> bool:
+    return for_serial(serial).has_privilege(serial)
 
 
 def scratch_dir(serial: str) -> str:

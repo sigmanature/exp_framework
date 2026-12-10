@@ -256,7 +256,7 @@ class UiParamSpecTest(unittest.TestCase):
 
     def test_loading_a_real_template_still_works_and_exports_valid_config(self):
         from exp_framework.ui import config_model as cm
-        data = json.loads((ROOT / "config" / "default_memstress_manifest.json").read_text())
+        data = json.loads((ROOT / "tests" / "fixtures" / "configs" / "default_memstress_manifest.json").read_text())
         m = cm.ConfigTreeModel()
         m.load(data)
         cfg = m.prune_to_config()
@@ -292,16 +292,16 @@ class UiPlatformSettingsTest(unittest.TestCase):
         self.assertIn("类型 boolean", self.tip(m, "config.platform.cooldown"))
         self.assertIn("默认 false", self.tip(m, "config.platform.lock_freq"))
 
-    def test_cvd_settings_use_the_cvd_declaration_not_pixels(self):
-        m = self.model("cvd", {"home": "/h", "run_dir": "/r", "port": 16532})
-        self.assertIn("adb proxy 端口", self.tip(m, "config.platform.port"))
-        self.assertIsNone(m.find_path("config.platform.port").spec.get("enum"))
+    def test_linux_settings_use_the_linux_declaration_not_pixels(self):
+        m = self.model("linux", {"cpu_governor": "powersave", "no_turbo": "0"})
+        self.assertIn("no_turbo", self.tip(m, "config.platform.no_turbo"))
+        self.assertIsNone(m.find_path("config.platform.no_turbo").spec.get("enum"))
 
     def test_switching_the_platform_in_the_toolbar_swaps_the_declaration(self):
-        m = self.model("pixel", {"port": 1})
-        self.assertIsNone(m.find_path("config.platform.port").spec, "pixel 没有 port 这个设置")
-        m.sync_runtime_params("S", "cvd", "t")
-        self.assertIn("adb proxy 端口", self.tip(m, "config.platform.port"))
+        m = self.model("pixel", {"no_turbo": "1"})
+        self.assertIsNone(m.find_path("config.platform.no_turbo").spec, "pixel 没有 no_turbo 这个设置")
+        m.sync_runtime_params("S", "linux", "t")
+        self.assertIn("no_turbo", self.tip(m, "config.platform.no_turbo"))
 
     def test_undeclared_key_gets_no_spec(self):
         m = self.model("pixel", {"cooldwon": True})

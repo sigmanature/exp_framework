@@ -24,6 +24,7 @@ _SIMPLEPERF_STOP_CMD = (
 
 @register_sampler
 class SimpleperfSampler(Sampler):
+    description = "设备端 simpleperf record（按 sample_config.simpleperf 声明的目标、事件、调用图录制）"
     name = config_key = "simpleperf"
     requires_os = ("android",)
     outputs = {"simpleperf.data": "sample", "simpleperf.log": "log"}

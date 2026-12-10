@@ -1,0 +1,23 @@
+{
+  "config_version": 2,
+  "name": "Linux 主机/虚拟机采样示例：不改任何状态，空等 60 秒，每 5 秒采一次 vmstat 和 buddyinfo。用法：UI 的“测试目标”选 SSH（设备栏填 user@host，密码登录在“连接选项…”里填 password_file）或本机，再入队；命令行见 docs/spec/transport.md",
+  "config": {
+    "exp_ctx": {
+      "exp_name": "linux_host_sample",
+      "platform": "linux"
+    },
+    "backend": {
+      "name": "idle",
+      "config": {
+        "duration_s": 60
+      }
+    }
+  },
+  "sample_config": {
+    "cycle_sample": {
+      "interval_s": 5
+    },
+    "vmstat": {},
+    "buddyinfo": {}
+  }
+}

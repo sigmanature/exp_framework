@@ -11,6 +11,9 @@ mode=smoke; rounds=1; jobs=10
 src=/home/test/kexp-src
 obase=/home/test/expf-kbuild
 kconfig=/home/test/linux-mm-new/linux-arm64/.config
+kconfig_mode=file
+config_fragments=""
+extra_configs=""
 target=bzImage
 arch=arm64
 mods_n=0
@@ -27,6 +30,9 @@ while [ $# -gt 0 ]; do
         --jobs)       jobs="$2"; shift 2;;
         --src)        src="$2"; shift 2;;
         --kconfig)    kconfig="$2"; shift 2;;
+        --kconfig_mode) kconfig_mode="$2"; shift 2;;
+        --config_fragments) config_fragments="$2"; shift 2;;
+        --extra_configs) extra_configs="$2"; shift 2;;
         --out_dir_base) obase="$2"; shift 2;;
         --target)     target="$2"; shift 2;;
         --arch)       arch="$2"; shift 2;;
@@ -95,6 +101,7 @@ setup_swap() {
     echo "src=$src kconfig=$kconfig target=$target out_dir_base=$obase"
     echo "arch=$arch cross_compile=${CROSS#ARCH=* }"
     echo "mods_n=$mods_n swap=$swap zram_mb=$zram_mb zram_algo=$zram_algo"
+    echo "kconfig_mode=$kconfig_mode fragments=[$config_fragments] extra=[$extra_configs]"
     echo "read_files=$read_files read_mb=$read_mb"
     for k in filemap_nodr readahead_nodr readahead_enomem_continue; do
         [ -r "/proc/sys/vm/$k" ] && echo "knob[$k]=$(cat /proc/sys/vm/$k)"
@@ -133,8 +140,36 @@ build)
     while [ "$i" -le "$rounds" ]; do
         O="$obase-$i"
         rm -rf "$O"; mkdir -p "$O"
-        cp "$kconfig" "$O/.config"
+        case "$kconfig_mode" in
+            file)       cp "$kconfig" "$O/.config" ;;
+            defconfig|allmodconfig|allyesconfig)
+                        ( cd "$src" && make $CROSS O="$O" "$kconfig_mode" >/dev/null 2>&1 ) ;;
+            *)          echo "未知 kconfig_mode: $kconfig_mode" >&2; exit 2 ;;
+        esac
+        # 追加配置片段（scripts/kconfig/merge_config.sh 语义）
+        if [ -n "$config_fragments" ]; then
+            printf '%s' "$config_fragments" | tr ',' '\n' | while read -r frag; do
+                [ -n "$frag" ] || continue
+                "$src/scripts/kconfig/merge_config.sh" -O "$O" "$O/.config" "$frag" >/dev/null 2>&1 || {
+                    echo "merge_config 失败: $frag" >&2; exit 3; }
+            done
+        fi
+        # 逐条打开/关闭（CONFIG_FOO=y|n|m|<value>）
+        if [ -n "$extra_configs" ]; then
+            printf '%s' "$extra_configs" | tr ',' '\n' | while read -r item; do
+                [ -n "$item" ] || continue
+                key=${item%%=*}; val=${item#*=}
+                key=${key#CONFIG_}
+                case "$val" in
+                    y) ( cd "$src" && scripts/config --file "$O/.config" --enable "$key" ) ;;
+                    n) ( cd "$src" && scripts/config --file "$O/.config" --disable "$key" ) ;;
+                    m) ( cd "$src" && scripts/config --file "$O/.config" --module "$key" ) ;;
+                    *) ( cd "$src" && scripts/config --file "$O/.config" --set-val "$key" "$val" ) ;;
+                esac
+            done
+        fi
         ( cd "$src" && make $CROSS O="$O" olddefconfig >/dev/null 2>&1 )
+        echo "round $i config: cfg=$(grep -c '^CONFIG_' "$O/.config") mod=$(grep -c '=m$' "$O/.config")"
         targets="$target"
         if [ "$mods_n" -gt 0 ]; then
             trim_config "$O" "$mods_n" | tee -a "$OUT/meta.txt"

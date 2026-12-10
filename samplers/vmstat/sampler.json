@@ -2,6 +2,7 @@
   "$schema": "../manifest.schema.json",
   "schema": 1,
   "description": "/proc/vmstat 周期采样（起止快照与指标推导由内置 vmstat_snapshot 采样器负责，共用本键）",
+  "requires_root": false,
   "light": true,
   "source": {
     "read": "/proc/vmstat",
@@ -17,7 +18,14 @@
       "items": {
         "type": "string"
       },
-      "description": "vmstat 字段名"
+      "description": "vmstat 字段名。写了就**整表替换**默认表；只想多采几项请用 extra_keys"
+    },
+    "extra_keys": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "在默认 keys（或你写的 keys）基础上**追加**的vmstat 字段名，去重；想多采一两项用它，不必把默认表抄一遍"
     }
   }
 }

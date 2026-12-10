@@ -6,7 +6,7 @@
 | 概念 | 回答的问题 | 例子 |
 |---|---|---|
 | 案例（后端/采样器的 `runs_on`） | 进程在哪一侧跑 | `host` = 跑 expf 的这台机器；`device` = 被测设备那一侧 |
-| 平台 | 设备是什么、怎么准备、默认用哪种传输 | `pixel`、`cvd`、`linux`（内置）、你自己写的 |
+| 平台 | 设备是什么、怎么准备、默认用哪种传输 | `pixel`、`linux`（内置）、你自己写的 |
 | **传输** | **怎么到达设备那一侧** | `adb`、`ssh`、`local` |
 | 设备标识（`--serial`） | 在该传输里的地址 | adb 序列号或 `ip:端口`、`user@host`、任意名字 |
 
@@ -20,23 +20,23 @@
 | `ssh` | 适用于主机用 SSH 控制服务器/虚拟机测试 | `user@host`（或 `~/.ssh/config` 里的别名） | `/tmp` | uid 0 → 直接；`sudo -n`；还不行且配了 `password_file` → `sudo -S`（密码经 ssh 标准输入） |
 | `local` | 在运行 expf 的这台机器上直接测试 | 任意名字（如 `local`） | `/tmp` | uid 0 → 直接；否则 `sudo -n` |
 
-无线 adb 不是新传输：它还是 `adb`，设备标识变成 `ip:端口`（cvd 就是这样，设备标识 `127.0.0.1:16533`）。
+无线 adb 不是新传输：它还是 `adb`，设备标识变成 `ip:端口`。
 
 ### UI 的设备下拉
 
 `expf ui` 顶部的“设备”是可编辑下拉，候选来自两处（只读，不改队列）：
 
 - **绿点 / 在线**：当前 `adb devices -l` 探测到的设备（打开窗口、点 ⟳、展开下拉时自动探测；遵守 `adb_bin` 设置）；
-  tooltip 会显示 `model · product`（如 `Pixel_6 · oriole`、`PRIVATE_MODEL · unknown_board`）。
+  tooltip 会显示 `model · product`（如 `Pixel_6 · oriole`）。
 - **灰圈 / 历史**：`~/.worklog/run_cursor.json` 与 `run_cursor_history.json` 里用过的设备标识。
 
 平台识别看 `product`（设备代号），不看序列号或 model：每个平台用 `device_products` 声明自己的 product，
-`pixel` 声明 `oriole/raven/…`，`cvd` 声明 `cvd/aosp_cf_x86_64_phone/…`，`private_device` 声明 `private_device`。
-在线设备按 `adb devices -l` 的 product 查表；离线设备用历史里的平台。**不在任何平台声明里的 product（例如小米 `unknown_board`）
+`pixel` 声明 `oriole/raven/…`；私有平台在自己的插件里声明。
+在线设备按 `adb devices -l` 的 product 查表；离线设备用历史里的平台。**不在任何平台声明里的 product（例如某个未声明的第三方机型）
 就是 unknown**：列表里保留、不自动切平台、入队也不拦，由用户自己负责。
 
 同一个 product 被多个平台声明时，按继承关系收敛：**插件变体**（用 `class Variant(Base)` 继承基础平台，
-因而继承了它的 `device_products`，如 `pixel_boot_image` 之于 `pixel`、`private_device_image` 之于 `private_device`）
+因而继承了它的 `device_products`，如 `pixel_boot_image` 之于 `pixel`）
 不改变设备身份，推断结果给基础平台；变体平台只有配置里显式写 `exp_ctx.platform` 才会用，且不会被当成冲突。
 互不继承的平台（不是同一类设备）抢同一 product 时不猜，仍返回 unknown。
 
@@ -57,7 +57,7 @@ SSH 没有设备枚举，灰圈只表示历史用过，连通性请点「测试�
 
 ```json
 "config": {
-  "exp_ctx": {"platform": "host1", "serial": "test@203.0.113.10"},
+  "exp_ctx": {"platform": "host1", "serial": "test@example.com"},
   "transport": {"name": "ssh", "password_file": "~/.config/expf/secrets/host1_pw"},
   ...
 }
@@ -227,12 +227,12 @@ ssh 和本机传输需要一个声明了它们的平台，框架内置了最小�
 | `config.vendor_hooks` | 可用，见 [vendor_hooks.md](vendor_hooks.md) |
 | 设备标识 | ssh：`user@host`（或 `~/.ssh/config` 里的别名）；local：任意名字（UI 里固定为 `local`） |
 
-起手模板：`config/linux_host_sample.json`（空等 60 秒，每 5 秒采 vmstat 和 buddyinfo，不改任何状态）。在 UI 里选这个模板，
+起手模板：`linux_host_sample`（空等 60 秒，每 5 秒采 vmstat 和 buddyinfo，不改任何状态；在配置集群里，`expf configs path`）。在 UI 里选这个模板，
 “测试目标”选 SSH 填 `user@host`（或选本机），入队即可。命令行：
 
 ```bash
-expf validate config/linux_host_sample.json
-expf sample config/linux_host_sample.json --serial user@host --duration 120
+expf validate linux_host_sample
+expf sample linux_host_sample --serial user@host --duration 120
 ```
 
 需要比它多做点事（比如进入某个 cgroup、挂载某个文件系统），就复制它的写法写一个自己的平台插件
@@ -242,5 +242,5 @@ expf sample config/linux_host_sample.json --serial user@host --duration 120
 
 - ssh / 本机要配合声明了它们的平台才能用：内置的 `linux` 平台（见 §8）就是。如果你把它摘掉或还没有平台声明某个传输，
   那张卡片会标“暂无平台支持”。
-- cvd 平台自己的 `adb_bin` 设置只用于它的生命周期命令；通用命令走 `config.transport` 里 adb 传输的 `adb_bin`（默认 PATH 里的 `adb`）。
+- 平台自己的 `adb_bin` 设置只用于它的生命周期命令；通用命令走 `config.transport` 里 adb 传输的 `adb_bin`（默认 PATH 里的 `adb`）。
 - `tools/` 下的独立脚本是 Android 专用的，入口处用 `transport.use(serial, privilege=True)` 绑定 adb。

@@ -1,4 +1,8 @@
-"""device_platform 的设备→平台推断单测（不连真机）。"""
+"""device_platform 的设备→平台推断单测（不连真机）。
+
+用本地假平台验证通用规则：product 声明、变体收敛、冲突不猜、历史兜底。
+不依赖任何真实设备代号。
+"""
 from __future__ import annotations
 
 import contextlib
@@ -15,137 +19,124 @@ sys.path.insert(0, str(SRC))
 
 import exp_framework.platform  # noqa: E402,F401  (注册副作用)
 from exp_framework import cli, device_platform as dp  # noqa: E402
+from exp_framework.experiment.platform import (PLATFORM_REGISTRY, Platform,  # noqa: E402
+                                               register_platform)
+
+
+class FakePhone(Platform):
+    device_products = ("fake_phone",)
+
+
+class FakePhoneVariant(FakePhone):
+    """与真实变体插件同形：只继承、不重声明 device_products。"""
+
+
+class OtherPhone(Platform):
+    device_products = ("other_phone",)
+
+
+class SameProductElsewhere(Platform):
+    device_products = ("fake_phone",)
+
 
 INFOS = [
-    {"serial": "P1", "state": "device", "product": "oriole",
-     "model": "Pixel_6"},
-    {"serial": "X1", "state": "device", "product": "private_device",
-     "model": "2612CRPFFC"},
-    {"serial": "O1", "state": "device", "product": "unknown_board",
-     "model": "PRIVATE_MODEL"},
+    {"serial": "P1", "state": "device", "product": "fake_phone", "model": "Fake_1"},
+    {"serial": "O1", "state": "device", "product": "other_phone", "model": "Other_1"},
     {"serial": "N1", "state": "device"},
 ]
 
 
+def _registry(**extra):
+    table = {"fake_phone": FakePhone, "other_phone": OtherPhone}
+    table.update(extra)
+    return mock.patch.dict(PLATFORM_REGISTRY, table, clear=True)
+
+
 class ProductMappingTest(unittest.TestCase):
     def test_declared_products_map_to_platforms(self):
-        self.assertEqual(dp.platform_for_product("oriole"), "pixel")
-        self.assertEqual(dp.platform_for_product("cvd"), "cvd")
-        self.assertEqual(dp.platform_for_product("private_device"), "private_device")
-        self.assertEqual(dp.platform_for_product("private_device"), "private_device")
+        with _registry():
+            self.assertEqual(dp.platform_for_product("fake_phone"), "fake_phone")
+            self.assertEqual(dp.platform_for_product("other_phone"), "other_phone")
 
     def test_undeclared_or_empty_product_is_unknown(self):
-        self.assertEqual(dp.platform_for_product("unknown_board"), "")
-        self.assertEqual(dp.platform_for_product(""), "")
+        with _registry():
+            self.assertEqual(dp.platform_for_product("unknown_board"), "")
+            self.assertEqual(dp.platform_for_product(""), "")
 
     def test_exact_name_beats_a_variant_claiming_the_same_product(self):
-        """private_device 真机同时被 private_device / private_device_image 声明时，必须选中 private_device。"""
-        from exp_framework.experiment.platform import PLATFORM_REGISTRY
-        if "private_device_image" not in PLATFORM_REGISTRY:
-            self.skipTest("用户插件 private_device_image 未加载")
-        self.assertEqual(dp.platform_for_product("private_device"), "private_device")
-
-
-class VariantInheritanceTest(unittest.TestCase):
-    """插件变体（继承基础平台、因而继承它的 device_products）不能把设备判成 unknown。
-
-    真实案例：用户插件 pixel_boot_image 继承 pixel，两者都声明 oriole。曾经按
-    “平台名 == product”兜底，oriole 既不等于 pixel 也不等于 pixel_boot_image，
-    于是 platform_for_product('oriole') 返回空 —— UI 提示“无法从设备信息判断平台”，
-    expf devices 把 Pixel 6 显示成 unknown。设备身份应由基础平台决定。
-    """
-
-    def test_an_inherited_variant_resolves_to_the_base_platform(self):
-        from exp_framework.experiment.platform import PLATFORM_REGISTRY
-        from exp_framework.platform.pixel import Pixel
-
-        class PixelVariant(Pixel):        # 与 pixel_boot_image 同形：只继承、不重声明
-            pass
-
-        with mock.patch.dict(PLATFORM_REGISTRY,
-                             {"pixel": Pixel, "pixel_variant": PixelVariant}, clear=True):
-            self.assertEqual(dp.platform_for_product("oriole"), "pixel")
-            self.assertEqual(dp.base_platforms(["pixel", "pixel_variant"]), ["pixel"])
+        with _registry(fake_phone_image=FakePhoneVariant):
+            self.assertEqual(dp.platform_for_product("fake_phone"), "fake_phone")
 
     def test_platforms_that_are_not_variants_of_each_other_stay_unknown(self):
-        from exp_framework.experiment.platform import PLATFORM_REGISTRY, Platform
-        from exp_framework.platform.pixel import Pixel
-
-        class SameProductElsewhere(Platform):
-            device_products = ("oriole",)
-
-        with mock.patch.dict(PLATFORM_REGISTRY,
-                             {"pixel": Pixel, "elsewhere": SameProductElsewhere}, clear=True):
-            self.assertEqual(dp.platform_for_product("oriole"), "",
+        with _registry(fake_phone_second=SameProductElsewhere):
+            self.assertEqual(dp.platform_for_product("fake_phone"), "",
                              "互不继承的平台抢同一 product 时不能猜")
 
 
 class InferTest(unittest.TestCase):
     def test_product_is_used_and_unknown_is_not_guessed(self):
-        self.assertEqual(dp.infer_platform("X1", INFOS), ("private_device", "product"))
-        self.assertEqual(dp.infer_platform("O1", INFOS), ("", "product"))
-        self.assertEqual(dp.infer_platform("N1", INFOS), ("", ""))
-        self.assertEqual(dp.infer_platform("MISSING", INFOS), ("", ""))
+        with _registry():
+            self.assertEqual(dp.infer_platform("P1", INFOS), ("fake_phone", "product"))
+            self.assertEqual(dp.infer_platform("N1", INFOS), ("", ""))
+            self.assertEqual(dp.infer_platform("MISSING", INFOS), ("", ""))
 
     def test_adb_failure_returns_empty_not_raise(self):
         with mock.patch.object(dp, "adb_device_infos",
                                side_effect=RuntimeError("adb missing")):
-            self.assertEqual(dp.infer_platform("X1"), ("", ""))
+            self.assertEqual(dp.infer_platform("P1"), ("", ""))
 
 
 class SerialResolveTest(unittest.TestCase):
     def test_explicit_wins_over_inference(self):
         with mock.patch.object(dp, "infer_platform",
-                               return_value=("private_device", "product")):
-            self.assertEqual(dp.platform_for_serial("X1", "pixel"), "pixel")
+                               return_value=("fake_phone", "product")):
+            self.assertEqual(dp.platform_for_serial("P1", "other_phone"), "other_phone")
 
     def test_live_product_then_unique_history(self):
         with mock.patch.object(dp, "infer_platform",
-                               return_value=("private_device", "product")):
-            self.assertEqual(dp.platform_for_serial("X1"), "private_device")
+                               return_value=("fake_phone", "product")):
+            self.assertEqual(dp.platform_for_serial("P1"), "fake_phone")
         with mock.patch.object(dp, "infer_platform", return_value=("", "")):
             self.assertEqual(
-                dp.platform_for_serial("X1", rows=[{"platform": "private_device"}]),
-                "private_device")
+                dp.platform_for_serial("P1", rows=[{"platform": "fake_phone"}]),
+                "fake_phone")
             self.assertIsNone(dp.platform_for_serial(
-                "X1", rows=[{"platform": "pixel"}, {"platform": "private_device"}]))
+                "P1", rows=[{"platform": "other_phone"}, {"platform": "fake_phone"}]))
 
 
 class ApplyConfigTest(unittest.TestCase):
     def test_fills_missing_platform(self):
-        cfg = {"config": {"exp_ctx": {"serial": "X1"}}}
+        cfg = {"config": {"exp_ctx": {"serial": "P1"}}}
         with mock.patch.object(dp, "infer_platform",
-                               return_value=("private_device", "product")):
-            self.assertIsNone(dp.apply_device_platform(cfg, "X1"))
-        self.assertEqual(cfg["config"]["exp_ctx"]["platform"], "private_device")
+                               return_value=("fake_phone", "product")):
+            self.assertIsNone(dp.apply_device_platform(cfg, "P1"))
+        self.assertEqual(cfg["config"]["exp_ctx"]["platform"], "fake_phone")
 
     def test_rejects_mismatch_but_keeps_unknown(self):
-        cfg = {"config": {"exp_ctx": {"platform": "pixel"}}}
-        with mock.patch.object(dp, "infer_platform",
-                               return_value=("private_device", "product")):
-            err = dp.apply_device_platform(cfg, "X1")
-        self.assertIn("private_device", err)
-        self.assertIn("pixel", err)
+        cfg = {"config": {"exp_ctx": {"platform": "other_phone"}}}
+        with _registry(), mock.patch.object(dp, "infer_platform",
+                                            return_value=("fake_phone", "product")):
+            err = dp.apply_device_platform(cfg, "P1")
+        self.assertIn("fake_phone", err)
+        self.assertIn("other_phone", err)
         with mock.patch.object(dp, "infer_platform", return_value=("", "")):
-            self.assertIsNone(dp.apply_device_platform(cfg, "X1"))
-        self.assertEqual(cfg["config"]["exp_ctx"]["platform"], "pixel")
+            self.assertIsNone(dp.apply_device_platform(cfg, "P1"))
+        self.assertEqual(cfg["config"]["exp_ctx"]["platform"], "other_phone")
 
     def test_variant_platform_on_same_product_is_kept(self):
-        """显式选 private_device_image 时不能被基础平台 private_device 误判为冲突。"""
-        from exp_framework.experiment.platform import PLATFORM_REGISTRY
-        if "private_device_image" not in PLATFORM_REGISTRY:
-            self.skipTest("用户插件 private_device_image 未加载")
-        cfg = {"config": {"exp_ctx": {"platform": "private_device_image"}}}
-        with mock.patch.object(dp, "infer_platform",
-                               return_value=("private_device", "product")):
-            self.assertIsNone(dp.apply_device_platform(cfg, "V1"))
-        self.assertEqual(cfg["config"]["exp_ctx"]["platform"], "private_device_image")
+        """显式选变体平台时不能被基础平台误判为冲突。"""
+        with _registry(fake_phone_image=FakePhoneVariant):
+            cfg = {"config": {"exp_ctx": {"platform": "fake_phone_image"}}}
+            with mock.patch.object(dp, "infer_platform",
+                                   return_value=("fake_phone", "product")):
+                self.assertIsNone(dp.apply_device_platform(cfg, "P1"))
+            self.assertEqual(cfg["config"]["exp_ctx"]["platform"], "fake_phone_image")
 
     def test_non_adb_transport_is_not_inferred(self):
         cfg = {"config": {"exp_ctx": {"platform": "linux"},
                           "transport": {"name": "ssh"}}}
         with mock.patch.object(dp, "infer_platform",
-                               return_value=("private_device", "product")) as infer:
+                               return_value=("fake_phone", "product")) as infer:
             self.assertIsNone(dp.apply_device_platform(cfg, "u@h"))
         infer.assert_not_called()
 
@@ -153,24 +144,24 @@ class ApplyConfigTest(unittest.TestCase):
 class CliDevicesTest(unittest.TestCase):
     def test_devices_prints_serial_product_and_platform(self):
         out = io.StringIO()
-        with mock.patch.object(dp, "adb_device_infos", return_value=INFOS), \
+        with _registry(), mock.patch.object(dp, "adb_device_infos", return_value=INFOS), \
                 contextlib.redirect_stdout(out):
             rc = cli.cmd_devices(SimpleNamespace(json=False))
         self.assertEqual(rc, 0)
         text = out.getvalue()
-        self.assertIn("private_device", text)
-        self.assertIn("pixel", text)
+        self.assertIn("fake_phone", text)
+        self.assertIn("other_phone", text)
         self.assertIn("unknown", text)
 
     def test_devices_json_is_structured(self):
         out = io.StringIO()
-        with mock.patch.object(dp, "adb_device_infos", return_value=INFOS), \
+        with _registry(), mock.patch.object(dp, "adb_device_infos", return_value=INFOS), \
                 contextlib.redirect_stdout(out):
             rc = cli.cmd_devices(SimpleNamespace(json=True))
         self.assertEqual(rc, 0)
         rows = {r["serial"]: r for r in json.loads(out.getvalue())}
-        self.assertEqual(rows["X1"]["platform"], "private_device")
-        self.assertEqual(rows["O1"]["platform"], "unknown")
+        self.assertEqual(rows["P1"]["platform"], "fake_phone")
+        self.assertEqual(rows["O1"]["platform"], "other_phone")
 
     def test_devices_failure_returns_2(self):
         err = io.StringIO()

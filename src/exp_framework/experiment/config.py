@@ -1,11 +1,11 @@
 """配置加载与解析（输入 config -> 后端参数 + 采样配置），运行时清单写入。
 
 术语：
-  config          输入配置（用户修改的参数），见 config/*.json
+  config          输入配置（用户修改的参数），见 $XDG_CONFIG_HOME/expf/configs/*.json
   run_manifest.json  运行时清单（框架生成的结果档案，输出到实验目录）
 
 组装模型（Kustomize 式分层合成）：
-  ① 默认层      采样器自己声明的参数默认值 + config/default_sample_config.json
+  ① 默认层      采样器自己声明的参数默认值 + 内置 default_sample_config.json
                 （只放参数默认值，**不含任何开关**）
   ② 实验层      manifest 的 sample_config（列出的采样器才启用，deep_merge 合成）
   ③ CLI 覆盖    现有 argparse 覆盖（config 层，见 runner._global_overrides）
@@ -41,7 +41,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from exp_framework.utils.config_utils import deep_merge
 
 _DEFAULT_SAMPLE_CONFIG_PATH = (
-    Path(__file__).resolve().parents[3] / "config" / "default_sample_config.json")
+    Path(__file__).resolve().parents[1] / "data" / "default_sample_config.json")
 
 
 def load_default_sample_config() -> Dict[str, Any]:
@@ -118,6 +118,12 @@ def resolve_sample_config(sample_cfg: Dict[str, Any]) -> Dict[str, Any]:
         listed = key in user
         u = user.get(key) if isinstance(user.get(key), dict) else {}
         section = deep_merge(section, u)
+        # extra_keys：在有效 keys（默认表，或用户自己写的 keys）基础上追加，去重、保持顺序。
+        # 解决“默认 300+ 项，想多采 1 项却要把整张表抄一遍”；合并后 extra_keys 已并入 keys，不再单独存在。
+        extra = section.pop("extra_keys", None)
+        if extra:
+            base = list(section.get("keys") or [])
+            section["keys"] = base + [k for k in extra if k not in base]
         section["enabled"] = bool(listed and u.get("enabled", True))
         # 轻采样：没声明 light 的采样器本轮关闭（定义与参数都保留，切回 full 即恢复）
         if mode == "light" and not any(getattr(c, "light", False) for c in classes):
@@ -265,14 +271,17 @@ def backend_from_config(config: Dict[str, Any]) -> Tuple[str, dict, dict]:
 # ---- 运行时清单（run_manifest.json）----
 
 def new_run_manifest(serial: str, config: Dict[str, Any]) -> Dict[str, Any]:
-    """由输入 config 生成运行时清单骨架。"""
-    return {
+    """由输入 config 生成运行时清单骨架。配置顶层的 name 一并带上，作为这次实验的标题。"""
+    manifest = {
         "serial": serial,
         "start_host_ts": int(__import__("time").time()),
         "status": "running",
         "config": config.get("config", {}),
         "sample_config": config.get("sample_config", {}),
     }
+    if config.get("name"):
+        manifest["name"] = config["name"]
+    return manifest
 
 
 def write_run_manifest(manifest: Dict[str, Any], path: Path) -> None:

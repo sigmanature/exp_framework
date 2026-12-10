@@ -1,0 +1,96 @@
+{
+  "config_version": 2,
+  "name": "16K anon(THP always) + 文件页 large folio 默认 + kcompressd 开 | kfragd=1, fs_disable_large_folio=0(文件页 large folio)",
+  "config": {
+    "zram": {
+      "disksize": 8589934592
+    },
+    "sysctl_nodes": [
+      {
+        "param": "kfragd_enabled",
+        "path": "/proc/sys/vm/kfragd_enabled",
+        "expected": "1"
+      },
+      {
+        "param": "mthp_16k",
+        "path": "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled",
+        "expected": "[always]"
+      },
+      {
+        "param": "kcompressd_enabled",
+        "path": "/sys/module/kcompressd/parameters/kcompressd_enabled",
+        "expected": "1"
+      },
+      {
+        "param": "kfragd_force_reclaim",
+        "path": "/proc/sys/vm/kfragd_force_reclaim",
+        "expected": "1"
+      },
+      {
+        "param": "kfragd_interval_ms",
+        "path": "/proc/sys/vm/kfragd_interval_ms",
+        "expected": "100"
+      }
+    ],
+    "backend": {
+      "name": "memstress",
+      "config": {
+        "packages": [
+          "com.example.one",
+          "com.example.two"
+        ],
+        "burst_size": 4,
+        "hold_ms": 15,
+        "launch_gap_ms": 15,
+        "cycle_sleep_ms": 1000,
+        "seed": 20260617,
+        "mode": "launch_only",
+        "max_cycles": 15,
+        "prefrag": {
+          "enabled": true,
+          "buddy_threshold": 2000,
+          "max_swipes": 400,
+          "gap_s": 0.1,
+          "killall_before": true
+        }
+      }
+    },
+    "exp_ctx": {
+      "exp_name": "baseline_16k_kcompressd",
+      "platform": "pixel"
+    },
+    "boot_params": [
+      {
+        "param": "fs_disable_large_folio",
+        "path": "/sys/module/kernel/parameters/fs_disable_large_folio",
+        "expected": "0"
+      }
+    ],
+    "precondition": {
+      "mode": "once"
+    },
+    "platform": {
+      "cooldown": true,
+      "lock_freq": true
+    }
+  },
+  "sample_config": {
+    "vmstat": {
+      "interval_s": 10
+    },
+    "buddyinfo": {
+      "interval_s": 5
+    },
+    "thermal": {
+      "interval_s": 1
+    },
+    "cpufreq": {
+      "interval_s": 2
+    },
+    "counters": {},
+    "power": {},
+    "cycle_sample": {
+      "interval_s": 1
+    }
+  }
+}

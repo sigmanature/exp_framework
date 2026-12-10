@@ -1,0 +1,87 @@
+{
+  "config_version": 2,
+  "name": "4K anon(THP never) + 4K 文件页(bootconfig fs_disable_large_folio=1) + kcompressd 关",
+  "config": {
+    "zram": {
+      "disksize": 8589934592
+    },
+    "sysctl_nodes": [
+      {
+        "param": "kfragd_enabled",
+        "path": "/proc/sys/vm/kfragd_enabled",
+        "expected": "0"
+      },
+      {
+        "param": "mthp_16k",
+        "path": "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled",
+        "expected": "[never]"
+      },
+      {
+        "param": "kcompressd_enabled",
+        "path": "/sys/module/kcompressd/parameters/kcompressd_enabled",
+        "expected": "0"
+      }
+    ],
+    "backend": {
+      "name": "memstress",
+      "config": {
+        "packages": [
+          "com.example.one",
+          "com.example.two"
+        ],
+        "burst_size": 4,
+        "hold_ms": 15,
+        "launch_gap_ms": 15,
+        "cycle_sleep_ms": 1000,
+        "seed": 20260617,
+        "mode": "launch_only",
+        "max_cycles": 15,
+        "prefrag": {
+          "enabled": true,
+          "buddy_threshold": 2000,
+          "max_swipes": 400,
+          "gap_s": 0.1,
+          "killall_before": true,
+          "lmkd_off": true
+        }
+      }
+    },
+    "exp_ctx": {
+      "exp_name": "baseline_4k_nokcompressd",
+      "platform": "pixel"
+    },
+    "boot_params": [
+      {
+        "param": "fs_disable_large_folio",
+        "path": "/sys/module/kernel/parameters/fs_disable_large_folio",
+        "expected": "1"
+      }
+    ],
+    "precondition": {
+      "mode": "once"
+    },
+    "platform": {
+      "cooldown": true,
+      "lock_freq": true
+    }
+  },
+  "sample_config": {
+    "vmstat": {
+      "interval_s": 10
+    },
+    "buddyinfo": {
+      "interval_s": 5
+    },
+    "thermal": {
+      "interval_s": 1
+    },
+    "cpufreq": {
+      "interval_s": 2
+    },
+    "counters": {},
+    "power": {},
+    "cycle_sample": {
+      "interval_s": 1
+    }
+  }
+}

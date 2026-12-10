@@ -65,8 +65,8 @@ class ValidateConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "exp_ctx 缺失"):
             validate_config({"config_version": 2, "config": {"backend": {"name": "prepare_only"}}})
 
-    def test_legacy_domain_rejected_with_migration_hint(self):
-        with self.assertRaisesRegex(ConfigError, "domain 已移除.*migrate_sample_config"):
+    def test_unknown_exp_ctx_key_rejected(self):
+        with self.assertRaisesRegex(ConfigError, "未知键 'domain'"):
             validate_config(_cfg(exp_ctx={"exp_name": "t", "platform": "pixel", "domain": "pixel"}))
 
     def test_platform_block_is_flat_settings(self):
@@ -75,10 +75,9 @@ class ValidateConfigTest(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "必须是对象"):
             validate_config(_cfg(platform="pixel"))
 
-    def test_old_wrapped_platform_block_rejected(self):
+    def test_unknown_platform_keys_rejected(self):
         for old in ({"name": "pixel", "config": {}}, {"config": {"cooldown": True}}):
-            with self.subTest(old=old), \
-                    self.assertRaisesRegex(ConfigError, "不再含 name/config.*migrate_sample_config"):
+            with self.subTest(old=old), self.assertRaisesRegex(ConfigError, "未知参数 'config'"):
                 validate_config(_cfg(platform=old))
 
     def test_rounds_must_be_positive_int(self):
@@ -105,10 +104,9 @@ class ValidateConfigTest(unittest.TestCase):
         self.assertTrue(issubclass(ConfigError, ValueError))
 
     def test_config_version_2_is_required(self):
-        """新旧格式同一份 JSON 含义可能相反，不能靠结构猜：必须显式标注版本。"""
         c = _cfg()
         del c["config_version"]
-        with self.assertRaisesRegex(ConfigError, "config_version.*migrate_sample_config"):
+        with self.assertRaisesRegex(ConfigError, "config_version"):
             validate_config(c)
         c["config_version"] = 1
         with self.assertRaisesRegex(ConfigError, "config_version"):
@@ -122,7 +120,7 @@ class ValidateConfigTest(unittest.TestCase):
 
 
 class SampleConfigValidationTest(unittest.TestCase):
-    """sample_config：只允许已注册采样器的键；参数按清单声明严格校验；旧写法报错。"""
+    """sample_config：只允许已注册采样器的键；参数按清单声明严格校验。"""
 
     def err(self, sample_config):
         with self.assertRaises(ConfigError) as cm:
@@ -144,10 +142,9 @@ class SampleConfigValidationTest(unittest.TestCase):
         self.assertIn("未知采样器", msg)
         self.assertIn("'vmstat'", msg)
 
-    def test_legacy_probes_rejected_with_migration_hint(self):
+    def test_unknown_cycle_sample_field_rejected(self):
         msg = self.err({"cycle_sample": {"interval_s": 5, "probes": [{"name": "vmstat"}]}})
-        self.assertIn("probes 已移除", msg)
-        self.assertIn("migrate_sample_config", msg)
+        self.assertIn("cycle_sample.probes: 未知字段", msg)
 
     def test_cycle_sample_only_allows_a_positive_integer_interval(self):
         self.assertIn("interval_s", self.err({"cycle_sample": {"interval_s": 0}}))
@@ -290,17 +287,9 @@ class TopLevelKeysTest(unittest.TestCase):
         c = self._cfg(name="my template", delay="5m")
         validate_config(c)
 
-    def test_legacy_template_key_is_rejected_with_the_rename_hint(self):
-        with self.assertRaisesRegex(ConfigError, r"(?s)`_template` 已改名为 `name`.*clean_templates"):
-            validate_config(self._cfg(_template="old title"))
-
-    def test_top_level_serial_is_rejected(self):
-        with self.assertRaisesRegex(ConfigError, "顶层 `serial` 不起作用"):
-            validate_config(self._cfg(serial="ABC"))
-
-    def test_runtime_result_keys_are_rejected(self):
-        for k in ("start_host_ts", "end_host_ts", "status", "packages_resolved", "samples", "sample_errors"):
-            with self.subTest(key=k), self.assertRaisesRegex(ConfigError, f"`{k}` 是运行结果字段"):
+    def test_unknown_top_level_keys_are_rejected(self):
+        for k in ("_template", "serial", "start_host_ts", "status", "samples"):
+            with self.subTest(key=k), self.assertRaisesRegex(ConfigError, f"未知顶层键 '{k}'"):
                 validate_config(self._cfg(**{k: None}))
 
     def test_typo_gets_a_suggestion(self):

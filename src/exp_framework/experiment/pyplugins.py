@@ -1,12 +1,14 @@
-"""单文件 Python 插件：把一个 `.py` 文件丢进插件目录，就多了一个平台 / 后端 / 采样器。
+"""单文件 Python 插件：把一个 `.py` 文件（或一个含 `__init__.py` 的目录）丢进插件目录，
+就多了一个平台 / 后端 / 采样器。
 
     <插件根>/platforms/myboard.py      里面 @register_platform("myboard") class ...
+    <插件根>/platforms/myboard/        多文件时用包目录，里面 __init__.py 注册
     <插件根>/backends/mytest.py        里面 @register("mytest") class ...
     <插件根>/samplers/mysamp.py        里面 @register_sampler class ...
     <插件根>/transports/mylink.py      里面 @register_transport("mylink") class ...(Transport 子类)
 
-插件根（和清单型包同一批）：仓库根 → ~/.config/expf → $EXPF_PLUGIN_DIRS（冒号分隔，其下同样分 platforms/ backends/ samplers/）。
-文件名以 `_` 或 `.` 开头的被忽略（放辅助模块用）。
+插件根（和清单型包同一批）：仓库根 → $XDG_CONFIG_HOME/expf → $EXPF_PLUGIN_DIRS（冒号分隔，
+其下同样分 platforms/ backends/ samplers/）。文件名/目录名以 `_` 或 `.` 开头的被忽略（放辅助模块用）。
 
 信任等级：**加载 = 在 expf 进程里执行这个文件**（runner、调度器守护进程、GUI 都会加载），权限就是你自己的账号。
 这和清单型包的 entry 脚本一个信任级别（也是你写的代码，也以你的身份跑），区别是它跑在框架进程里而不是子进程里——
@@ -69,15 +71,31 @@ def plugin_roots(kind: str) -> List[Path]:
     return mf.default_roots(kind)
 
 
+def files_in(root: Path) -> List[Path]:
+    """一个插件根下的候选：`*.py` 文件，以及含 `__init__.py` 的包目录（多文件插件）。
+
+    `_` / `.` 开头的文件和目录忽略（放辅助模块用）。不递归。
+    """
+    root = Path(root)
+    if not root.is_dir():
+        return []
+    out: List[Path] = []
+    for p in sorted(root.iterdir()):
+        if p.name.startswith(("_", ".")):
+            continue
+        if p.is_file() and p.suffix == ".py":
+            out.append(p)
+        elif p.is_dir() and (p / "__init__.py").is_file():
+            out.append(p)
+    return out
+
+
 def plugin_files(kind: str, roots: Optional[Sequence[Path]] = None) -> List[Path]:
-    """插件根下的 `*.py`（不递归；`_`/`.` 开头的忽略）。"""
+    """插件根下的候选（单文件 `*.py` 或包目录），去重后按路径排序。"""
     out: List[Path] = []
     for root in (plugin_roots(kind) if roots is None else roots):
-        root = Path(root)
-        if root.is_dir():
-            out += sorted(p for p in root.glob("*.py")
-                          if p.is_file() and not p.name.startswith(("_", ".")))
-    return out
+        out += files_in(root)
+    return list(dict.fromkeys(out))
 
 
 def _describe_exception(exc: BaseException, path: Path) -> str:
@@ -91,24 +109,27 @@ def _describe_exception(exc: BaseException, path: Path) -> str:
 
 
 def load_file(path: Path, expect: Optional[str] = None) -> Result:
-    """加载一个插件文件。`expect` = 它所在目录对应的种类（强制只注册这一种）；None = 不限（`manifest check` 用）。
+    """加载一个插件（单文件 `.py` 或包目录）。`expect` = 它所在目录对应的种类（强制只注册这一种）；None = 不限（`manifest check` 用）。
 
     失败（异常 / 重名 / 没注册任何东西 / 种类不符）→ 回滚这个文件注册的一切，整个文件不生效。
     """
     path = Path(path).resolve()
     regs = _registries()
     before = {k: dict(r) for k, r in regs.items()}
+    entry = path / "__init__.py" if path.is_dir() else path
     modname = f"expf_plugin_{path.stem}_{zlib.crc32(str(path).encode()):08x}"
     error: Optional[str] = None
     try:
-        spec = importlib.util.spec_from_file_location(modname, path)
+        spec = importlib.util.spec_from_file_location(
+            modname, entry,
+            submodule_search_locations=[str(path)] if path.is_dir() else None)
         if spec is None or spec.loader is None:
             raise ImportError("无法作为 Python 模块加载")
         mod = importlib.util.module_from_spec(spec)
         sys.modules[modname] = mod
         spec.loader.exec_module(mod)
     except (Exception, SystemExit) as exc:         # 插件的任何失败都要被记录，不能带崩加载它的进程
-        error = _describe_exception(exc, path)
+        error = _describe_exception(exc, entry)
 
     added: List[Tuple[str, str]] = []
     clashes: List[str] = []

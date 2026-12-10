@@ -1,0 +1,19 @@
+#!/bin/sh
+# 用法: swapwatch --interval_s 2
+# 把 /proc/vmstat 里 swap 相关计数每隔 interval_s 秒追加一行到 $EXPF_OUT/swap.txt。
+# 约定（框架给的）：$EXPF_OUT 是工作目录，往里写的文件结束时被收进实验产物；收到 SIGINT = "停止"，要干净退出。
+interval=2
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --interval_s) interval="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+trap 'exit 0' INT TERM
+while true; do
+  printf '%s ' "$(date +%s)" >> "$EXPF_OUT/swap.txt"
+  grep -E '^(pswpin|pswpout) ' /proc/vmstat | tr '\n' ' ' >> "$EXPF_OUT/swap.txt"
+  echo >> "$EXPF_OUT/swap.txt"
+  sleep "$interval" &
+  wait $!
+done

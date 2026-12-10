@@ -82,7 +82,6 @@ class DeclarationTest(unittest.TestCase):
                 mock.patch("exp_framework.transport.shell", side_effect=AssertionError("不该碰设备")), \
                 mock.patch("exp_framework.transport.shell_root", side_effect=AssertionError("不该碰设备")):
             self.assertEqual(plat.prepare_device(), {})
-            plat.after_nodes_applied([{"param": "x", "path": "/proc/x", "expected": "1"}])
             plat.teardown()
             self.assertEqual(plat.device_residuals("u@h"), [])
             self.assertIsNone(plat.boot_cmdline([]))
@@ -152,7 +151,7 @@ class ValidationTest(unittest.TestCase):
         self.assertEqual(_errors(cfg), "")
 
     def test_the_shipped_starter_template_validates_and_runs_on_ssh_by_default(self):
-        cfg = json.loads((ROOT / "config" / "linux_host_sample.json").read_text(encoding="utf-8"))
+        cfg = json.loads((ROOT / "tests" / "fixtures" / "configs" / "linux_host_sample.json").read_text(encoding="utf-8"))
         self.assertEqual(_errors(cfg), "")
         self.assertEqual(cfg["config"]["exp_ctx"]["platform"], P)
         self.assertNotIn("transport", cfg["config"], "默认传输不写进模板")

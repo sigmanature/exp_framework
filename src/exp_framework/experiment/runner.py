@@ -69,7 +69,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 
 def _apply_vendor_hooks(serial: str, global_cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """config.vendor_hooks（唯一所有者；未配置则 noop）：调模块状态、写模块参数、回读自检。
+    """config.vendor_hooks（未配置则 noop）：调模块状态、写模块参数、回读自检。
 
     不还原（框架一贯做法，靠重启复位）。任何一项不符就 fail-fast：失败的原因（卸不掉 / 没有这个参数 /
     insmod 报错…）已经在每行里打印，这里把它们汇总成一个异常，实验在采样前就终止。
@@ -86,7 +86,7 @@ def _apply_vendor_hooks(serial: str, global_cfg: Dict[str, Any]) -> Dict[str, An
 
 
 def _apply_zram(serial: str, global_cfg: Dict[str, Any]) -> Dict[str, Any]:
-    """config.zram 生命周期（唯一 zram 所有者；未配置则 noop）。"""
+    """config.zram 生命周期（未配置则 noop）。"""
     zcfg = global_cfg.get("zram")
     if not zcfg:
         return {}
@@ -94,18 +94,18 @@ def _apply_zram(serial: str, global_cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {"zram": zram_util.apply(serial, zcfg)}
 
 
-def _apply_sysctl_verify(serial: str, global_cfg: Dict[str, Any], platform: Any = None) -> None:
+def _apply_sysctl_verify(serial: str, global_cfg: Dict[str, Any]) -> Dict[str, Any]:
     """框架级内核参数设置+自检（所有后端通用；配置未要求则 noop）。
 
-    sysctl_nodes：设置+回读自检，MISMATCH 即 fail-fast。
-    之后交给平台收尾（platform.after_nodes_applied：安卓平台在含 zram 节点时确保 swap 启用）。
+    sysctl_nodes：设置+回读自检，MISMATCH 即 fail-fast。回读结果（期望值 / 实际值）写进 run_manifest 的 sysctl_nodes。
     """
     if not (global_cfg.get("sysctl_nodes") or []):
-        return
-    sysctl_results = sysctl_apply(global_cfg, platform)
+        return {}
+    sysctl_results = sysctl_apply(global_cfg)
     bad = [r["param"] for r in sysctl_results if not r["ok"]]
     if bad:
         raise RuntimeError(f"sysctl verify failed: {bad}")
+    return {"sysctl_nodes": sysctl_results}
 
 
 def _round_needs_precondition(precond_mode: Optional[str],
@@ -224,13 +224,15 @@ def _run_one_round(serial: str, backend: Any, platform: Any, out_dir: Path,
         manifest.update(vh_fields)
 
     # 4) zram 生命周期（swapoff/reset/disksize/bypass/mkswap/swapon）：
-    #    config.zram 是唯一所有者，必须在普通 sysctl 和采样之前一次完成。
+    #    必须在普通 sysctl 和采样之前一次完成。
     zram_fields = _apply_zram(serial, global_cfg)
     if zram_fields:
         manifest.update(zram_fields)
 
     # 5) sysctl 自检：打碎会临时改 kfragd 等参数，采样前必须恢复并自检。
-    _apply_sysctl_verify(serial, global_cfg, platform)
+    sysctl_fields = _apply_sysctl_verify(serial, global_cfg)
+    if sysctl_fields:
+        manifest.update(sysctl_fields)
     _check_stop(stop_event, serial, "post-sysctl")
 
     sample_cfg = resolve_sample_config(manifest.get("sample_config", {}))
@@ -442,7 +444,8 @@ def _bring_up(plan: _Plan, serial: str, out_dir: Path,
     不在这一层——prepare 是每轮动作(平台拉起/冷却/锁频/包解析),由
     _run_one_round 每轮调用。
     """
-    if plan.platform_name != "cvd":
+    from exp_framework.experiment.platform import Cap, platform_has
+    if not platform_has(plan.platform_name, Cap.SELF_BOOT):
         if not transport.wait_online(serial, timeout_s=300,
                                      stop_event=stop_event):
             raise RuntimeError(
@@ -457,7 +460,7 @@ def _bring_up(plan: _Plan, serial: str, out_dir: Path,
                                      stop_event)
     # 框架级 boot 参数处理(boot_params 配置驱动;未配置则 noop)。具体怎么做由平台
     # 决定(platform.apply_boot_params):pixel 读回,不匹配则重打包 vendor_boot →
-    # 刷入 → 重启 → 回读;cvd 只读 cmdline。设备要等 prepare 拉起的平台
+    # 刷入 → 重启 → 回读;自举平台只读 cmdline。设备要等 prepare 拉起的平台
     # (boot_params_after_prepare)推迟到每轮 prepare 之后。
     boot_params = plan.global_cfg.get("boot_params") or []
     restart_planned = bool((plan.global_cfg.get("precondition") or {}).get("restart"))

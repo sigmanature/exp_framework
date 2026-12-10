@@ -6,7 +6,7 @@
   冷却+锁频（旧 shim 已移除，需要就显式写）。
 - Pixel：cooldown/lock_freq 任一为真 → 每轮 prepare 冷却锁频，teardown 解频 + start lmkd。
 - 组合顺序：每轮 platform.prepare_device() 先于 backend.prepare()。
-- boot_params：每个平台自己决定怎么处理；基类默认只读，Pixel 才会刷机，cvd 只读 cmdline。
+- boot_params：每个平台自己决定怎么处理；基类默认只读，Pixel 才会刷机，自举平台只读 cmdline。
 """
 from __future__ import annotations
 
@@ -19,10 +19,10 @@ from unittest import mock
 SRC = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC))
 
-import exp_framework.platform  # noqa: E402,F401  (注册 pixel/cvd)
+import exp_framework.platform  # noqa: E402,F401  (注册内置平台)
 from exp_framework.experiment.config import (backend_from_config,  # noqa: E402
                                              platform_from_config)
-from exp_framework.experiment.platform import Platform, create_platform  # noqa: E402
+from exp_framework.experiment.platform import Cap, Platform, create_platform  # noqa: E402
 from exp_framework.platform.pixel.prep import LOCK_FREQ_UNLOCK_CMD  # noqa: E402
 
 SERIAL = "SERIAL"
@@ -44,8 +44,8 @@ def _make(config, global_cfg=None):
 
 class TestPlatformIdentity(unittest.TestCase):
     def test_identity_comes_only_from_exp_ctx_platform(self):
-        self.assertEqual(platform_from_config(_cfg(platform_name="cvd"))[0],
-                         "cvd")
+        self.assertEqual(platform_from_config(_cfg(platform_name="linux"))[0],
+                         "linux")
 
     def test_missing_exp_ctx_platform_is_an_error_not_a_default(self):
         cfg = {"config": {"exp_ctx": {"exp_name": "t"},
@@ -78,6 +78,7 @@ class TestPlatformIdentity(unittest.TestCase):
 class TestPlatformCompose(unittest.TestCase):
     def test_explicit_cooldown_and_lock_freq_run_and_teardown_unlocks(self):
         with mock.patch("exp_framework.platform.pixel.prep.prepare_cooldown_and_lock") as m_prep, \
+             mock.patch("exp_framework.utils.android_device.keep_screen_on"), \
              mock.patch("exp_framework.transport.shell_root") as m_shell:
             pixel = _make(_cfg({"cooldown": True, "lock_freq": True}))
             self.assertEqual(pixel.prepare_device(), {})
@@ -107,6 +108,7 @@ class TestPlatformCompose(unittest.TestCase):
 
     def test_no_settings_means_no_cooldown_and_no_teardown_commands(self):
         with mock.patch("exp_framework.platform.pixel.prep.prepare_cooldown_and_lock") as m_prep, \
+             mock.patch("exp_framework.utils.android_device.keep_screen_on"), \
              mock.patch("exp_framework.transport.shell_root") as m_shell:
             pixel = _make(_cfg())
             self.assertEqual(pixel.prepare_device(), {})
@@ -116,6 +118,7 @@ class TestPlatformCompose(unittest.TestCase):
 
     def test_explicit_false_flags_do_nothing(self):
         with mock.patch("exp_framework.platform.pixel.prep.prepare_cooldown_and_lock") as m_prep, \
+             mock.patch("exp_framework.utils.android_device.keep_screen_on"), \
              mock.patch("exp_framework.transport.shell_root") as m_shell:
             pixel = _make(_cfg({"cooldown": False, "lock_freq": False}))
             pixel.prepare_device()
@@ -233,17 +236,25 @@ class TestBootParams(unittest.TestCase):
         flash.assert_not_called()
         repack.assert_not_called()
 
-    def test_cvd_reads_cmdline_only_and_is_after_prepare(self):
-        cvd = _make(_cfg(platform_name="cvd"))
-        self.assertTrue(cvd.boot_params_after_prepare)
-        self.assertFalse(create_platform("pixel", {}, {}, SERIAL, Path("/tmp/x"),
-                                         threading.Event()).boot_params_after_prepare)
-        with mock.patch("exp_framework.transport.shell",
-                        return_value="foo thp_anon=16K:always bar"), \
-             mock.patch("exp_framework.platform.pixel.boot.flash_and_reboot") as flash:
-            res = cvd.apply_boot_params([{"param": "thp_anon", "expected": "16K:always"},
-                                         {"param": "missing", "expected": "1"}])
-        self.assertEqual([r["ok"] for r in res], [True, False])
+    def test_self_boot_platform_defers_boot_params_and_stays_read_only(self):
+        from exp_framework.experiment.platform import PLATFORM_REGISTRY, register_platform
+
+        @register_platform("tmp_selfboot")
+        class SelfBoot(Platform):
+            capabilities = {Cap.SELF_BOOT}
+            boot_params_after_prepare = True
+
+            def check_boot_params(self, boot_params):
+                return [{"param": p["param"], "expected": p["expected"],
+                         "actual": p["expected"], "ok": True} for p in boot_params]
+
+        self.addCleanup(PLATFORM_REGISTRY.pop, "tmp_selfboot", None)
+        plat = _make(_cfg(platform_name="tmp_selfboot"))
+        self.assertTrue(plat.boot_params_after_prepare)
+        self.assertFalse(_make(_cfg()).boot_params_after_prepare)
+        with mock.patch("exp_framework.platform.pixel.boot.flash_and_reboot") as flash:
+            res = plat.apply_boot_params([{"param": "a", "expected": "1"}])
+        self.assertEqual([r["ok"] for r in res], [True])
         flash.assert_not_called()
 
     def test_default_platform_registry_has_no_name_dispatch_left(self):

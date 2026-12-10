@@ -19,7 +19,7 @@ from exp_framework import edit as edit_mod  # noqa: E402
 from exp_framework import matrix as mx  # noqa: E402
 from exp_framework.experiment.validation import validate_config  # noqa: E402
 
-COLD_BASE = ROOT / "config" / "douyin_16k_fadv1.json"
+COLD_BASE = ROOT / "tests" / "fixtures" / "configs" / "douyin_16k_fadv1.json"
 
 
 class BackendSwitchTest(unittest.TestCase):

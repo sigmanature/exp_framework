@@ -6,8 +6,10 @@
   finalize() 解析 stdout.log，写 tasktime_report.txt
 
 config: sample_config.tasktime = {
-    procs: [进程名], interval_s, hist, bin, strict, enabled
+    procs: [进程名], interval_s, hist, hist_objects, dr_agg, all_tgids,
+    bin, strict, enabled
 }
+hist_objects: ["direct", "kswapd"] 只控制报告里解析/输出哪些直方图。
 目标语义：resolve-once（start 时 pgrep 一次）。
 产物：
   tasktime/stdout.log    原始采样输出（sample）
@@ -34,6 +36,8 @@ _DEFAULT_BIN = "/home/user/workspace/android17/out/bcc_bin/tasktime"
 _HIST_RE = re.compile(
     r"^kswapd (wall|running|runnable) \(nid = (\d+)\) episodes = (\d+)$")
 _TOTAL_RE = re.compile(r"^total = (\d+) us, max = (\d+) us$")
+# 可配置的被解析对象：只决定报告里解析/输出哪些直方图，不改原始采样
+_HIST_OBJECTS = ("direct", "kswapd")
 # -A 聚合块：tgid = 0 (all) kind = direct reclaim  count = N
 _DR_AGG_RE = re.compile(
     r"^tgid = 0 \(all\) kind = direct(?: reclaim)?\s+count = (\d+)$")
@@ -160,11 +164,14 @@ def _fmt(v, nd: int = 3) -> str:
 
 
 def _finish_tasktime(raw: str,
-                     targets: Sequence[TasktimeTarget] = ()) -> str:
+                     targets: Sequence[TasktimeTarget] = (),
+                     hist_objects: Optional[Sequence[str]] = None) -> str:
     """把 tasktime 的原始 stdout 解析成报告（纯函数，不碰设备）。"""
     if not raw.strip():
         return ""
 
+    selected = tuple(o for o in (hist_objects or _HIST_OBJECTS)
+                     if o in _HIST_OBJECTS)
     name_by_pid = {t.pid: t.name for t in targets if t.pid is not None}
     pid_first: Dict[str, float] = {}
     pid_last: Dict[str, float] = {}
@@ -173,6 +180,8 @@ def _finish_tasktime(raw: str,
     rec_max: Dict[str, float] = {}
     # (nid, kind) -> [episodes, total_us, max_us]
     hist: Dict[Tuple[int, str], List[int]] = {}
+    # (nid, kind) -> {bucket_hi_us: count}
+    hist_buckets: Dict[Tuple[int, str], Dict[int, int]] = {}
 
     lines = raw.splitlines()
     for i, ln in enumerate(lines):
@@ -210,8 +219,24 @@ def _finish_tasktime(raw: str,
             slot[0] += episodes
             slot[1] += total_us
             slot[2] = max(slot[2], max_us)
+            # kswapd 的桶紧跟在 total 行后面；复用 direct reclaim 的
+            # bucket 正则和 _bucket_pct，不另写一套解析。
+            j = i + 2
+            while j < len(lines):
+                s = lines[j].strip()
+                bm = _DR_BUCKET_RE.match(s)
+                if bm:
+                    hi_us, n = int(bm.group(2)), int(bm.group(3))
+                    buckets = hist_buckets.setdefault((nid, kind), {})
+                    buckets[hi_us] = buckets.get(hi_us, 0) + n
+                    j += 1
+                    continue
+                if not s or s.startswith("usecs"):
+                    j += 1
+                    continue
+                break
 
-    dr_agg = _parse_dr_agg(lines)
+    dr_agg = _parse_dr_agg(lines) if "direct" in selected else None
     if not pid_first and not rec_first and not hist and not dr_agg:
         return ""
 
@@ -233,7 +258,7 @@ def _finish_tasktime(raw: str,
             out.append(f"{kind:8s} {count:>6} {total_ms:>10.3f} "
                        f"{avg_us:>10.3f} {rec_max.get(kind, 0.0):>10.3f}")
 
-    if dr_agg:
+    if dr_agg and "direct" in selected:
         ph = dr_agg["phases"]
         wall_s = ph["wall"]["total_us"] / 1e6
         run_s = ph["running"]["total_us"] / 1e6
@@ -262,19 +287,24 @@ def _finish_tasktime(raw: str,
                        f"sleep={sleep_s:.3f}s "
                        f"({sleep_s / wall_s * 100:.1f}%)]")
 
-    if hist:
+    if hist and "kswapd" in selected:
         out.append("")
         out.append("kswapd busy windows (sum over printed intervals)")
-        out.append("kind       nid   episodes   total_ms     avg_ms     max_ms")
+        out.append("kind       nid   episodes   total_ms     avg_ms     max_ms"
+                   "     p50_ms     p90_ms     p99_ms")
         order = {"wall": 0, "running": 1, "runnable": 2}
         for (nid, kind) in sorted(hist, key=lambda k: (k[0], order[k[1]])):
             episodes, total_us, max_us = hist[(nid, kind)]
             if episodes <= 0:
                 continue
             total_ms = total_us / 1000.0
+            buckets = hist_buckets.get((nid, kind), {})
             out.append(f"{kind:10s} {nid:>3d} {episodes:>10d} "
                        f"{total_ms:>10.3f} {total_ms / episodes:>10.3f} "
-                       f"{max_us / 1000.0:>10.3f}")
+                       f"{max_us / 1000.0:>10.3f} "
+                       f"{_fmt(_bucket_pct(buckets, 0.50)):>10s} "
+                       f"{_fmt(_bucket_pct(buckets, 0.90)):>10s} "
+                       f"{_fmt(_bucket_pct(buckets, 0.99)):>10s}")
     return "\n".join(out)
 
 
@@ -307,6 +337,12 @@ class TasktimeSampler(Sampler):
             "type": "boolean",
             "default": True,
             "description": "打印 kswapd wall/running/runnable 直方图（-H）",
+        },
+        "hist_objects": {
+            "type": "array",
+            "items": {"type": "string"},
+            "default": list(_HIST_OBJECTS),
+            "description": "要解析/输出的直方图对象：direct=系统 direct reclaim 聚合（-A），kswapd=per-node kswapd busy window（-H）；只影响报告，原始 stdout 不变",
         },
         "dr_agg": {
             "type": "boolean",
@@ -432,7 +468,9 @@ class TasktimeSampler(Sampler):
         """所有采样器停完后解析，不拉长采集窗口。"""
         if not self.targets and not bool(self.cfg.get("all_tgids", False)):
             return
-        report = _finish_tasktime(self._raw_text, self.targets)
+        objects = tuple(self.cfg.get("hist_objects") or _HIST_OBJECTS)
+        report = _finish_tasktime(self._raw_text, self.targets,
+                                  hist_objects=objects)
         if not report:
             print(f"[{self.sess.serial}] tasktime: no parsable output "
                   f"(raw={self.sess.out_dir / _DEV_NAME})", file=sys.stderr)

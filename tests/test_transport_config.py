@@ -57,6 +57,19 @@ def _errors(cfg) -> str:
     return ""
 
 
+class ContractShapeTest(unittest.TestCase):
+    def test_exactly_the_documented_primitives_are_abstract(self):
+        """写自己的传输必须实现的原语就这五个（docs/spec/transport.md §3）。其余（含特权按需的 ensure_privilege_if_possible）
+        是有默认实现的可选项。曾经因为一次文本替换，@abstractmethod 滑到了别的方法上，AdbTransport 因此无法实例化。"""
+        from exp_framework.transport import Transport
+        self.assertEqual(sorted(Transport.__abstractmethods__), ["ensure_privilege", "is_online", "pull", "push", "run"])
+
+    def test_every_builtin_transport_can_be_instantiated(self):
+        for name in ("adb", "ssh", "local"):
+            with self.subTest(name=name):
+                self.assertIsNotNone(transport.create_transport(name))
+
+
 class BindingTest(unittest.TestCase):
     def test_unbound_device_is_a_loud_error_that_says_what_to_do(self):
         with self.assertRaisesRegex(TransportError, r"设备 'X' 还没有绑定传输.*transport\.setup"):
@@ -179,7 +192,8 @@ class ValidationTest(unittest.TestCase):
 
     def test_describe_says_where_the_transport_came_from_and_the_defaults(self):
         lines = modes.describe(_cfg("pixel"))
-        self.assertTrue(any(l.startswith("传输: adb（平台 pixel 默认）") and "默认: {adb_bin='adb'}" in l
+        self.assertTrue(any(l.startswith("传输: adb（平台 pixel 默认）") and "adb_bin='adb'" in l
+                            and "su_bin='su'" in l
                             and "设备侧暂存目录: /data/local/tmp" in l for l in lines), lines)
         self.assertTrue(any(l.startswith("目标系统: android（平台 pixel 声明") for l in lines), lines)
         lines = modes.describe(_cfg("tmp_linux_host", {"name": "ssh", "port": 2200}))
@@ -225,8 +239,10 @@ class TargetOsTest(unittest.TestCase):
             self.assertEqual(REGISTRY[name].requires_os, ("android",), name)
         for name in ("idle", "prepare_only"):
             self.assertIsNone(REGISTRY[name].requires_os, name)
-        for p in ("pixel", "cvd"):
-            self.assertEqual((PLATFORM_REGISTRY[p].transports, PLATFORM_REGISTRY[p].target_os), (("adb",), "android"))
+        self.assertEqual((PLATFORM_REGISTRY["pixel"].transports, PLATFORM_REGISTRY["pixel"].target_os),
+                         (("adb",), "android"))
+        self.assertEqual((PLATFORM_REGISTRY["linux"].transports, PLATFORM_REGISTRY["linux"].target_os),
+                         (("ssh", "local"), "linux"))
 
 
 class PluginTransportTest(unittest.TestCase):
@@ -347,53 +363,29 @@ class PluginTransportTest(unittest.TestCase):
         self.assertIn("params: loud, prefix", out.getvalue())
 
 
-class PlatformHookTest(unittest.TestCase):
+class SysctlApplyTest(unittest.TestCase):
     NODES = [{"param": "zram_disksize", "path": "/sys/block/zram0/disksize", "expected": "1"},
              {"param": "thp", "path": "/sys/kernel/mm/transparent_hugepage/enabled", "expected": "[always]"}]
 
-    def test_sysctl_apply_hands_the_applied_nodes_to_the_platform(self):
-        from exp_framework.utils import sysctl_util
-        plat = mock.Mock()
-        with mock.patch("exp_framework.utils.sysctl_util.verify", return_value=[{"ok": True}]) as ver:
-            res = sysctl_util.apply({"sysctl_nodes": self.NODES, "exp_ctx": {"serial": "S"}}, plat)
-        self.assertEqual(res, [{"ok": True}])
-        ver.assert_called_once()
-        plat.after_nodes_applied.assert_called_once_with(self.NODES)
-
-    def test_without_a_platform_apply_is_just_verify(self):
+    def test_apply_is_just_verify(self):
         from exp_framework.utils import sysctl_util
         with mock.patch("exp_framework.utils.sysctl_util.verify", return_value=[]) as ver:
             self.assertEqual(sysctl_util.apply({"sysctl_nodes": self.NODES}), [])
         ver.assert_called_once()
 
-    def test_core_no_longer_imports_the_android_zram_helper(self):
-        import inspect
-        from exp_framework.utils import sysctl_util
-        self.assertNotIn("android_device", inspect.getsource(sysctl_util))
-        self.assertNotIn("ensure_zram", inspect.getsource(sysctl_util))
-
-    def test_android_platforms_ensure_zram_only_when_a_zram_node_was_applied(self):
-        import threading
-        for name in ("pixel", "cvd"):
-            with self.subTest(platform=name), mock.patch("exp_framework.utils.android_device.ensure_zram") as ez:
-                plat = PLATFORM_REGISTRY[name]({}, {}, "S", Path("/tmp/x"), threading.Event()) if name == "pixel" else \
-                    PLATFORM_REGISTRY[name]({"home": "/h", "run_dir": "/r"}, {}, "S", Path("/tmp/x"), threading.Event())
-                plat.after_nodes_applied(self.NODES[1:])
-                ez.assert_not_called()
-                plat.after_nodes_applied(self.NODES)
-                ez.assert_called_once_with("S")
-
-    def test_a_platform_that_does_nothing_special_gets_the_noop_default(self):
-        import threading
-        plat = PLATFORM_REGISTRY["tmp_linux_host"]({}, {}, "S", Path("/tmp/x"), threading.Event())
-        self.assertIsNone(plat.after_nodes_applied(self.NODES))
-
-    def test_runner_passes_its_platform_to_the_sysctl_step(self):
+    def test_runner_returns_the_readback_for_the_manifest(self):
         from exp_framework.experiment import runner
-        plat = object()
         with mock.patch.object(runner, "sysctl_apply", return_value=[{"param": "x", "ok": True}]) as ap:
-            runner._apply_sysctl_verify("S", {"sysctl_nodes": self.NODES}, plat)
-        ap.assert_called_once_with({"sysctl_nodes": self.NODES}, plat)
+            fields = runner._apply_sysctl_verify("S", {"sysctl_nodes": self.NODES})
+        ap.assert_called_once_with({"sysctl_nodes": self.NODES})
+        self.assertEqual(fields, {"sysctl_nodes": [{"param": "x", "ok": True}]},
+                         "回读结果要交给 runner 写进 run_manifest")
+
+    def test_run_manifest_carries_the_experiment_name(self):
+        from exp_framework.experiment.config import new_run_manifest
+        self.assertEqual(new_run_manifest("S", {"name": "baidumap 4k 冷启动 10轮", "config": {}})["name"],
+                         "baidumap 4k 冷启动 10轮")
+        self.assertNotIn("name", new_run_manifest("S", {"config": {}}))
 
 
 class ScratchDirTest(unittest.TestCase):

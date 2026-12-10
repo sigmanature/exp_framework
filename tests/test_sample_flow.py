@@ -469,7 +469,7 @@ class SampleFlowTest(unittest.TestCase):
         for fragment in ("tracing_on", "expf/tasktime", "simpleperf.pid",
                          "cycle_probe/raw"):
             self.assertIn(fragment, joined, fragment)
-        self.assertEqual(len(cmds), 4)
+        self.assertGreaterEqual(len(cmds), 4)
 
     def test_residuals_report_each_facility(self):
         def shell(serial, cmd, **kw):

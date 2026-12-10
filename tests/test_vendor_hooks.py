@@ -237,18 +237,6 @@ class ValidationTest(unittest.TestCase):
         self.assertIn("description 必须是字符串", _err(_cfg({"m": {"description": 1}})))
         self.assertIn("patch 必须是字符串", _err(_cfg({"m": {"patch": ["a"]}})))
 
-    def test_cannot_also_be_set_through_sysctl_nodes(self):
-        nodes = [{"param": "refill", "path": "/sys/module/vendor_hook_b/parameters/refill_cpus", "expected": "0-3"}]
-        err = _err(_cfg({"vendor_hook_b": {"params": {"refill_cpus": "0-3"}}}, sysctl_nodes=nodes))
-        self.assertIn("config.vendor_hooks 与 sysctl_nodes 冲突", err)
-        self.assertIn("vendor_hooks.vendor_hook_b.params.refill_cpus", err)
-        # 另一个模块的参数节点、普通 sysctl 节点不受影响
-        ok_nodes = [{"param": "x", "path": "/sys/module/other/parameters/p", "expected": "1"},
-                    {"param": "swappiness", "path": "/proc/sys/vm/swappiness", "expected": "60"}]
-        self.assertEqual(_err(_cfg({"vendor_hook_b": {}}, sysctl_nodes=ok_nodes)), "")
-        # 没配 vendor_hooks 时，老模板继续用 sysctl_nodes 写模块参数
-        self.assertEqual(_err(_cfg(sysctl_nodes=nodes)), "")
-
     def test_top_level_key_is_known(self):
         self.assertNotIn("未知键 'vendor_hooks'", _err(_cfg({"m": {}})))
 
@@ -558,7 +546,7 @@ class UiRoundTripTest(unittest.TestCase):
         win = _make_window(self)
         hooks = {"vendor_hook_b": {"state": "loaded", "params": {"refill_cpus": "0-3"}, "description": "回收线程绑核"},
                  "vendor_hook_c": {"state": "unloaded"}}
-        tpl = json.loads((ROOT / "config" / "default_memstress_manifest.json").read_text(encoding="utf-8"))
+        tpl = json.loads((ROOT / "tests" / "fixtures" / "configs" / "default_memstress_manifest.json").read_text(encoding="utf-8"))
         tpl["config"]["vendor_hooks"] = hooks
         d = Path(tempfile.mkdtemp(prefix="expf_vhui_"))
         self.addCleanup(shutil.rmtree, d, True)

@@ -4,7 +4,6 @@
   - 有“动作”：加载 / 卸载一个模块（`insmod` / `rmmod`），不是往节点写个值；
   - 模块加载之后才会出现 `/sys/module/<模块>/parameters/*`，所以它必须排在 sysctl_nodes 之前；
   - 验证方式不同：看 `/proc/modules` 里它在不在，再回读它的参数。
-本模块是 config.vendor_hooks 的唯一所有者。
 
 框架的一贯做法：只设置并回读，**不还原**（靠重启复位）。卸载更是如此——设备上的 .ko 文件也不一定还在。
 
@@ -30,12 +29,12 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from exp_framework import transport
+from exp_framework.experiment import schema
+from exp_framework.utils.values import as_text, same_value
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 STATES = ("loaded", "unloaded")
-ITEM_KEYS = ("state", "params", "ko", "description", "patch")
-_TRUE = ("1", "y", "yes", "true", "on")
-_FALSE = ("0", "n", "no", "false", "off")
+ITEM_KEYS = schema.field_names("vendor_hooks")
 
 
 class VendorHookError(RuntimeError):
@@ -74,19 +73,8 @@ def parse_proc_modules(text: str) -> Dict[str, ModuleInfo]:
 
 # ---------------------------------------------------------------- 配置读取
 
-def _text(value: Any) -> str:
-    """配置值 → 写给内核的字符串；布尔写成 1/0。"""
-    if isinstance(value, bool):
-        return "1" if value else "0"
-    return str(value).strip()
-
-
-def _match(actual: str, expected: str) -> bool:
-    """回读值与期望值是否一致。内核 bool 参数读回 Y/N，所以 1/0/true/false 与 Y/N 互认。"""
-    if actual == expected:
-        return True
-    a, e = actual.strip().lower(), expected.strip().lower()
-    return (a in _TRUE and e in _TRUE) or (a in _FALSE and e in _FALSE)
+_text = as_text
+_match = same_value
 
 
 def _check_name(kind: str, name: str) -> str:

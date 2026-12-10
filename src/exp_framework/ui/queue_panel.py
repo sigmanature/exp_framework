@@ -7,7 +7,7 @@
   显式保留：设备行以 (platform, device) 为键，run 行以 exp_id 为键。
   用户显式展开/收起优先；未操作过的设备默认"有活跃项则展开"。
 - 行身份以结构化 dict 传出（platform/device/exp_id 分字段），不用冒号
-  拼串——cvd 设备名形如 127.0.0.1:16533，本身含冒号。
+  拼串——adb 代理设备名形如 127.0.0.1:16533，本身含冒号。
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QHeaderView, QLabel,
                                QPushButton, QTreeWidget, QTreeWidgetItem,
                                QTreeWidgetItemIterator, QVBoxLayout, QWidget)
 
+from exp_framework.ui import palette
 from exp_framework.utils.exp_lock import CURSOR_FILE, exp_lock_list, is_delayed
 
 _HEARTBEAT_STALE_S = 120
@@ -36,13 +37,12 @@ _REASON_TEXT = {
     "crash": "异常", "signal": "信号停止", "cleanup_failed": "清理失败",
     "sched_failed": "调度失败",
 }
-_STATE_COLOR = {
-    "running": QColor(30, 130, 76), "queued": QColor(60, 90, 153),
-    "done": QColor(120, 120, 120), "stopped": QColor(120, 120, 120),
-    "failed": QColor(190, 50, 40), "cleanup_failed": QColor(190, 50, 40),
-}
-_RED = QBrush(QColor(190, 50, 40))
-_GRAY = QBrush(QColor(120, 120, 120))
+# 颜色统一读 ui/palette.py（成败配色的唯一来源，审计面板读同一张）。只列出原来就上色的几个状态：
+# 不认识的状态保持默认前景，不要突然变灰（palette.tone_of_state 对未知状态返回 muted，这里不用它）。
+_STATE_COLOR = {s: QColor(palette.fg(palette.STATE_TONE[s]))
+                for s in ("running", "queued", "done", "stopped", "failed", "cleanup_failed")}
+_RED = QBrush(QColor(palette.fg("bad")))
+_GRAY = QBrush(QColor(palette.fg("muted")))
 
 _COLS = ["设备 / 实验", "状态", "原因", "进展 · 心跳", "会话 / 工具", "实验目录"]
 _ROLE = Qt.UserRole
@@ -222,7 +222,7 @@ class QueuePanel(QWidget):
             elif queued:
                 summary, color = "排队中", _STATE_COLOR["queued"]
             else:
-                summary, color = "空闲", QColor(120, 120, 120)
+                summary, color = "空闲", QColor(palette.fg("muted"))
             detail = (f"运行 {len(running)} · 排队 {len(queued)} · "
                       f"历史 {len(runs) - len(running) - len(queued)}")
             dev = QTreeWidgetItem([f"{platform} : {device}", summary, "",

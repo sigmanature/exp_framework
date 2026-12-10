@@ -2,6 +2,7 @@
   "$schema": "../manifest.schema.json",
   "schema": 1,
   "description": "/proc/buddyinfo 周期采样（各 zone 各阶空闲块数）",
+  "requires_root": false,
   "light": true,
   "source": {
     "read": "/proc/buddyinfo",

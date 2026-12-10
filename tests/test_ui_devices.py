@@ -26,6 +26,41 @@ except Exception:                                        # pragma: no cover
 
 from exp_framework.ui import device_logic as dl  # noqa: E402
 
+from exp_framework.experiment.platform import (Cap, PLATFORM_REGISTRY,  # noqa: E402
+                                               Platform)
+from exp_framework.platform.linux import LinuxHost  # noqa: E402
+from exp_framework.platform.pixel import Pixel  # noqa: E402
+
+
+class LabBox(Platform):
+    """测试用“本机 adb 代理”平台：无 product 时靠 Cap.ADB_LOOPBACK 兜底。"""
+    transports = ("adb",)
+    device_products = ("labbox", "aosp_labbox")
+    capabilities = {Cap.ADB_LOOPBACK}
+
+
+class PhoneX(Platform):
+    transports = ("adb",)
+    device_products = ("phonex",)
+
+
+class Tabletx(Platform):
+    transports = ("adb",)
+
+
+def _registry():
+    return mock.patch.dict(PLATFORM_REGISTRY,
+                           {"pixel": Pixel, "linux": LinuxHost,
+                            "labbox": LabBox, "phonex": PhoneX, "tabletx": Tabletx},
+                           clear=True)
+
+
+class FakeRegistryCase(unittest.TestCase):
+    def setUp(self):
+        self._reg = _registry()
+        self._reg.start()
+        self.addCleanup(self._reg.stop)
+
 
 def _run(state="done", submitted="2026-10-20T01:00:00+00:00",
          finished="2026-10-20T02:00:00+00:00", config_path=""):
@@ -38,7 +73,7 @@ def cursor_fixture():
         "pixel:S1": {"platform": "pixel", "device": "S1", "runs": [
             _run("done", "2026-10-20T01:00:00+00:00", "2026-10-20T02:00:00+00:00"),
             _run("failed", "2026-10-21T01:00:00+00:00", "2026-10-21T02:00:00+00:00")]},
-        "cvd:127.0.0.1:16533": {"platform": "cvd",
+        "labbox:127.0.0.1:16533": {"platform": "labbox",
                                       "device": "127.0.0.1:16533",
                                       "runs": [_run("done", "2026-09-25T01:00:00+00:00")]},
         "linux:u@h": {"platform": "linux", "device": "u@h", "runs": [
@@ -115,24 +150,24 @@ class CollectTest(unittest.TestCase):
         self.assertTrue(any("坏文件" in w for w in warnings), warnings)
 
 
-class PlatformHintTest(unittest.TestCase):
+class PlatformHintTest(FakeRegistryCase):
     def test_product_maps_to_the_platforms_own_declaration(self):
         self.assertEqual(dl.platform_hint("SER", "adb", product="oriole"), ("pixel", "product"))
-        self.assertEqual(dl.platform_hint("SER", "adb", product="cvd"),
-                         ("cvd", "product"))
-        self.assertEqual(dl.platform_hint("SER", "adb", product="aosp_cf_x86_64_phone"),
-                         ("cvd", "product"))
+        self.assertEqual(dl.platform_hint("SER", "adb", product="labbox"),
+                         ("labbox", "product"))
+        self.assertEqual(dl.platform_hint("SER", "adb", product="aosp_labbox"),
+                         ("labbox", "product"))
 
     def test_declared_xiaomi_product_maps_to_its_platform(self):
-        self.assertEqual(dl.platform_hint("d9d5f9e1", "adb", product="private_device"),
-                         ("private_device", "product"))
+        self.assertEqual(dl.platform_hint("SERIAL_PLACEHOLDER", "adb", product="phonex"),
+                         ("phonex", "product"))
 
     def test_undeclared_xiaomi_product_is_unknown(self):
-        self.assertEqual(dl.platform_hint("403f5533", "adb", product="unknown_board"),
+        self.assertEqual(dl.platform_hint("SERIAL_PLACEHOLDER", "adb", product="unknown_board"),
                          ("", "product"))
 
     def test_without_product_only_loopback_or_history_can_decide(self):
-        self.assertEqual(dl.platform_hint("127.0.0.1:16533", "adb"), ("cvd", "loopback"))
+        self.assertEqual(dl.platform_hint("127.0.0.1:16533", "adb"), ("labbox", "loopback"))
         self.assertEqual(dl.platform_hint("SER", "adb", ("pixel",)), ("pixel", "history"))
         self.assertEqual(dl.platform_hint("SER", "adb"), ("", ""))
 
@@ -143,21 +178,21 @@ class PlatformHintTest(unittest.TestCase):
     def test_choices_filter_by_platform_but_keep_unknown_devices(self):
         records = [dl.DeviceRecord("P", ("pixel",), ("adb",), 1)]
         live = [{"serial": "P2", "product": "oriole"},
-                {"serial": "C", "product": "cvd"},
+                {"serial": "C", "product": "labbox"},
                 {"serial": "X", "product": "unknown_board"}]
         pixel = dl.choices(records, "adb", live=live, platform="pixel")
         self.assertEqual([c.serial for c in pixel], ["P2", "X", "P"],
-                         "pixel 设备保留，cvd 排除，小米未知保留")
-        cuttle = dl.choices(records, "adb", live=live, platform="cvd")
+                         "pixel 设备保留，labbox 排除，小米未知保留")
+        cuttle = dl.choices(records, "adb", live=live, platform="labbox")
         self.assertEqual([c.serial for c in cuttle], ["C", "X"])
         xiaomi = next(c for c in pixel if c.serial == "X")
         self.assertEqual((xiaomi.platform_hint, xiaomi.product), ("", "unknown_board"))
 
     def test_offline_history_is_still_filtered_by_its_recorded_platform(self):
         records = [dl.DeviceRecord("P", ("pixel",), ("adb",), 1),
-                   dl.DeviceRecord("C", ("cvd",), ("adb",), 1)]
+                   dl.DeviceRecord("C", ("labbox",), ("adb",), 1)]
         self.assertEqual([c.serial for c in dl.choices(records, "adb", platform="pixel")], ["P"])
-        self.assertEqual([c.serial for c in dl.choices(records, "adb", platform="cvd")], ["C"])
+        self.assertEqual([c.serial for c in dl.choices(records, "adb", platform="labbox")], ["C"])
 
 
 class TransportOfSpecTest(unittest.TestCase):
@@ -233,12 +268,13 @@ class DeviceComboTest(unittest.TestCase):
 
 
 @unittest.skipUnless(HAVE_QT, "未安装 PySide6")
-class MainWindowDeviceTest(unittest.TestCase):
+class MainWindowDeviceTest(FakeRegistryCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        super().setUp()
         from test_ui_export import _make_window
         self.win = _make_window(self)
 
@@ -281,14 +317,14 @@ class MainWindowDeviceTest(unittest.TestCase):
 
     def test_platform_change_replaces_a_known_mismatched_device_and_keeps_unknown(self):
         live = [{"serial": "P1", "product": "oriole", "model": "Pixel_6"},
-                {"serial": "C1", "product": "cvd", "model": "Cuttlefish"},
-                {"serial": "X1", "product": "unknown_board", "model": "PRIVATE_MODEL"}]
+                {"serial": "C1", "product": "labbox", "model": "LabBox"},
+                {"serial": "X1", "product": "unknown_board", "model": "Unknown_Model"}]
         self.win._on_devices(live, "", False)
         self.assertEqual(self.win.serial_combo.currentText(), "P1")
-        self.win.platform_combo.setCurrentText("cvd")
+        self.win.platform_combo.setCurrentText("labbox")
         self.app.processEvents()
         self.assertEqual(self.win.serial_combo.currentText(), "C1",
-                         "cvd 平台不能留着 Pixel 序列号")
+                         "labbox 平台不能留着 Pixel 序列号")
         self.assertEqual([self.win.serial_combo.itemText(i)
                           for i in range(self.win.serial_combo.count())], ["C1", "X1"],
                          "小米 product 判不了，保留给用户")
@@ -296,13 +332,13 @@ class MainWindowDeviceTest(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(self.win.serial_combo.currentText(), "P1")
 
-    def test_committing_a_cvd_address_switches_the_platform(self):
+    def test_committing_a_labbox_address_switches_the_platform(self):
         self.assertEqual(self.win.platform_combo.currentText(), "pixel")
         self.win._on_device_committed("127.0.0.1:16533")
-        self.assertEqual(self.win.platform_combo.currentText(), "cvd")
+        self.assertEqual(self.win.platform_combo.currentText(), "labbox")
 
     def test_committing_a_xiaomi_device_does_not_guess_and_says_so(self):
-        self.win._on_devices([{"serial": "X1", "product": "unknown_board", "model": "PRIVATE_MODEL"}], "", False)
+        self.win._on_devices([{"serial": "X1", "product": "unknown_board", "model": "Unknown_Model"}], "", False)
         self.win._on_device_committed("X1")
         self.assertEqual(self.win.platform_combo.currentText(), "pixel")
         self.assertIn("无法从设备信息判断平台", self.win.statusBar().currentMessage())
@@ -310,17 +346,17 @@ class MainWindowDeviceTest(unittest.TestCase):
     def test_device_platform_hint_uses_live_product_and_leaves_unknown_empty(self):
         self.win._on_devices([
             {"serial": "P", "product": "oriole"},
-            {"serial": "C", "product": "cvd"},
+            {"serial": "C", "product": "labbox"},
             {"serial": "X", "product": "unknown_board"}], "", False)
         self.assertEqual(self.win._device_platform_hint("P"), "pixel")
-        self.assertEqual(self.win._device_platform_hint("C"), "cvd")
+        self.assertEqual(self.win._device_platform_hint("C"), "labbox")
         self.assertEqual(self.win._device_platform_hint("X"), "")
 
     def test_a_variant_plugin_sharing_the_product_still_switches_to_the_base_platform(self):
         """装了继承 pixel 的刷机插件（pixel_boot_image 也声明 oriole）时，选 Pixel 仍要切到 pixel。
 
-        用户实际遇到的形态：设备下拉是本机 Pixel 6，平台却停在 private_device，状态栏说
-        “无法从设备信息判断平台（…），保留 private_device，请自行确认”。"""
+        用户实际遇到的形态：设备下拉是本机 Pixel 6，平台却停在 tabletx，状态栏说
+        “无法从设备信息判断平台（…），保留 tabletx，请自行确认”。"""
         from exp_framework.experiment.platform import PLATFORM_REGISTRY
         from exp_framework.platform.pixel import Pixel
 
@@ -331,7 +367,7 @@ class MainWindowDeviceTest(unittest.TestCase):
                                                     pixel_variant=PixelVariant)):
             self.win._on_devices([{"serial": "SERIAL_PLACEHOLDER", "product": "oriole",
                                    "model": "Pixel_6"}], "", False)
-            self.win.platform_combo.setCurrentText("private_device")
+            self.win.platform_combo.setCurrentText("tabletx")
             self.win.serial_combo.setCurrentText("SERIAL_PLACEHOLDER")
             self.win._on_device_committed("SERIAL_PLACEHOLDER")
         self.assertEqual(self.win.platform_combo.currentText(), "pixel")

@@ -16,10 +16,16 @@ from typing import Any, Dict, Optional
 
 
 class Declared:
+    # 一句话说明这个插件是干什么的（`expf explain` 目录、UI 提示读它）；没写则取类文档字符串第一行
+    description: str = ""
     params: Optional[Dict[str, Any]] = None
     outputs: Optional[Dict[str, str]] = None
     # 采样器/后端需要的目标系统（如 ("android",)）；None = 不限。与平台的 target_os 不匹配，校验阶段就报错
     requires_os: Optional[tuple] = None
+    # 在设备 / 目标机上运行时是否需要 root（读 root-only 的节点、写内核开关、起特权进程…）。**默认需要**：
+    # 宁可让用户多配一次免密 sudo，也不要实验跑到一半才发现读不了。确认普通用户就能读的才显式写 False。
+    # local / ssh 传输在拿不到 root 时据此决定能不能继续（见 docs/spec/transport.md「特权按需」）；adb 恒要求。
+    requires_root: bool = True
     _params_norm: Optional[Dict[str, Dict[str, Any]]] = None      # 注册时由 _declare 填充
     _outputs_norm: Optional[Dict[str, str]] = None
 

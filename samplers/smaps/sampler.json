@@ -1,0 +1,24 @@
+{
+  "$schema": "../manifest.schema.json",
+  "schema": 1,
+  "description": "按固定间隔 dump 目标进程 /proc/<pid>/smaps（VMA 级），用于追踪冷启动/常驻阶段内存增长来源。可独立运行，也可作为 expf 采样器与任意后端同轮并行。",
+  "runs_on": "device",
+  "entry": "smaps_dump.sh",
+  "params": {
+    "pkg": {
+      "type": "string",
+      "default": "com.ss.android.ugc.aweme.lite",
+      "description": "目标应用包名（取 pidof 的第一个 pid）"
+    },
+    "interval_ms": {
+      "type": "integer",
+      "default": 1000,
+      "description": "两次 smaps dump 的间隔（毫秒）"
+    },
+    "max_files": {
+      "type": "integer",
+      "default": 30,
+      "description": "最多 dump 多少个快照（到数或收到 INT 就退出）"
+    }
+  }
+}

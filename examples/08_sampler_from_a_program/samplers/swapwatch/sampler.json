@@ -1,0 +1,9 @@
+{
+  "$schema": "../manifest.schema.json",
+  "description": "记录 swap in/out 计数（每隔 interval_s 秒一行，追加到 swap.txt）",
+  "runs_on": "host",
+  "requires_root": false,
+  "params": {
+    "interval_s": {"type": "integer", "default": 2, "description": "采样间隔（秒）"}
+  }
+}

@@ -17,7 +17,7 @@ backends/<名>/backend.json      # 后端包
 - 用户的 config 里**只写名字和参数值**，不写包的内部细节。
 - 搜索顺序（**跨目录同名是错误：两个包都不加载**并各自报“重名”，不会静默覆盖）：
   1. 仓库内置：`<repo>/samplers/`、`<repo>/backends/`
-  2. 用户目录：`~/.config/expf/samplers/`、`~/.config/expf/backends/`
+  2. 用户目录：`$XDG_CONFIG_HOME/expf/samplers/`、`$XDG_CONFIG_HOME/expf/backends/`
   3. 环境变量 `EXPF_PLUGIN_DIRS`（`:` 分隔；其下按 `samplers/`、`backends/` 分子目录）
 - 与**内置 Python 采样器/后端同名**的包是错误（报“重名”），不会覆盖内置。
 
@@ -314,7 +314,7 @@ expf sample my_config.json --serial <设备> --duration 60
 
 ## 10. 平台的设置（`config.platform`）
 
-平台（`pixel`、`cvd`、`linux`，以及你自己加的）和采样器、后端是**同一套契约**：config 里只写名字和参数值，
+平台（`pixel`、`linux`，以及你自己加的）和采样器、后端是**同一套契约**：config 里只写名字和参数值，
 参数由插件**自己声明**。区别只是平台的名字写在 `config.exp_ctx.platform`（它同时是队列的分片键），
 它的设置写在 `config.platform`（扁平对象，没有 `name`/`config` 包装）。
 
@@ -331,6 +331,10 @@ class MyBoard(Platform):
     }
 ```
 
+注册写 `@register_platform` 时，key 默认由类名派生（`MyBoard` → `my_board`）；公开/稳定平台可以显式写死。
+平台还可以声明 `capabilities`（如 `Cap.SELF_BOOT`、`Cap.ADB_LOOPBACK`）和 `default_for`（如 linux 的 `("ssh", "local")`）：
+runner / scheduler / UI 只查这些能力，不在通用代码里写平台名。
+
 声明了就严格校验（`expf validate` / 入队前）：未知键（带“是不是 xxx？”）、类型、枚举、缺必填项都会报错——
 此前 `config.platform` 是自由对象，`{"cooldwon": true}` 这样拼错的开关会被静默忽略。默认值由框架在构造平台时
 补进 `self.cfg`，平台代码读 `self.cfg["boot_timeout_s"]` 即可，不必到处重复写默认值。没有声明（`params` 为 `None`）的
@@ -342,7 +346,6 @@ class MyBoard(Platform):
 |---|---|
 | `pixel` | `cooldown`、`lock_freq`（冷却/锁频开关）；`vendor_boot_dist_dir`、`vendor_boot_dir`（boot_params 不匹配、需要重打包刷机时用） |
 | `linux` | 没有设置（`config.platform` 里写任何键都会被报错）；见 [transport.md §8](transport.md) |
-| `cvd` | 34 项（实例号/端口/内存/镜像覆盖/userdata/zram/装包…），完整列表与默认值见 `platform/cvd/params.py`，`expf validate` 会按它校验 |
 
 **边界**：只有这个平台自己才懂的设置（比如 Pixel 的 `vendor_boot_dist_dir`）写在 `config.platform`，**不要**放进通用的
-`exp_ctx`（`exp_ctx` 只允许 `exp_name`、`platform`、`serial`）。旧模板用 `python3 scripts/clean_templates.py <路径> --write` 规整。
+`exp_ctx`（`exp_ctx` 只允许 `exp_name`、`platform`、`serial`）。

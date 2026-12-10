@@ -1,0 +1,44 @@
+{
+  "config_version": 2,
+  "name": "madvise 微基准 · 4k（THP16K=never，zram bypass=1）",
+  "config": {
+    "exp_ctx": {
+      "exp_name": "madvise_4k",
+      "platform": "pixel",
+      "serial": "YOUR_SERIAL"
+    },
+    "sysctl_nodes": [
+      {
+        "param": "mthp_16k",
+        "path": "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled",
+        "expected": "[never]",
+        "description": "16K 大页开关：4k 模式关，16k 模式开"
+      }
+    ],
+    "backend": {
+      "name": "madvise_pagout",
+      "config": {
+        "mode": "4k",
+        "group": "4k",
+        "bench_rounds": 10,
+        "pattern": "period2k",
+        "size_mb": 100
+      }
+    },
+    "platform": {
+      "cooldown": false,
+      "lock_freq": false
+    },
+    "zram": {
+      "device": "zram0",
+      "disksize": 8589934592,
+      "comp_algorithm": "lzo-rle",
+      "multi_pages_bypass": 1,
+      "swap_priority": 100,
+      "reset": "always"
+    }
+  },
+  "sample_config": {
+    "enabled": false
+  }
+}

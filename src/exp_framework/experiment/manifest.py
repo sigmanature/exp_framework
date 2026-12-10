@@ -394,7 +394,8 @@ def default_roots(kind: str) -> List[Path]:
     单文件 Python 插件（*.py，见 pyplugins.py）共用这批目录；平台只有 Python 插件一种形态。"""
     sub = {"sampler": "samplers", "backend": "backends", "platform": "platforms",
            "transport": "transports"}[kind]
-    roots = [_repo_root() / sub, Path.home() / ".config" / "expf" / sub]
+    from exp_framework.utils import xdg
+    roots = [_repo_root() / sub, xdg.config_home() / sub]
     for extra in filter(None, os.environ.get("EXPF_PLUGIN_DIRS", "").split(os.pathsep)):
         roots.append(Path(extra) / sub)
     return roots
@@ -633,6 +634,8 @@ def json_schema(kind: str) -> Dict[str, Any]:
             {"$ref": "#/definitions/source"},
             {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/source"}},
         ]}
+        props["assets"] = {"type": "array", "minItems": 1,
+                           "items": {"type": "string", "minLength": 1}}
         root["not"] = {"required": ["entry", "source"]}
     else:
         props["prepare"] = {"type": "string", "minLength": 1}

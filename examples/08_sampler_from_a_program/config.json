@@ -1,0 +1,29 @@
+{
+  "config_version": 2,
+  "name": "把外部程序包成采样器：swapwatch",
+  "config": {
+    "exp_ctx": {
+      "exp_name": "swapwatch_demo",
+      "platform": "linux",
+      "serial": "local"
+    },
+    "transport": {
+      "name": "local"
+    },
+    "platform": {
+      "cpu_governor": "",
+      "no_turbo": ""
+    },
+    "backend": {
+      "name": "idle",
+      "config": {
+        "duration_s": 6
+      }
+    }
+  },
+  "sample_config": {
+    "swapwatch": {
+      "interval_s": 2
+    }
+  }
+}

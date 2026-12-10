@@ -199,10 +199,9 @@ class WindowTest(unittest.TestCase):
 
     def test_the_first_template_loaded_decides_the_platform_and_so_the_transport(self):
         """以前平台下拉启动时就显示 pixel，而“用户有没有改过”要和上一个模板的默认比较——第一个模板前没有可比的值，
-        所以打开 cvd / linux 模板仍停在 pixel（导出时工具栏又覆盖了模板的 exp_ctx.platform）。"""
+        所以打开 linux 模板仍停在 pixel（导出时工具栏又覆盖了模板的 exp_ctx.platform）。"""
         from test_ui_export import _make_window
-        for tpl, platform, tname, hint in (("linux_host_sample.json", "linux", "ssh", "user@host"),
-                                            ("cvd_prepare_only.json", "cvd", "adb", "ip:端口")):
+        for tpl, platform, tname, hint in (("linux_host_sample.json", "linux", "ssh", "user@host"),):
             with self.subTest(template=tpl):
                 win = _make_window(self)
                 win.template_panel.select_name(tpl)
@@ -215,18 +214,18 @@ class WindowTest(unittest.TestCase):
     def test_a_platform_the_user_picked_before_loading_any_template_is_kept(self):
         from test_ui_export import _make_window
         win = _make_window(self)
-        win.platform_combo.setCurrentText("cvd")
-        win.template_panel.select_name("linux_host_sample.json")
+        win.platform_combo.setCurrentText("linux")
+        win.template_panel.select_name("baseline_4k_nokcompressd.json")
         self.app.processEvents()
-        self.assertEqual(win.platform_combo.currentText(), "cvd", "用户亲手选的不被模板覆盖")
+        self.assertEqual(win.platform_combo.currentText(), "linux", "用户亲手选的不被模板覆盖")
 
     def test_loading_a_second_template_still_follows_it_while_the_user_has_not_touched_the_platform(self):
         from test_ui_export import _make_window
         win = _make_window(self)
         win.template_panel.select_name("linux_host_sample.json")
-        win.template_panel.select_name("cvd_prepare_only.json")
+        win.template_panel.select_name("baseline_4k_nokcompressd.json")
         self.app.processEvents()
-        self.assertEqual(win.platform_combo.currentText(), "cvd")
+        self.assertEqual(win.platform_combo.currentText(), "pixel")
 
     # ---------------- 点卡片 ----------------
 
@@ -287,7 +286,7 @@ class WindowTest(unittest.TestCase):
     # ---------------- 模板读写 ----------------
 
     def write_template(self, transport_block):
-        tpl = json.loads((ROOT / "config" / "default_memstress_manifest.json").read_text(encoding="utf-8"))
+        tpl = json.loads((ROOT / "tests" / "fixtures" / "configs" / "default_memstress_manifest.json").read_text(encoding="utf-8"))
         tpl["config"]["exp_ctx"]["platform"] = "linux"
         tpl["config"]["backend"] = {"name": "idle", "config": {}}
         tpl["sample_config"] = {}
@@ -325,7 +324,7 @@ class WindowTest(unittest.TestCase):
     def test_reloading_a_template_without_transport_goes_back_to_following_the_platform(self):
         self.win._on_transport_chosen("ssh")
         self.win.template_panel.select_name("default_memstress_manifest.json")
-        self.win._load_template(str(ROOT / "config" / "default_memstress_manifest.json"))
+        self.win._load_template(str(ROOT / "tests" / "fixtures" / "configs" / "default_memstress_manifest.json"))
         # 用户改过的平台不会被新模板覆盖（既有规则），所以平台仍是点 SSH 时换成的那个；传输则回到“跟着平台默认走”
         self.assertEqual(self.win.platform_combo.currentText(), "linux")
         self.assertEqual((self.win._transport_name, self.win._transport_explicit), ("ssh", False))
@@ -340,7 +339,7 @@ class WindowTest(unittest.TestCase):
         self.addCleanup(dlg.close)
         editors = {k: e for k, (f, e) in dlg._editors.items()}
         self.assertEqual(set(editors), {"port", "identity_file", "password_file", "connect_timeout_s", "control_persist_s",
-                                        "ssh_bin", "scp_bin"})
+                                        "ssh_bin", "scp_bin", "scratch_dir"})
         self.assertIsInstance(editors["port"], QSpinBox)
         self.assertEqual(editors["port"].value(), 22)
         self.assertEqual(editors["ssh_bin"].placeholderText(), "默认 ssh")
@@ -355,9 +354,9 @@ class WindowTest(unittest.TestCase):
         from exp_framework.ui.target_panel import ConnectionOptionsDialog
         dlg = ConnectionOptionsDialog(self.win, "adb", {"adb_bin": "/opt/adb"}, lambda: "S")
         self.addCleanup(dlg.close)
-        self.assertEqual(list(dlg._editors), ["adb_bin"])
+        self.assertIn("adb_bin", dlg._editors)
         self.assertEqual(dlg._editors["adb_bin"][1].text(), "/opt/adb")
-        self.assertEqual(dlg.settings(), {"adb_bin": "/opt/adb"})
+        self.assertEqual(dlg.settings().get("adb_bin"), "/opt/adb")
 
     def test_options_button_is_disabled_for_a_transport_with_nothing_to_set(self):
         self.win._on_transport_chosen("local")

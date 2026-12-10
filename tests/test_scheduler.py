@@ -37,9 +37,13 @@ class SchedTestCase(unittest.TestCase):
         lockmod.CURSOR_FILE = Path(self._tmp) / "run_cursor.json"
         lockmod.LOCK_FILE = lockmod.CURSOR_FILE.with_name("run_cursor.json.lock")
         sched.PIDFILE = Path(self._tmp) / "sched.pid"
+        # 设备掉线后的冷却记在调度器模块的进程级字典里，key 就是本文件所有测试共用的 "pixel:sched-dev"：
+        # 前一个触发“自愈”的测试写进去的冷却，会让后一个测试被 wait_device(cooldown) 挡住（顺序相关的偶发失败）。
+        sched._cooldown.clear()
 
     def tearDown(self):
         import shutil
+        sched._cooldown.clear()
         shutil.rmtree(self._tmp, ignore_errors=True)
 
     def test_launch_head_when_idle(self):

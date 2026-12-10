@@ -101,7 +101,10 @@ class AdbTransport(Transport):
     description = "适用于主机控制安卓设备测试（USB 或无线 adb）"
     scratch_dir = "/data/local/tmp"
     params = {"adb_bin": {"type": "string", "default": "adb",
-                          "description": "adb 可执行文件（默认走 PATH 里的 adb）"}}
+                          "description": "adb 可执行文件（默认走 PATH 里的 adb）"},
+              "su_bin": {"type": "string", "default": "su",
+                         "description": "设备侧 su 路径/命令。部分 Magisk 设备（如 Pixel 6 user 构建）的 su 不在 adb shell 的 PATH 里，"
+                                        "需要写成 /debug_ramdisk/su"}}
 
     def __init__(self, cfg=None):
         super().__init__(cfg)
@@ -130,9 +133,10 @@ class AdbTransport(Transport):
         """
         quoted = shlex.quote(cmd)
         base = self.base(serial)
+        su = str(self.cfg.get("su_bin") or "su")
         if tty:
-            return run_with_pty(base + ["shell", "-t", "-t", f"su -c {quoted}"], timeout_s=timeout_s)
-        return run_command(base + ["shell", "su", "-c", quoted], timeout_s=timeout_s, check=False, stop_event=stop_event)
+            return run_with_pty(base + ["shell", "-t", "-t", f"{su} -c {quoted}"], timeout_s=timeout_s)
+        return run_command(base + ["shell", su, "-c", quoted], timeout_s=timeout_s, check=False, stop_event=stop_event)
 
     def push(self, serial, local, remote, *, timeout_s=60, stop_event=None):
         return run_command(self.base(serial) + ["push", str(local), remote], timeout_s=timeout_s, check=False,
@@ -145,7 +149,7 @@ class AdbTransport(Transport):
     def device_info(self) -> List[Dict[str, str]]:
         """`adb devices -l` 的结构化结果：每台在线设备一个 dict（serial/state/product/model/device/usb/…）。
 
-        UI 用 product（设备代号，如 oriole / unknown_board / cvd）判断平台，不用序列号或 model 猜。
+        UI 用 product（设备代号，如 oriole / raven）判断平台，不用序列号或 model 猜。
         """
         cp = run_command([self.cfg["adb_bin"], "devices", "-l"], timeout_s=20, check=True)
         out: List[Dict[str, str]] = []
@@ -291,8 +295,12 @@ def start_logcat_stream(
     filename: str = "logcat_all_threadtime.txt",
     line_callback: Optional[Callable[[str], None]] = None,
     stop_event: Optional[threading.Event] = None,
+    filters: Optional[Sequence[str]] = None,
 ) -> LogcatStreamHandle:
     """Start `adb logcat` and write to file, optionally streaming each line to callback.
+
+    `filters` 原样追加到 logcat 命令行（如 `["lowmemorykiller:V", "*:S"]`），
+    由设备端 logcat 过滤后再传回主机——大日志实验只收自己关心的 tag 时用。
 
     This is useful when you want to detect log signatures (e.g., crashes) and stop early.
     """
@@ -307,8 +315,11 @@ def start_logcat_stream(
         run_command(base + ["logcat", "-c"], timeout_s=20, check=False)
 
     fh = logcat_path.open("w", encoding="utf-8")
+    logcat_cmd = base + ["logcat", "-v", "threadtime", "-b", "all"]
+    if filters:
+        logcat_cmd += list(filters)
     proc = subprocess.Popen(
-        base + ["logcat", "-v", "threadtime", "-b", "all"],
+        logcat_cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         encoding="utf-8",

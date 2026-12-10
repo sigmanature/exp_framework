@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -197,6 +198,22 @@ class LogcatNeedsAdbTest(unittest.TestCase):
         transport.bind("L", transport.create_transport("local"))
         with self.assertRaisesRegex(TransportError, "logcat 流目前只支持 adb 传输.*'local'"):
             start_logcat_stream("L", Path(tempfile.mkdtemp()), clear_logcat=False)
+
+
+class LogcatFilterArgvTest(AdbCase):
+    def test_filters_are_appended_to_logcat_argv(self):
+        from exp_framework.transport.adb import start_logcat_stream
+        transport.bind("SER", self.t)
+        handle = start_logcat_stream(
+            "SER", self.tmp / "logs", clear_logcat=False, filename="x.txt",
+            filters=["lowmemorykiller:V", "lmkd:V", "am_kill:I", "*:S"])
+        deadline = time.time() + 2
+        while time.time() < deadline and not self.adb_calls():
+            time.sleep(0.02)
+        handle.stop()
+        self.assertEqual(self.adb_calls(), [[
+            "-s", "SER", "logcat", "-v", "threadtime", "-b", "all",
+            "lowmemorykiller:V", "lmkd:V", "am_kill:I", "*:S"]])
 
 
 if __name__ == "__main__":

@@ -102,15 +102,6 @@ class Experiment(Declared, ABC):
         self.work_dir = work_dir
         self.work_dir.mkdir(parents=True, exist_ok=True)
 
-    def device_residuals(self, serial: str) -> List[str]:
-        """可选：后端自身的设备端残留检查（结束后由框架合并上报）。
-
-        后端在自己层里检查自己部署的东西（如 device runner 进程/标记文件），
-        框架统一调用；返回空列表 = 无残留。采样设施（tasktime/trace probe）
-        的残留由 sample 层负责，不在这里。
-        """
-        return []
-
     @abstractmethod
     def run(self) -> Dict[str, Any]:
         """主循环。必须周期性检查 self.stop_event，置位即尽早返回。

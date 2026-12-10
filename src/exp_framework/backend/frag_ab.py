@@ -46,6 +46,7 @@ def _fragmem_binary() -> Path:
 
 @register("frag_ab")
 class FragAb(Experiment):
+    description = "持续碎片压力下 kfragd 压分行为的 A/B 实验（fragmem 或抖音作压力源）"
     requires_os = ("android",)
 
     def _cfg(self, key: str, default=None):

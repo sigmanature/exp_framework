@@ -1,0 +1,45 @@
+{
+  "config_version": 2,
+  "name": "exp_framework default memstress manifest. 复制后可替换 serial 与 packages 再运行。",
+  "config": {
+    "backend": {
+      "name": "memstress",
+      "config": {
+        "packages": [
+          "com.example.one",
+          "com.example.two"
+        ],
+        "burst_size": 4,
+        "hold_ms": 15,
+        "launch_gap_ms": 15,
+        "cycle_sleep_ms": 1000,
+        "seed": 20260617,
+        "mode": "launch_only",
+        "synthetic_vma_count_scale": 1.0,
+        "synthetic_anon_vma_size_scale": 1.0,
+        "synthetic_cow_pages_scale": 1.0,
+        "synthetic_filemap_size_scale": 1.0,
+        "synthetic_dlopen_lib_count_scale": 1.0,
+        "max_cycles": 120
+      }
+    },
+    "exp_ctx": {
+      "exp_name": "memstress_default",
+      "platform": "pixel"
+    },
+    "platform": {
+      "cooldown": true,
+      "lock_freq": true
+    }
+  },
+  "sample_config": {
+    "vmstat": {
+      "interval_s": 10
+    },
+    "counters": {},
+    "power": {},
+    "cycle_sample": {
+      "interval_s": 10
+    }
+  }
+}

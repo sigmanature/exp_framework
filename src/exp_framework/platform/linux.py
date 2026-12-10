@@ -24,6 +24,8 @@ from exp_framework.experiment.platform import Platform, register_platform
 @register_platform("linux")
 class LinuxHost(Platform):
     transports = ("ssh", "local")
+    # ssh/local 拿不到历史设备、也没有 product 可查时的默认平台
+    default_for = ("ssh", "local")
     target_os = "linux"
     description = ("Linux 主机/虚拟机（ssh 或本机）：不拉起、不重启，机器需事先准备好；"
                    "支持 sysctl_nodes、boot_params 只读检查和通用采样器")

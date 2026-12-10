@@ -132,16 +132,26 @@ class StartupBehaviorTest(unittest.TestCase):
         return win
 
     def test_scheduler_spawn_runs_in_the_background_and_does_not_hold_the_window(self):
+        """构造窗口不能同步等调度器 spawn。
+
+        证明方式是事件，不是墙钟阈值：slow_ensure 阻塞在一个只有测试才会放行的 Event 上，所以窗口构造返回时它一定还没结束——
+        如果构造在同步等它，MainWindow() 会一直卡到 release.wait 的上限。以前断言 `elapsed < 0.6`：独占机器时只要约 0.06 秒，
+        但并行跑（pytest -n 4）时偶尔被拖到 10 倍以上而误报。绝对耗时阈值放在测量值的正常波动里本来就脆。"""
+        import threading
         from exp_framework.ui.main_window import MainWindow
         started = []
         seen_thread = []
+        release = threading.Event()
+        finished = threading.Event()
 
         def slow_ensure(*_a, **_k):
-            seen_thread.append(__import__("threading").current_thread().name)
+            seen_thread.append(threading.current_thread().name)
             started.append(1)
-            time.sleep(0.8)
+            release.wait(10)                    # 只有测试放行（或 10 秒兜底）才会返回
+            finished.set()
             return True
 
+        self.addCleanup(release.set)            # 断言失败时也要放行，别把后台线程留着
         with mock.patch("exp_framework.scheduler.ensure_scheduler", side_effect=slow_ensure), \
                 mock.patch("exp_framework.ui.device_logic.load", return_value=([], [])), \
                 mock.patch.object(MainWindow, "_probe_devices_async", return_value=None):
@@ -155,10 +165,13 @@ class StartupBehaviorTest(unittest.TestCase):
                 self.app.processEvents()
                 time.sleep(0.01)
             self.assertTrue(started, "后台线程应已开始 ensure_scheduler")
-            self.assertLess(elapsed, 0.6, "构造窗口不能等调度器 spawn 的 0.5s")
+            self.assertFalse(finished.is_set(), "窗口构造返回时 ensure_scheduler 还没结束；若已结束，说明构造在同步等它")
+            self.assertLess(elapsed, 5, "只是防挂死的上界：构造卡在 ensure_scheduler 上会一直等到 release.wait 的 10 秒兜底")
             self.assertNotEqual(seen_thread[0], "MainThread")
             self.assertTrue(win._scheduler_thread.daemon)
+            release.set()
             win._scheduler_thread.join(2)
+            self.assertTrue(finished.is_set())
 
     def test_history_and_first_monitor_tick_are_deferred_until_after_construction(self):
         win = self.make_window()

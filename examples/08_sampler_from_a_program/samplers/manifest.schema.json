@@ -1,0 +1,249 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "expf sampler manifest（sampler.json）",
+  "type": "object",
+  "additionalProperties": false,
+  "patternProperties": {
+    "^x-": {}
+  },
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schema": {
+      "const": 1
+    },
+    "description": {
+      "type": "string"
+    },
+    "runs_on": {
+      "enum": [
+        "device",
+        "host"
+      ]
+    },
+    "requires_root": {
+      "type": "boolean"
+    },
+    "entry": {
+      "type": "string",
+      "minLength": 1
+    },
+    "params": {
+      "type": "object",
+      "propertyNames": {
+        "not": {
+          "const": "enabled"
+        }
+      },
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "$ref": "#/definitions/param"
+          },
+          {
+            "type": [
+              "string",
+              "number",
+              "boolean",
+              "array"
+            ]
+          }
+        ]
+      }
+    },
+    "source": {
+      "oneOf": [
+        {
+          "$ref": "#/definitions/source"
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/source"
+          }
+        }
+      ]
+    }
+  },
+  "definitions": {
+    "param": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": {}
+      },
+      "anyOf": [
+        {
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "required": [
+            "default"
+          ]
+        }
+      ],
+      "properties": {
+        "type": {
+          "enum": [
+            "boolean",
+            "integer",
+            "number",
+            "string",
+            "array"
+          ]
+        },
+        "default": {},
+        "enum": {
+          "type": "array",
+          "minItems": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^x-": {}
+          },
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "enum": [
+                "boolean",
+                "integer",
+                "number",
+                "string"
+              ]
+            },
+            "enum": {
+              "type": "array",
+              "minItems": 1
+            }
+          }
+        },
+        "flag": {
+          "type": "string",
+          "minLength": 1
+        },
+        "required": {
+          "type": "boolean"
+        }
+      }
+    },
+    "source": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^x-": {}
+          },
+          "required": [
+            "read",
+            "output"
+          ],
+          "properties": {
+            "read": {
+              "type": "string",
+              "minLength": 1
+            },
+            "output": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            },
+            "format": {
+              "enum": [
+                "kv",
+                "rows"
+              ]
+            },
+            "labels": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "format": {
+                "const": "rows"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "required": [
+              "labels"
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^x-": {}
+          },
+          "required": [
+            "cmd",
+            "output",
+            "stage"
+          ],
+          "properties": {
+            "cmd": {
+              "type": "string",
+              "minLength": 1
+            },
+            "output": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            },
+            "stage": {
+              "enum": [
+                "start",
+                "stop"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^x-": {}
+          },
+          "required": [
+            "stream",
+            "output"
+          ],
+          "properties": {
+            "stream": {
+              "type": "string",
+              "minLength": 1
+            },
+            "output": {
+              "type": "string",
+              "pattern": "^[^/]+$"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "not": {
+    "required": [
+      "entry",
+      "source"
+    ]
+  }
+}

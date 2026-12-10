@@ -11,10 +11,11 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 from exp_framework.utils import device_nodes
+from exp_framework.utils.values import as_text, same_value
 
 
 def _match(actual: str, expected: str) -> bool:
-    if actual == expected:
+    if same_value(actual, expected):
         return True
     # 方括号期望值（如 [always]）表示"激活标记"，显示格式不保证在首位
     # （anon_enabled_show 只有 [always] 在首位，[inherit]/[madvise]/[never]
@@ -37,7 +38,7 @@ def verify(config: Dict[str, Any]) -> List[Dict[str, Any]]:
     nodes = config.get("sysctl_nodes", [])
     results: List[Dict[str, Any]] = []
     for n in nodes:
-        path, expected = n["path"], n["expected"]
+        path, expected = n["path"], as_text(n["expected"])
         resolved = device_nodes.resolve_path(serial, path)
         device_nodes.set_node(serial, resolved, _write_value(expected))
         actual = device_nodes.read_node(serial, resolved)
@@ -49,7 +50,7 @@ def verify(config: Dict[str, Any]) -> List[Dict[str, Any]]:
         print(f"  {n['param']:<28s} = {actual!r:<38s} "
               f"[{'OK' if ok else 'MISMATCH(期望=' + expected + ')'}]",
               flush=True)
-        results.append({"param": n["param"], "expected": expected,
+        results.append({"param": n["param"], "path": resolved, "expected": expected,
                         "actual": actual, "ok": ok})
     return results
 
@@ -64,26 +65,15 @@ def check(config: Dict[str, Any]) -> List[Dict[str, Any]]:
     for n in config.get("sysctl_nodes", []):
         resolved = device_nodes.resolve_path(serial, n["path"])
         actual = device_nodes.read_node(serial, resolved)
-        ok = _match(actual, n["expected"])
+        expected = as_text(n["expected"])
+        ok = _match(actual, expected)
         print(f"  {n['param']:<28s} = {actual!r:<38s} "
-              f"[{'OK' if ok else 'DIFF(期望=' + n['expected'] + ')'}]", flush=True)
-        results.append({"param": n["param"], "expected": n["expected"],
+              f"[{'OK' if ok else 'DIFF(期望=' + expected + ')'}]", flush=True)
+        results.append({"param": n["param"], "path": resolved, "expected": expected,
                         "actual": actual, "ok": ok})
     return results
 
 
-def apply(config: Dict[str, Any], platform=None) -> List[Dict[str, Any]]:
-    """写节点 + 回读（= verify），然后交给平台做收尾（`platform.after_nodes_applied(nodes)`，如安卓确保 zram swap 启用）。
-
-    runner 的每轮 sysctl 自检与 `expf apply` 共用这一个入口，行为完全一致。核心不认识具体系统：
-    zram 的设备路径、swapon 方式由平台决定。
-    """
-    # 有些节点需要独占：例如 zram disksize 在 swap 已启用时写不进去。
-    # 平台可在 verify 之前先拆掉现有配置（before_nodes_applied），
-    # 再让通用 verify 写入并回读。
-    if platform is not None and hasattr(platform, "before_nodes_applied"):
-        platform.before_nodes_applied(config.get("sysctl_nodes", []))
-    results = verify(config)
-    if platform is not None:
-        platform.after_nodes_applied(config.get("sysctl_nodes", []))
-    return results
+def apply(config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """写节点 + 回读（= verify）。runner 的每轮 sysctl 自检与 `expf apply` 共用这一个入口，行为完全一致。"""
+    return verify(config)

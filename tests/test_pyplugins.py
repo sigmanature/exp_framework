@@ -1,4 +1,4 @@
-"""单文件 Python 插件：把 .py 丢进 platforms/ backends/ samplers/ 就多一个平台/后端/采样器。
+"""单文件 / 包目录 Python 插件：丢进 platforms/ backends/ samplers/ 就多一个平台/后端/采样器。
 
 契约：params 类属性与清单同一套词汇；加载失败不静默且不拖累别的文件；重名报错且不覆盖；manifest check 覆盖。
 """
@@ -137,6 +137,27 @@ class PlatformPluginTest(PluginDirCase):
 
     def test_unknown_platform_without_plugin_is_still_unknown(self):
         self.assertIn("未注册", _errors(_cfg("myboard", {})))
+
+
+class PackagePluginTest(PluginDirCase):
+    def test_package_directory_registers_and_relative_imports_work(self):
+        """多文件插件：目录 + __init__.py，内部用相对 import。"""
+        pkg = self.root / "platforms" / "myteam"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("from .board import Board\n", encoding="utf-8")
+        (pkg / "board.py").write_text(textwrap.dedent('''
+            from exp_framework.experiment.platform import Platform, register_platform
+
+            @register_platform
+            class Board(Platform):
+                description = "多文件插件"
+                params = {"port": {"type": "string", "default": "/dev/null"}}
+        '''), encoding="utf-8")
+        self.assertIn(pkg, pyplugins.files_in(self.root / "platforms"))
+        self.load_all()
+        self.assertEqual(pyplugins.LOAD_ERRORS["platform"], {})
+        self.assertIn("board", PLATFORM_REGISTRY)
+        self.assertEqual(_errors(_cfg("board", {})), "")
 
 
 class BackendPluginTest(PluginDirCase):

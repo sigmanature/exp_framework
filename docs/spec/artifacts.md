@@ -1,7 +1,7 @@
 # 产物目录契约与 `artifacts.json`
 
 一次运行的所有产物都在它的运行目录（`run_dir`）里。每次运行**结束时**，框架往里写一个索引文件
-`artifacts.json`：目录里每个文件是什么角色、谁产出的。看目录的人、log_view、agent、脚本读它，不用再靠文件名猜。
+`artifacts.json`：目录里每个文件是什么角色、谁产出的。看目录的人、agent、脚本读它，不用再靠文件名猜。
 
 ## 1. 目录布局
 
@@ -11,6 +11,7 @@
 ├── runner.log               # runner 全部输出（`expf run` 前台看到的就是它的 tail）
 ├── device_prepare_log.txt   # 平台准备设备的日志（pixel）
 ├── state/                   # exit_code、outcome.json、stop_reason.json（终态证据）
+├── patches/                 # 配置里 patch 字段引用的补丁文件的快照（只有引用了才有这个目录）
 ├── <后端名>/                 # 后端自己的产物（memstress/ frag_ab/ …）
 ├── <采样器产物>              # vmstat_samples.csv、odpm_*.txt、logcat_*.txt …
 ├── artifacts.json           # 本文说的索引——整个运行最后写的文件
@@ -82,7 +83,7 @@ class MySamp(Sampler):
 - 后端不用声明自己的产物目录：`<后端名>/*` 默认归 `result`；`outputs` 里更具体的声明优先。
 - 清单型包不用写 `outputs`：source 型采样器的每个 `output` 文件自动归 `sample`；entry 型采样器的
   `<包名>/*` 自动归 `sample`；打包后端沿用后端默认（`<包名>/*` 归 `result`）。
-- 框架自己的文件（`run_manifest.json`、`runner.log`、`state/*`）由框架声明。
+- 框架自己的文件（`run_manifest.json`、`runner.log`、`state/*`、`patches/*`）由框架声明；补丁快照归 `config`（它是输入的一部分）。
 
 **没有声明者的文件不会被丢弃**：照样列进索引（`role=other`，`producer=null`），并且运行结束时往 stderr 打一行，
 点名前几个。这是给插件作者的信号——你的插件写了文件却没声明。
@@ -92,3 +93,25 @@ class MySamp(Sampler):
 ```bash
 python3 -m exp_framework.experiment.artifacts
 ```
+
+## 补丁快照（`patches/`）
+
+`sysctl_nodes` 的每一项、`boot_params` 的每一项、`vendor_hooks` 的每个模块都可以写 `patch`（补丁文件路径）。运行开始时框架把引用到的补丁
+**快照**进 `patches/<序号>_<文件名>`，并在 `run_manifest.json` 的 `patches` 数组里记：
+
+| 字段 | 含义 |
+|---|---|
+| `path` | 配置里写的路径 |
+| `resolved` | 实际找到的绝对路径 |
+| `snapshot` | 快照在运行目录里的相对路径 |
+| `sha256` / `bytes` | 当时内容的哈希和大小——路径以后会挪、会改，哈希不会 |
+| `used_by` | 哪些开关引用了它（`sysctl_nodes.kfragd_enabled`、`vendor_hooks.vendor_hook_b` …）；同一个补丁被多个开关引用只存一份 |
+| `missing: true` | 找不到文件（此时没有快照，结果里只有路径） |
+| `skipped` | 文件超过 8 MB 没有快照（补丁应是文本） |
+
+相对路径依次试：仓库根 → 运行时的当前目录（入队后原配置文件的位置已丢失，所以不能相对配置文件解析）。
+`expf validate` 会在入队前就告诉你每个补丁现在能不能找到。**找不到文件不会让实验失败**——补丁追溯是辅助信息，不该因为补丁文件挪了位置就中止一次昂贵的实验——
+但会在 manifest 和运行日志里明说，不静默。
+
+**能证明什么，不能证明什么**：能证明“这次运行的配置引用了这个补丁文件，当时的内容哈希是 X”。**不能**证明设备上跑的内核真的包含这个补丁；
+那要靠设备身份（内核版本 / 构建指纹，另一项工作）和开关节点本身存在（回读成功）来间接说明。

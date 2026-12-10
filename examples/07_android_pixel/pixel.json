@@ -1,0 +1,32 @@
+{
+  "config_version": 2,
+  "name": "安卓 Pixel：app 冷启动压力 + 采样",
+  "config": {
+    "exp_ctx": {
+      "exp_name": "pixel_memstress",
+      "platform": "pixel",
+      "serial": "YOUR_SERIAL"
+    },
+    "backend": {
+      "name": "memstress",
+      "config": {
+        "packages": [
+          "com.android.settings"
+        ],
+        "burst_size": 1,
+        "max_cycles": 5
+      }
+    },
+    "platform": {
+      "cooldown": false,
+      "lock_freq": false
+    }
+  },
+  "sample_config": {
+    "cycle_sample": {
+      "interval_s": 5
+    },
+    "vmstat": {},
+    "buddyinfo": {}
+  }
+}

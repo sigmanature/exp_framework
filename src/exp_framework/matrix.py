@@ -1,6 +1,6 @@
 """expf matrix：以一个（或几个）基础模板为起点，乘上若干个轴，批量生成实验配置；可选整批入队。
 
-    expf matrix --base config/m_4k.json config/m_16k.json \\
+    expf matrix --base m_4k m_16k \\
                 --axis zram.comp_algorithm=lzo-rle,lzo,lz4,zstd \\
                 --axis backend.config.pattern=period2k,counter4k \\
                 --out ~/runs/zram_matrix --serial SERIAL_PLACEHOLDER --enqueue
@@ -207,7 +207,11 @@ def _refuse_tmp(path: Path) -> None:
 
 
 def _load_base(path: str) -> Tuple[str, Dict[str, Any], str]:
-    p = Path(path)
+    from exp_framework.utils.xdg import ConfigNotFound, resolve_config
+    try:
+        p = resolve_config(path)
+    except ConfigNotFound as exc:
+        raise MatrixError(str(exc)) from None
     try:
         raw = p.read_bytes()
         return p.stem, json.loads(raw.decode("utf-8-sig")), hashlib.sha256(raw).hexdigest()

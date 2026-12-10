@@ -1,0 +1,17 @@
+{
+  "config_version": 2,
+  "name": "只采样：一份“会改内核开关”的实验配置，用 expf sample 只采不改",
+  "config": {
+    "exp_ctx": {"exp_name": "sample_only", "platform": "linux", "serial": "local"},
+    "transport": {"name": "local"},
+    "backend": {"name": "idle", "config": {}},
+    "sysctl_nodes": [
+      {"param": "swappiness", "path": "/proc/sys/vm/swappiness", "expected": "10",
+       "description": "实验里想把回收倾向压低；expf sample 会把这一整块剥掉，不会写它"}
+    ]
+  },
+  "sample_config": {
+    "cycle_sample": {"interval_s": 2},
+    "vmstat": {"keys": ["nr_free_pages", "pgscan_direct", "pgsteal_direct"]}
+  }
+}

@@ -32,8 +32,8 @@ expf enqueue --config <path> --serial <s> [--out-base <dir>] [--exp-name <n>]
 - 默认随后调用 `ensure-sched`；`--no-ensure` 跳过。
 - 后台入队、立刻返回。想前台看着它跑（含排队、实时日志、Ctrl-C 处理）用下面的 `expf run`。
 - 输出：`queued:<N> exp_id=... run_dir=...`；返回码 0 成功，1 被拒（如重复 exp_id），2 缺 exp_name 或配置校验不通过
-  （缺 `config_version: 2`、旧格式字段、`config.backend.name` 未注册、采样器/包参数不合法、
-  `rounds`/`precondition.mode` 非法等，不入队；旧格式会提示 `scripts/migrate_sample_config.py`）。
+  （缺 `config_version: 2`、未知键、`config.backend.name` 未注册、采样器/包参数不合法、
+  `rounds`/`precondition.mode` 非法等，不入队）。
 
 ### `expf run <config> [--serial <s>] [--out-base <dir>] [--exp-name <n>] [--delay <t>]`
 
@@ -140,7 +140,7 @@ rounds / precondition、`vendor_hooks`（每个模块的目标状态与参数个
 
 - `vendor_hooks`（见 [spec/vendor_hooks.md](spec/vendor_hooks.md)）：对比每个模块当前的加载状态与参数值；期望卸载而模块是 `[permanent]` / 被占用时**提前**说明“卸不掉”。不加载、不卸载、不写参数。
 - `sysctl_nodes`：逐项回读并与期望比较（期望值写 `[never]` 这种带方括号的，按“当前选中项”比较）。
-- `boot_params`：调用平台的只读 `check_boot_params`（Pixel 读设备上的值；Cuttlefish 读 `/proc/cmdline`），**不匹配也不重打包、不刷机**。
+- `boot_params`：调用平台的只读 `check_boot_params`（Pixel 读设备上的值；自举平台读 `/proc/cmdline`），**不匹配也不重打包、不刷机**。
 - 采样器前置条件：`vmstat` 的 keys 在设备 `/proc/vmstat` 里是否存在、`tasktime` 的进程是否在跑、`trace` 的事件是否存在。
 - 设备上有 running 实验时只打印提示，照常只读检查。
 - 需要 root 才能读的节点：取不到 root 返回 2。

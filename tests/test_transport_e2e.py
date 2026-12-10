@@ -97,13 +97,6 @@ class SysctlMixin(E2E):
                                       "sysctl_nodes": [{"param": "ro", "path": str(a), "expected": "5"}]})
         self.assertEqual((results[0]["actual"], results[0]["ok"]), ("1", False))
 
-    def test_the_platform_hook_receives_the_applied_nodes(self):
-        a = self.node("zram_disksize", "0")
-        plat = mock.Mock()
-        sysctl_util.apply({"exp_ctx": {"serial": self.serial},
-                           "sysctl_nodes": [{"param": "zram_disksize", "path": str(a), "expected": "1"}]}, plat)
-        plat.after_nodes_applied.assert_called_once()
-
 
 class SamplerMixin(E2E):
     """框架内置的 vmstat / buddyinfo 采样包（清单里的 /proc 读法），经通用周期引擎，在这台机器上采到真数据。"""

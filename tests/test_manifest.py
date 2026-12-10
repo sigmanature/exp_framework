@@ -440,7 +440,8 @@ class DiscoverTest(Base):
             else:
                 os.environ["EXPF_PLUGIN_DIRS"] = old
         self.assertEqual(roots[0].name, "samplers")
-        self.assertEqual(roots[1], Path.home() / ".config" / "expf" / "samplers")
+        from exp_framework.utils import xdg
+        self.assertEqual(roots[1], xdg.config_home() / "samplers")
         self.assertEqual(roots[-1], self.root / "samplers")
 
 

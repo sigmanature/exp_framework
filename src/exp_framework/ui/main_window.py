@@ -41,7 +41,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog,
 
 from exp_framework.ui.audit_panel import AuditPanel
 from exp_framework.ui.config_panel import ConfigPanel
-from exp_framework.ui.shortcuts import ShortcutDialog, load as load_shortcuts, primary as primary_shortcut
+from exp_framework.ui.shortcuts import ShortcutDialog, primary as primary_shortcut
 from exp_framework.ui.preview_panel import PreviewPanel
 from exp_framework.ui.queue_panel import QueuePanel
 from exp_framework.ui import device_logic as dl
@@ -69,8 +69,25 @@ def sanitize_name(s: str, fallback: str = "run") -> str:
     return s or fallback
 
 
+def _default_template_dir() -> Path:
+    """模板目录默认值：用户配置集群（$XDG_CONFIG_HOME/expf/configs）。"""
+    from exp_framework.utils import xdg
+    return xdg.configs_dir()
+
+
+def _template_dir_from(settings) -> Path:
+    """读 QSettings 里的模板目录；等于旧默认（仓库 config/）时自动迁到配置集群。"""
+    stored = settings.value("template_dir", None)
+    if not stored:
+        return _default_template_dir()
+    path = Path(str(stored))
+    if path == REPO_ROOT / "config":
+        return _default_template_dir()
+    return path
+
+
 class SettingsDialog(QDialog):
-    """首选项。编辑器命令存在**共享偏好文件**（~/.config/expf/preferences.json，expf CLI 与 log_view 共用，
+    """首选项。编辑器命令存在**共享偏好文件**（~/.config/expf/preferences.json，expf CLI 与 UI 共用，
     校验/来源/占位符都来自 utils/preferences.SCHEMA）；模板目录/默认输出目录是本界面私有的，存 QSettings。"""
 
     def __init__(self, parent, settings):
@@ -79,11 +96,10 @@ class SettingsDialog(QDialog):
         self.settings = settings
         self.setMinimumWidth(720)
         form = QFormLayout(self)
-        self._add_section(form, "编辑器（共享偏好：expf CLI / log_view 读同一份）")
+        self._add_section(form, "编辑器（共享偏好：expf CLI / UI 读同一份）")
         self._build_editor_rows(form)
         self._add_section(form, "本界面")
-        self.tpl_edit = QLineEdit(settings.value(
-            "template_dir", str(REPO_ROOT / "config")))
+        self.tpl_edit = QLineEdit(str(_template_dir_from(settings)))
         form.addRow("模板目录", self.tpl_edit)
         self.out_edit = QLineEdit(settings.value(
             "out_base", str(Path.home() / "expf_out")))
@@ -123,7 +139,7 @@ class SettingsDialog(QDialog):
             err.setStyleSheet("color:#b00020")
             err.setWordWrap(True)
             form.addRow(err)
-        hint = QLabel(f"编辑器命令保存在共享偏好文件 {P.user_file()}（expf CLI 与 log_view 读同一份）。"
+        hint = QLabel(f"编辑器命令保存在共享偏好文件 {P.user_file()}（expf CLI 与 UI 读同一份）。"
                       "占位符 {file} 文件、{line} 行号、{dir} 所在目录；不经 shell。例: code --goto {file}:{line}。"
                       "留空 = 不设置，回退 $VISUAL → $EDITOR → code。")
         hint.setWordWrap(True)
@@ -279,8 +295,8 @@ class MainWindow(QMainWindow):
         self.preview_timer.setSingleShot(True)
         self.preview_timer.setInterval(200)
         self.preview_timer.timeout.connect(self._refresh_preview)
-        # 平台下拉启动时就显示着第一项（pixel）。把它记作“用户没动过的默认”：否则第一个模板的 exp_ctx.platform 永远
-        # 比不过任何东西、被当成“用户改过”而忽略（打开 cvd / linux 模板仍停在 pixel，导出时工具栏还会覆盖模板的平台）
+        # 平台下拉启动时就显示着第一项。把它记作“用户没动过的默认”：否则第一个模板的 exp_ctx.platform 永远
+        # 比不过任何东西、被当成“用户改过”而忽略（打开私有平台 / linux 模板仍停在第一项，导出时工具栏还会覆盖模板的平台）
         self._tpl_default = {"platform": self.platform_combo.currentText(), "exp_name": ""}
         # 还没载入任何模板时也要有一个选中的传输（跟着当前平台的默认），否则卡片全灰、设备输入没提示
         self._set_transport(tl.default_transport(self.platform_combo.currentText().strip()) or "adb", {}, explicit=False)
@@ -362,7 +378,7 @@ class MainWindow(QMainWindow):
         tb.addWidget(QLabel("平台"))
         self.platform_combo = QComboBox()
         self.platform_combo.setEditable(True)
-        self.platform_combo.addItems(["pixel", "cvd"])
+        self.platform_combo.addItems(tl.platform_names())
         self.platform_combo.setMinimumWidth(110)
         tb.addWidget(self.platform_combo)
 
@@ -634,8 +650,7 @@ class MainWindow(QMainWindow):
     # ---------------- 模板 ----------------
 
     def _template_dir(self) -> Path:
-        return Path(str(self.settings.value("template_dir",
-                                            str(REPO_ROOT / "config"))))
+        return _template_dir_from(self.settings)
 
     def _load_template(self, path: str, keep_checks: bool = False) -> None:
         try:
@@ -708,6 +723,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "另存为模板", "名字非法")
             return
         path = self._template_dir() / f"{name}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and QMessageBox.question(
                 self, "另存为模板",
                 f"{path.name} 已存在，覆盖？") != QMessageBox.Yes:
@@ -746,9 +762,10 @@ class MainWindow(QMainWindow):
     def build_submit_config(self) -> Dict[str, Any]:
         """修剪树 + 注入运行参数（exp_ctx.serial/platform/exp_name）。预览与提交共用。
 
-        平台身份必填，没选就**不写**（校验会报“缺 exp_ctx.platform”），而不是默默当成 pixel——
-        否则一份 cvd 的配置会被悄悄提交进 pixel 队列。"""
+        平台身份必填，没选就**不写**（校验会报“缺 exp_ctx.platform”），而不是默默当成第一个平台——
+        否则一份私有平台的配置会被悄悄提交进别的平台队列。"""
         cfg = self.model.prune_to_config()
+        cfg.setdefault("config_version", 2)      # 空窗口也能提交：版本是框架契约，不是模板内容
         serial = self.serial_combo.currentText().strip()
         platform_key = self.platform_combo.currentText().strip()
         exp_name = self.exp_name_edit.text().strip()
@@ -779,7 +796,8 @@ class MainWindow(QMainWindow):
             return
         platform_key = self.platform_combo.currentText().strip()
         if not platform_key:
-            QMessageBox.critical(self, "无法入队", "平台为空：请在工具栏选择平台（pixel / cvd）")
+            QMessageBox.critical(self, "无法入队",
+                                 "平台为空：请在工具栏选择平台（" + " / ".join(tl.platform_names()) + "）")
             return
         hint = self._device_platform_hint(serial)
         if hint and hint != platform_key:
@@ -941,7 +959,7 @@ class MainWindow(QMainWindow):
     def _filter_platforms(self) -> None:
         """用户明确选了传输 → 平台列表只列支持它的平台；当前平台不支持就换成第一个并说明（不静默）。
         还没明确选（传输跟着平台走）→ 列出全部平台。"""
-        all_platforms = list(tl._registries()[0])
+        all_platforms = tl.platform_names()
         names = tl.platforms_supporting(self._transport_name) if self._transport_explicit else all_platforms
         cur = self.platform_combo.currentText().strip()
         self.platform_combo.blockSignals(True)

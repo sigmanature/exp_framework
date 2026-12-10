@@ -22,11 +22,11 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 from exp_framework.ui import target_logic as tl
 
 # 能从设备标识本身确定的结构性规则（判不了就留空，交给用户）：
-#   - adb 的 127.0.0.1/localhost/::1:端口 = 本机 adb proxy，内置平台里只有 cvd 这么做
+#   - adb 的 127.0.0.1/localhost/::1:端口 = 本机 adb 代理：查声明了 Cap.ADB_LOOPBACK 的平台
 #     （仅当拿不到 `adb devices -l` 的 product 时兜底）
-#   - ssh 的 user@host = linux；local 传输 = linux
-# pixel/cvd 的判定走平台自己声明的 `device_products`（product 字段，如 oriole/unknown_board），
-# 不拿序列号或 model 猜。
+#   - ssh 的 user@host = 平台自己声明 default_for 的那个；local 传输同理
+# 设备→平台的判定走平台自己声明的 `device_products`（product 字段，如 oriole/raven），
+# 不拿序列号或 model 猜，也不在通用代码里写平台名。
 _LOOPBACK_ADB_RE = re.compile(r"^(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|::1):\d+$", re.IGNORECASE)
 
 # 从 config_path 里解析出的传输名缓存：(路径 → (mtime, 传输名))。
@@ -224,10 +224,12 @@ def platform_hint(device: str, transport_name: str, known: Iterable[str] = (), *
     """(平台, 依据)。判不了返回 ("", "")——调用方不要替用户做决定。
 
     adb 的平台只认 `adb devices -l` 的 product（查平台声明的 device_products）：
-    oriole→pixel、cvd→cvd；unknown_board/private_device 这种没声明的 product 判不了。
-    拿不到 product 的离线设备才退回历史；连历史也没有时，loopback 地址兜底 cvd。
-    product 能拿到但不匹配任何平台（小米等）时**不**用序列号/历史去猜，交给用户。
+    oriole→pixel。拿不到 product 的离线设备才退回历史；连历史也没有时，
+    由声明了 Cap.ADB_LOOPBACK 的平台（本机 adb 代理）兜底。
+    能拿到 product 但不匹配任何平台时**不**用序列号/历史去猜，交给用户。
     """
+    from exp_framework.experiment.platform import (Cap, default_platform_for,
+                                                   platforms_with)
     device = str(device or "").strip()
     if not device:
         return "", ""
@@ -236,17 +238,22 @@ def platform_hint(device: str, transport_name: str, known: Iterable[str] = (), *
         if product:
             mapped = tl.platform_for_product(product)
             return (mapped, "product") if mapped else ("", "product")
-        if _LOOPBACK_ADB_RE.match(device) and _platform_supports("cvd", "adb"):
-            return "cvd", "loopback"
+        if _LOOPBACK_ADB_RE.match(device):
+            for name in platforms_with(Cap.ADB_LOOPBACK, transport="adb"):
+                return name, "loopback"
         if len(set(known_list)) == 1:
             return known_list[0], "history"
         return "", ""
     if transport_name == "ssh":
         if len(set(known_list)) == 1:
             return known_list[0], "history"
-        return ("linux", "ssh") if _platform_supports("linux", "ssh") else ("", "")
+        default = default_platform_for("ssh")
+        return (default, "ssh") if default else ("", "")
     if transport_name == "local":
-        return ("linux", "local") if _platform_supports("linux", "local") else ("", "")
+        if len(set(known_list)) == 1:
+            return known_list[0], "history"
+        default = default_platform_for("local")
+        return (default, "local") if default else ("", "")
     return "", ""
 
 
