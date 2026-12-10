@@ -30,8 +30,8 @@ from exp_framework.utils import device_targets, exec_proc
 
 # 设备端工作目录名；exec_proc 会把它放到 <scratch>/expf/tasktime/ 下
 _DEV_NAME = "tasktime"
-# 本机默认二进制；可用 config.bin 或环境变量 TASKTIME_BIN 覆盖
-_DEFAULT_BIN = "/home/user/workspace/android17/out/bcc_bin/tasktime"
+# 本机二进制；用 config.bin 或环境变量 TASKTIME_BIN 指定（不内置私有路径）
+_DEFAULT_BIN = ""
 
 _HIST_RE = re.compile(
     r"^kswapd (wall|running|runnable) \(nid = (\d+)\) episodes = (\d+)$")
@@ -420,11 +420,16 @@ class TasktimeSampler(Sampler):
 
         pids = ",".join(str(t.pid) for t in present)
         dr_agg = bool(self.cfg.get("dr_agg", False))
+        binary = _local_bin(self.cfg)
+        if not binary:
+            raise RuntimeError(
+                "tasktime 二进制未配置：设置环境变量 TASKTIME_BIN，"
+                "或 sample_config.tasktime.bin 指向本机二进制")
         self.handle = _start_tasktime(
             serial, pids,
             interval_s=self._interval_s(),
             hist=bool(self.cfg.get("hist", True)),
-            binary=_local_bin(self.cfg),
+            binary=binary,
             agg=dr_agg,
         )
         if dr_agg:

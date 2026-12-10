@@ -2,7 +2,7 @@
 """hot-hook 版实验锁门禁（tool.execute.before）。
 
 opencode 项目级 .opencode/plugins/exp-lock-gate 只在 exp_framework 为
-工作区时加载；实际实验通常在 workspace 等目录跑，门禁失效。本脚本通过
+工作区时加载；实际实验通常在其它工作区跑，门禁失效。本脚本通过
 全局 hot-hook 注册 tool.execute.before，任何工作区执行 bash 工具前
 都会先查 exp_lock 游标：
 

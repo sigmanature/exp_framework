@@ -11,6 +11,7 @@ config: sample_config.drprof = {enabled, min_run_ms, freq, duration_s, bin}
 """
 from __future__ import annotations
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -20,7 +21,7 @@ from exp_framework.experiment.sampler import Sampler, register_sampler
 from exp_framework.utils import exec_proc
 
 _DEV_NAME = "drprof"
-_DEFAULT_BIN = "/home/user/workspace/.worklog/bpf_bin/drprof"
+_DEFAULT_BIN = os.environ.get("DRPROF_BIN", "")
 
 
 @register_sampler
@@ -74,6 +75,10 @@ class DrprofSampler(Sampler):
             "-o", "drprof.folded",
         ]
         binary = str(self.cfg.get("bin") or _DEFAULT_BIN)
+        if not binary:
+            raise RuntimeError(
+                "drprof 二进制未配置：设置环境变量 DRPROF_BIN，"
+                "或 sample_config.drprof.bin 指向本机二进制")
         self.handle = exec_proc.start("device", serial, _DEV_NAME,
                                       Path(binary), argv)
         time.sleep(1)

@@ -37,10 +37,9 @@ PATTERNS = ("legacy", "period2k", "counter4k")
 
 DEFAULT_BENCH_SRC = str(
     ROOT / "backends" / "madvise_pagout" / "src" / "bench.c")
-DEFAULT_OUT_DIR = (
-    "/home/user/workspace/.worklog/zram_compress_matrix_20261028/configs")
-DEFAULT_RUN_BASE = (
-    "/home/user/workspace/.worklog/zram_compress_matrix_20261028/runs")
+_WORKLOG = Path(os.environ.get("EXP_WORKLOG", Path.home() / ".worklog"))
+DEFAULT_OUT_DIR = str(_WORKLOG / "zram_compress_matrix_20261028" / "configs")
+DEFAULT_RUN_BASE = str(_WORKLOG / "zram_compress_matrix_20261028" / "runs")
 
 THP16K = "/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled"
 THP_DEFRAG = "/sys/kernel/mm/transparent_hugepage/defrag"

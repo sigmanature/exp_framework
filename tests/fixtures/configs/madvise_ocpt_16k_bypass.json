@@ -54,7 +54,7 @@
     "hooks": {
       "run.execute.before": [
         {
-          "command": "/home/user/tools/expf/scripts/ocpt_bg.sh \"$EXPF_SERIAL\" \"$EXPF_RUN_DIR\"",
+          "command": "/opt/expf/scripts/ocpt_bg.sh \"$EXPF_SERIAL\" \"$EXPF_RUN_DIR\"",
           "timeout_s": 20
         }
       ]

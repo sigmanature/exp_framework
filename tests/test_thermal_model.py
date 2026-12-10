@@ -55,15 +55,18 @@ class TestVirtualSkin(unittest.TestCase):
         self.assertGreater(skin, 0)
 
     def test_series_from_csv(self):
-        """从 thermal_samples.csv 算序列（无 CSV 时跳过）。"""
-        import glob
-        csvs = glob.glob(
-            "/home/user/workspace/.worklog/exp_data/*/thermal_samples.csv")
-        csvs = [c for c in csvs if "temp_zone17" in open(c).readline()]
-        if not csvs:
-            self.skipTest("无含合成源的 CSV")
-        ts, skins = virtual_skin_series(csvs[0])
-        self.assertGreater(len(skins), 0)
+        """从 thermal_samples.csv 算序列（现场生成，不依赖外部数据）。"""
+        import tempfile
+        from pathlib import Path
+        rows = ("host_ts,temp_zone16,temp_zone17,temp_zone19,temp_zone20,temp_zone22,temp_zone26\n"
+                "1,35,40,34,34,45,32\n"
+                "2,36,41,35,35,46,33\n")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "thermal_samples.csv"
+            p.write_text(rows, encoding="utf-8")
+            ts, skins = virtual_skin_series(p)
+        self.assertEqual(len(skins), 2)
+        self.assertGreater(len(ts), 0)
         self.assertTrue(all(s == s for s in skins), "存在 NaN 样本")
 
 
